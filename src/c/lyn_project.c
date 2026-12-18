@@ -5,6 +5,7 @@
 #include "lyn_crypto.h"
 #include "lyn_runtime_files.h"
 
+#include <libcob.h>
 #include <ctype.h>
 #include <dirent.h>
 #include <dlfcn.h>
@@ -135,7 +136,12 @@ static const char *const LIB_FLAGS[] = {"-Q", "-undefined dynamic_lookup", NULL}
 static const char *const LIB_FLAGS[] = {"-Q", "-Wl,-Bsymbolic", NULL};
 #endif
 /* An index outside a table stops a program otherwise: here it is an error the app reports */
-static const char *const COBC_FLAGS[] = {"-b", "-free", "-fstatic-call", "-fec=EC-BOUND", NULL};
+static const char *const COBC_FLAGS[] = {"-b", "-free", "-fstatic-call", "-fec=EC-BOUND",
+#if !defined(__LIBCOB_RELEASE) || __LIBCOB_RELEASE < 30200
+    /* before 3.2, cobc forgets this header when only a later program of a file calculates */
+    "-A", "-include gmp.h",
+#endif
+    NULL};
 
 /* Files of earlier versions of the app; another server may have just written one, so young ones stay */
 static void drop_old(const char *dir, const char *prefix, const char *keep) {

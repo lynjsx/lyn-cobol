@@ -2634,7 +2634,7 @@ bool lyn_run_cobc(char *const argv[], LynBuf *out) {
         close(fd[0]);
         close(fd[1]);
         execvp(argv[0], argv);
-        fprintf(stderr, "%s can't be started. Install GnuCOBOL 3.2\n", argv[0]);
+        fprintf(stderr, "%s can't be started. Install GnuCOBOL 3.1.2 or later\n", argv[0]);
         _exit(127);
     }
     close(fd[1]);

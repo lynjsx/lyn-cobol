@@ -22,6 +22,9 @@ for (const [what, [text, message]] of Object.entries(wrong)) {
 }
 const right = app('check', { 'src/pages/Index.lyncb': page('<p onClick={ADD 1 TO WS-N}>{WS-N}</p>') });
 check((await run(['check', right])).out.startsWith('OK'), 'and nothing about a right page');
+const later = program('FIRST-ONE', field.replace(' IS STATE', ''), '           GOBACK.') + program('SECOND-ONE', '       01 WS-T               PIC X(9)    VALUE "abc".\n       01 WS-L               BINARY-LONG VALUE 0.', '           COMPUTE WS-L = FUNCTION LENGTH(FUNCTION TRIM(WS-T)) * 2\n           GOBACK.');
+const sums = await run(['check', app('check-later', { 'src/pages/Index.lyncb': page('<p>x</p>'), 'src/Later.lyncb': later })]);
+check(sums.code === 0, 'only the second program of a file calculates', sums.out);
 const kit = (await run(['ui:list'])).out.match(/^ +\w+/gm).map(x => x.trim());
 check(kit.length >= 9, 'the kit has components', kit);
 for (const name of kit) { const r = await run(['ui:add', name, right]); check(r.code === 0, `ui:add ${name}`, r.out); }
