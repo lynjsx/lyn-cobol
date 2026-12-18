@@ -470,6 +470,7 @@ static void test_demo_site(void) {
     printf("[6] Demo 1: examples/site (Tea shop) 1:1 parity...\n");
     LynVal *errs = NULL;
     LynApp *app = lyn_app_load(DEMOS "/site", &errs);
+    if (!app) { char *why = lyn_json_stringify(errs); printf("  %.2000s\n", why); free(why); }
     CHECK(app != NULL, "examples/site loads cleanly");
     lyn_free(errs);
     if (!app) return;
@@ -553,6 +554,7 @@ static void test_demo_kanban(void) {
     printf("[7] Demo 2: examples/kanban (SprintFlow) 1:1 parity + RPC + RBAC + Admin...\n");
     LynVal *errs = NULL;
     LynApp *app = lyn_app_load(DEMOS "/kanban", &errs);
+    if (!app) { char *why = lyn_json_stringify(errs); printf("  %.2000s\n", why); free(why); }
     CHECK(app != NULL, "examples/kanban loads & seeds cleanly");
     lyn_free(errs);
     if (!app) return;
@@ -624,6 +626,7 @@ static void test_demo_roster(void) {
     printf("[8] Demo 3: examples/roster (ShiftGrid) 1:1 parity + GnuCOBOL COMP-3 Payroll...\n");
     LynVal *errs = NULL;
     LynApp *app = lyn_app_load(DEMOS "/roster", &errs);
+    if (!app) { char *why = lyn_json_stringify(errs); printf("  %.2000s\n", why); free(why); }
     CHECK(app != NULL, "examples/roster loads & seeds cleanly");
     lyn_free(errs);
     if (!app) return;
@@ -702,6 +705,7 @@ static void test_demo_coop(void) {
     printf("[9] Demo 4: examples/coop (BayaniCoop) 1:1 parity + GnuCOBOL COMP-3 Loans...\n");
     LynVal *errs = NULL;
     LynApp *app = lyn_app_load(DEMOS "/coop", &errs);
+    if (!app) { char *why = lyn_json_stringify(errs); printf("  %.2000s\n", why); free(why); }
     CHECK(app != NULL, "examples/coop loads & seeds cleanly");
     lyn_free(errs);
     if (!app) return;

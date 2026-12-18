@@ -7,6 +7,8 @@ BREW_LIB  := $(shell brew --prefix gnucobol 2>/dev/null)/lib
 CFLAGS    := -O2 -std=c11 -Wall -Wextra -Wno-unused-parameter -Isrc/c $(if $(wildcard $(SDK_INC)/sqlite3.h),-I$(SDK_INC),) $(if $(wildcard $(BREW_INC)/libcob.h),-I$(BREW_INC),)
 COBCFLAGS := -free -fstatic-call -I cobol/copybooks
 LDFLAGS   := -lsqlite3 -lm -lpthread
+# gcc warns about every text that a long path could cut short; the code checks or accepts that
+CFLAGS    += $(shell echo 'int x;' | $(CC) -Werror -Wno-format-truncation -xc -c -o /dev/null - 2>/dev/null && echo -Wno-format-truncation)
 
 C_SRCS    := $(wildcard src/c/*.c)
 C_OBJS    := $(patsubst src/c/%.c,build/obj/%.o,$(C_SRCS)) build/obj/lyn_runtime_files.o
@@ -45,20 +47,23 @@ COMMA     := ,
 UNAME_S   := $(shell uname -s)
 FORCE_LIB := $(if $(filter Darwin,$(UNAME_S)),-Wl$(COMMA)-force_load$(COMMA)build/liblyncob.a,-Wl$(COMMA)--whole-archive build/liblyncob.a -Wl$(COMMA)--no-whole-archive)
 
+# An app's compiled programs call back into the program that loads them: on Linux it has to export its names
+EXPORT    := $(if $(filter Darwin,$(UNAME_S)),,-rdynamic)
+
 bin/lyncb: cobol/lyn-cli.cob build/liblyncob.a cobol/copybooks/LYN-API.cpy | build/obj
 	$(COBC) -x $(COBCFLAGS) cobol/lyn-cli.cob -Q "$(FORCE_LIB)" $(LDFLAGS) -o $@
 
 build/lyn_test: tests/run_all.c build/liblyncob.a
-	$(CC) $(CFLAGS) $< $(FORCE_LIB) -L$(BREW_LIB) -lcob $(LDFLAGS) -o $@
+	$(CC) $(CFLAGS) $(EXPORT) $< $(FORCE_LIB) -L$(BREW_LIB) -lcob $(LDFLAGS) -o $@
 
 build/lyn_batteries_test: tests/run_batteries.c build/liblyncob.a
-	$(CC) $(CFLAGS) $< $(FORCE_LIB) -L$(BREW_LIB) -lcob $(LDFLAGS) -o $@
+	$(CC) $(CFLAGS) $(EXPORT) $< $(FORCE_LIB) -L$(BREW_LIB) -lcob $(LDFLAGS) -o $@
 
 # The C tests, then every tests/test_*.mjs (Node 22 or later; those with a page also need Chrome)
 test: bin/lyncb build/lyn_test build/lyn_batteries_test
-	./build/lyn_test
-	./build/lyn_batteries_test
-	set -e; for t in tests/test_*.mjs; do node $$t; done
+	@bad=; for t in ./build/lyn_test ./build/lyn_batteries_test $(wildcard tests/test_*.mjs); do \
+		case $$t in *.mjs) node $$t;; *) $$t;; esac || bad="$$bad $$t"; done; \
+	if [ -n "$$bad" ]; then echo "Failed:$$bad"; exit 1; fi
 
 check-demos: bin/lyncb
 	./bin/lyncb check examples/site

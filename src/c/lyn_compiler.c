@@ -2658,7 +2658,8 @@ bool lyn_verify_cobol_syntax(const char *cobol_src, const char *tmp_dir, char *e
     char path[1024];
     if (!tmp_dir || !*tmp_dir) tmp_dir = "build/tmp";
     lyn_mkdir_p(tmp_dir);
-    snprintf(path, sizeof(path), "%s/check-%d-%ld.cob", tmp_dir, (int)getpid(), random());
+    static unsigned nth;
+    snprintf(path, sizeof(path), "%s/check-%d-%u.cob", tmp_dir, (int)getpid(), __atomic_add_fetch(&nth, 1, __ATOMIC_RELAXED));
     if (!lyn_write_file_atomic(path, cobol_src, strlen(cobol_src), 0600)) {
         if (err_buf) snprintf(err_buf, err_cap, "Can't write to %s", tmp_dir);
         return false;
