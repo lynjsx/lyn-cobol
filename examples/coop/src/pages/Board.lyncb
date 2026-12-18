@@ -25,7 +25,7 @@
                <div>
                    <div class="card">
                        <h3>Board Resolutions ({WS-RESOLUTIONS.length})</h3>
-                       <table class="table">
+                       <table>
                            <thead><tr><th>No.</th><th>Title</th><th>Votes For</th><th>Status</th></tr></thead>
                            <tbody>
                                {WS-RESOLUTIONS.map((r) => (
@@ -36,7 +36,7 @@
                    </div>
                    <div class="card" style="margin-top:20px">
                        <h3>Sitting Directors ({WS-DIRECTORS.length})</h3>
-                       <table class="table">
+                       <table>
                            <thead><tr><th>Code</th><th>Director</th><th>Board Role</th><th>CBU</th></tr></thead>
                            <tbody>
                                {WS-DIRECTORS.map((d) => (

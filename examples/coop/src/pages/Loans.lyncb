@@ -39,7 +39,7 @@
            CALL "LYN-AMORT-JSON" USING WS-S-CID WS-S-PRINC WS-S-RATE WS-S-TERM WS-S-FEE WS-S-FLAT WS-SAMPLE-QUOTE
            RETURN (
                <div>
-                   <div class="stat-grid">
+                   <div class="grid grid-4">
                        <div class="stat-card"><div class="stat-label">Sample ₱30k / 12m Monthly (REG)</div><div class="stat-value">{Fmt.money(WS-SAMPLE-QUOTE.monthlyPayment, "₱")}</div></div>
                        <div class="stat-card"><div class="stat-label">Processing Fee (2%)</div><div class="stat-value">{Fmt.money(WS-SAMPLE-QUOTE.processingFee, "₱")}</div></div>
                        <div class="stat-card"><div class="stat-label">Net Proceeds</div><div class="stat-value">{Fmt.money(WS-SAMPLE-QUOTE.netProceeds, "₱")}</div></div>
@@ -48,7 +48,7 @@
 
                    <div class="card" style="margin-top:20px">
                        <h3>Loan Products ({WS-CONFIGS.length})</h3>
-                       <table class="table">
+                       <table>
                            <thead><tr><th>Code</th><th>Product</th><th>Rate</th><th>Method</th><th>Limits</th><th>Co-Makers</th></tr></thead>
                            <tbody>
                                {WS-CONFIGS.map((c) => (
@@ -65,7 +65,7 @@
                            <label class="form-field"><span>Loan Config ID</span><input type="number" value={WS-CONFIG-ID} onInput={MOVE EVENT-VALUE TO WS-CONFIG-ID} /></label>
                            <label class="form-field"><span>Principal (₱)</span><input type="number" value={WS-PRINCIPAL} onInput={MOVE EVENT-VALUE TO WS-PRINCIPAL} /></label>
                            <label class="form-field"><span>Term (months)</span><input type="number" value={WS-TERM-MONTHS} onInput={MOVE EVENT-VALUE TO WS-TERM-MONTHS} /></label>
-                           <label class="form-field"><span>Purpose</span><input value={WS-PURPOSE} onInput={MOVE EVENT-VALUE TO WS-PURPOSE} /></label>
+                           <label class="form-field"><span>Purpose</span><input type="text" value={WS-PURPOSE} onInput={MOVE EVENT-VALUE TO WS-PURPOSE} /></label>
                            <button type="submit" class="btn btn-primary">Submit Loan Application</button>
                            {WS-ERROR != "" ? <div class="alert alert-danger">{WS-ERROR}</div> : null}
                        </form>
@@ -73,7 +73,7 @@
 
                    <div class="card" style="margin-top:20px">
                        <h3>Cooperative Loan Ledger ({WS-ALL-LOANS.length})</h3>
-                       <table class="table">
+                       <table>
                            <thead><tr><th>Loan No.</th><th>Member</th><th>Product</th><th>Principal</th><th>Monthly</th><th>Status</th></tr></thead>
                            <tbody>
                                {WS-ALL-LOANS.map((l) => (

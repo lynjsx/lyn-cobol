@@ -27,7 +27,7 @@
                WS-P1 WS-LEDGER
            RETURN (
                <div>
-                   <div class="stat-grid">
+                   <div class="grid grid-4">
                        <div class="stat-card"><div class="stat-label">Share Capital (CBU)</div><div class="stat-value">{Fmt.money(WS-MEM.share_capital, "₱")}</div></div>
                        <div class="stat-card"><div class="stat-label">Regular Savings</div><div class="stat-value">{Fmt.money(WS-MEM.regular_savings, "₱")}</div></div>
                        <div class="stat-card"><div class="stat-label">Time Deposit</div><div class="stat-value">{Fmt.money(WS-MEM.time_deposit, "₱")}</div></div>
@@ -36,7 +36,7 @@
 
                    <div class="card" style="margin-top:20px">
                        <div class="card-header"><h3>Active Loans ({WS-LOANS.length})</h3><a class="btn btn-sm btn-primary" href="/loans">Apply for Loan</a></div>
-                       <table class="table">
+                       <table>
                            <thead><tr><th>Loan No.</th><th>Product</th><th>Principal</th><th>Monthly (COMP-3)</th><th>Outstanding</th><th>Status</th></tr></thead>
                            <tbody>
                                {WS-LOANS.map((l) => (
@@ -48,7 +48,7 @@
 
                    <div class="card" style="margin-top:20px">
                        <div class="card-header"><h3>Recent Ledger</h3><a class="btn btn-sm" href="/export/ledger.csv">Export CSV</a></div>
-                       <table class="table">
+                       <table>
                            <thead><tr><th>Date</th><th>Type</th><th>Amount</th><th>Note</th></tr></thead>
                            <tbody>
                                {WS-LEDGER.map((r) => (

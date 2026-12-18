@@ -23,7 +23,7 @@
            RETURN (
                <div class="card">
                    <h3>Petty Cash Vouchers ({WS-VOUCHERS.length})</h3>
-                   <table class="table">
+                   <table>
                        <thead><tr><th>Voucher No.</th><th>Category</th><th>Description</th><th>Requested By</th><th>Amount</th><th>Status</th></tr></thead>
                        <tbody>
                            {WS-VOUCHERS.map((v) => (

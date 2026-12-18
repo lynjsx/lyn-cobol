@@ -14,12 +14,12 @@
                <div class="page">
                    <div class="page-head"><h1>Swaps &amp; Time Off</h1></div>
                    <div class="panel">
-                       <div class="panel-head"><strong>Time-Off Requests ({WS-PTO.length})</strong></div>
-                       <div class="stack">{WS-PTO.map((p) => (<div class="row-item"><strong>{p.emp_name}</strong><span>{p.start_date} to {p.end_date} ({p.type})</span><span class="muted">{p.reason}</span><span class="pill">{p.status}</span></div>))}</div>
+                       <div class="row-between"><strong>Time-Off Requests ({WS-PTO.length})</strong></div>
+                       <div class="stack">{WS-PTO.map((p) => (<div class="audit-row"><strong>{p.emp_name}</strong><span>{p.start_date} to {p.end_date} ({p.type})</span><span class="muted">{p.reason}</span><span class="pill">{p.status}</span></div>))}</div>
                    </div>
                    <div class="panel" style="margin-top:16px">
-                       <div class="panel-head"><strong>Shift Swaps ({WS-SWAPS.length})</strong></div>
-                       <div class="stack">{WS-SWAPS.map((sw) => (<div class="row-item"><strong>{sw.req_name}</strong><span>{sw.work_date} {sw.start_time}–{sw.end_time}</span><span class="muted">{sw.reason}</span><span class="pill">{sw.status}</span></div>))}</div>
+                       <div class="row-between"><strong>Shift Swaps ({WS-SWAPS.length})</strong></div>
+                       <div class="stack">{WS-SWAPS.map((sw) => (<div class="audit-row"><strong>{sw.req_name}</strong><span>{sw.work_date} {sw.start_time}–{sw.end_time}</span><span class="muted">{sw.reason}</span><span class="pill">{sw.status}</span></div>))}</div>
                    </div>
                </div>
            ).

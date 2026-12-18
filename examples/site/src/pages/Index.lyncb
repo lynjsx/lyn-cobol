@@ -14,10 +14,10 @@
                <section>
                    <h1>Welcome</h1>
                    <p>Tea, and things to make it in.</p>
-                   <input value={WS-QUERY}
+                   <input type="search" value={WS-QUERY}
                           onInput={MOVE EVENT-VALUE TO WS-QUERY}
                           placeholder="Search products" />
-                   <button onClick={NAVIGATE "/products?q=" & encodeURIComponent(WS-QUERY)}>Search</button>
+                   {" "}<button class="btn" onClick={NAVIGATE "/products?q=" & encodeURIComponent(WS-QUERY)}>Search</button>
                </section>
            ).
        END PROGRAM Index.

@@ -14,10 +14,10 @@
            RETURN (
                <div class="page">
                    <div class="page-head"><h1>Staff &amp; Departments ({WS-STAFF.length})</h1></div>
-                   <div class="kpi-grid">{WS-DEPTS.map((d) => (<div class="kpi-card"><div class="kpi-label">{d.code} · Min {d.min_daily_staff}/day</div><div class="kpi-value">{d.name}</div><div class="small muted">Budget: ${d.weekly_budget}/wk</div></div>))}</div>
+                   <div class="kpi-strip">{WS-DEPTS.map((d) => (<div class="kpi-card"><div class="kpi-label">{d.code} · Min {d.min_daily_staff}/day</div><div class="kpi-val">{d.name}</div><div class="small muted">Budget: ${d.weekly_budget}/wk</div></div>))}</div>
                    <div class="panel" style="margin-top:16px">
-                       <div class="panel-head"><strong>Directory</strong></div>
-                       <div class="stack">{WS-STAFF.map((e) => (<div class="row-item"><strong>{e.name}</strong><span class="pill pill-subtle">{e.dept_code}</span><span>{e.title}</span><span class="small muted">${e.hourly_rate}/hr · max {e.max_hours_week}h · {e.skills}</span></div>))}</div>
+                       <div class="row-between"><strong>Directory</strong></div>
+                       <div class="stack">{WS-STAFF.map((e) => (<div class="audit-row"><strong>{e.name}</strong><span class="pill pill-subtle">{e.dept_code}</span><span>{e.title}</span><span class="small muted">${e.hourly_rate}/hr · max {e.max_hours_week}h · {e.skills}</span></div>))}</div>
                    </div>
                    <ShiftCheck />
                </div>

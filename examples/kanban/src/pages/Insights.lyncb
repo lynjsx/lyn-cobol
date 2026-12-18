@@ -18,10 +18,10 @@
                <div class="page">
                    <div class="page-head"><div><div class="kicker">ANALYTICS &amp; AUDIT TRAIL</div><h1>Insights &amp; Cron</h1></div></div>
                    <div class="panel">
-                       <div class="panel-head"><strong>Recent Workspace Activity ({WS-TOTAL} Total Tasks)</strong></div>
+                       <div class="row-between"><strong>Recent Workspace Activity ({WS-TOTAL} Total Tasks)</strong></div>
                        <div class="stack">
                            {WS-ACTS.map((a) => (
-                               <div class="row-item"><strong>{a.actor_name}</strong><span>{a.summary}</span><span class="pill pill-subtle">{a.action}</span></div>
+                               <div class="activity-row"><strong>{a.actor_name}</strong><span>{a.summary}</span><span class="pill pill-subtle">{a.action}</span></div>
                            ))}
                        </div>
                    </div>

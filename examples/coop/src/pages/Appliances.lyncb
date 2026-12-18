@@ -22,7 +22,7 @@
            RETURN (
                <div class="card">
                    <h3>Appliance-Eligible Catalog ({WS-ITEMS.length})</h3>
-                   <table class="table">
+                   <table>
                        <thead><tr><th>SKU</th><th>Appliance</th><th>Member Price</th><th>12m Est. Monthly</th><th>Warranty</th><th>Stock</th></tr></thead>
                        <tbody>
                            {WS-ITEMS.map((p) => (

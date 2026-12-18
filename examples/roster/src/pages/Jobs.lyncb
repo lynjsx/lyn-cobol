@@ -13,11 +13,16 @@
            RETURN (
                <div class="page">
                    <div class="page-head"><h1>Background Queue Jobs</h1></div>
-                   <div class="kpi-grid">
-                       <div class="kpi-card"><div class="kpi-label">Pending</div><div class="kpi-value">{WS-STATS.pending}</div></div>
-                       <div class="kpi-card"><div class="kpi-label">Completed</div><div class="kpi-value">{WS-STATS.completed}</div></div>
+                   <div class="kpi-strip">
+                       <div class="kpi-card"><div class="kpi-label">Pending</div><div class="kpi-val">{WS-STATS.pending}</div></div>
+                       <div class="kpi-card"><div class="kpi-label">Completed</div><div class="kpi-val">{WS-STATS.completed}</div></div>
                    </div>
-                   <div class="panel" style="margin-top:16px"><div class="stack">{WS-JOBS.map((j) => (<div class="row-item"><strong>#{j.id} {j.type}</strong><span class="pill">{j.status}</span><span>{j.progress}%</span></div>))}</div></div>
+                   <div class="panel" style="margin-top:16px">
+                       <div class="stack">
+                           {WS-JOBS.length = 0 ? <span class="muted">No jobs yet. Export the payroll to start one.</span> : null}
+                           {WS-JOBS.map((j) => (<div class="audit-row"><strong>#{j.id} {j.type}</strong><span class="pill">{j.status}</span><span>{j.progress}%</span></div>))}
+                       </div>
+                   </div>
                </div>
            ).
        END PROGRAM Jobs.

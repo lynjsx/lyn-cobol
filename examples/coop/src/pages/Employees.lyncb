@@ -28,7 +28,7 @@
            RETURN (
                <div class="card">
                    <h3>Cooperative Staff ({WS-STAFF.length})</h3>
-                   <table class="table">
+                   <table>
                        <thead><tr><th>Code</th><th>Name</th><th>Department</th><th>Role</th>{WS-STAFF-OK = 1 ? <th>Monthly Salary</th> : null}</tr></thead>
                        <tbody>
                            {WS-STAFF.map((s) => (

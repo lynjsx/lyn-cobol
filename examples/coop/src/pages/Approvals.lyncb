@@ -32,7 +32,7 @@
                <div>
                    <div class="card">
                        <h3>Pending Members ({WS-PEND-MEMBERS.length})</h3>
-                       <table class="table">
+                       <table>
                            <thead><tr><th>Code</th><th>Applicant</th><th>Email</th><th>Pledged CBU</th></tr></thead>
                            <tbody>
                                {WS-PEND-MEMBERS.map((u) => (
@@ -43,7 +43,7 @@
                    </div>
                    <div class="card" style="margin-top:20px">
                        <h3>Pending Loans ({WS-PEND-LOANS.length})</h3>
-                       <table class="table">
+                       <table>
                            <thead><tr><th>Loan No.</th><th>Member</th><th>Principal</th><th>Purpose</th></tr></thead>
                            <tbody>
                                {WS-PEND-LOANS.map((l) => (

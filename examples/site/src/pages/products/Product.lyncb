@@ -36,9 +36,9 @@
                    <h1>{WS-NAME}</h1>
                    <p>{WS-ABOUT}</p>
                    <p>
-                       <button onClick={IF WS-QTY > 1 SUBTRACT 1 FROM WS-QTY END-IF}>-</button>
+                       <button class="btn" onClick={IF WS-QTY > 1 SUBTRACT 1 FROM WS-QTY END-IF}>-</button>
                        {WS-QTY}
-                       <button onClick={ADD 1 TO WS-QTY}>+</button>
+                       <button class="btn" onClick={ADD 1 TO WS-QTY}>+</button>
                        {" "}{WS-PRICE-DISP} each{" "}
                        <button class="add" onClick={COMPUTE WS-CART[WS-SKU] = (WS-CART[WS-SKU] ?? 0) + WS-QTY}>Add to cart</button>
                    </p>

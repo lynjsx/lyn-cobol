@@ -11,16 +11,16 @@
            RETURN (
                <div class="page">
                    <div class="page-head"><div><div class="kicker">GNUCOBOL COMP-3 FIXED-POINT PAYROLL ENGINE</div><h1>Budget &amp; Payroll</h1></div></div>
-                   <div class="kpi-grid">
-                       <div class="kpi-card"><div class="kpi-label">Total Weekly Payroll</div><div class="kpi-value">${WS-PAYROLL.totalCost}</div></div>
-                       <div class="kpi-card"><div class="kpi-label">Overtime Hours (1.5×)</div><div class="kpi-value">{WS-PAYROLL.overtimeHours}h</div></div>
-                       <div class="kpi-card"><div class="kpi-label">Active Staff</div><div class="kpi-value">{WS-PAYROLL.rows.length}</div></div>
+                   <div class="kpi-strip">
+                       <div class="kpi-card"><div class="kpi-label">Total Weekly Payroll</div><div class="kpi-val">${WS-PAYROLL.totalCost}</div></div>
+                       <div class="kpi-card"><div class="kpi-label">Overtime Hours (1.5×)</div><div class="kpi-val">{WS-PAYROLL.overtimeHours}h</div></div>
+                       <div class="kpi-card"><div class="kpi-label">Active Staff</div><div class="kpi-val">{WS-PAYROLL.rows.length}</div></div>
                    </div>
                    <div class="panel" style="margin-top:16px">
-                       <div class="panel-head"><strong>Per-Employee Breakdown (Computed by LYN-PAYROLL-CALC)</strong></div>
+                       <div class="row-between"><strong>Per-Employee Breakdown (Computed by LYN-PAYROLL-CALC)</strong></div>
                        <div class="stack">
                            {WS-PAYROLL.rows.map((r) => (
-                               <div class="row-item">
+                               <div class="audit-row">
                                    <strong>{r.name}</strong><span class="muted">{r.dept}</span>
                                    <span>{r.hours}h (OT: {r.overtime_hours}h)</span>
                                    <span>Reg ${r.regular_pay} + OT ${r.overtime_pay}</span>

@@ -173,7 +173,7 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent-soft
 }
 .kanban-col.wip-exceeded { border-color: rgba(220, 38, 38, 0.55); }
 .col-head { display: flex; justify-content: space-between; align-items: center; gap: 6px; padding: 2px 2px 4px; }
-.col-title { font-size: 13px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; }
+.col-title { display: flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; }
 .col-count {
   font-size: 11px; font-weight: 700; padding: 2px 7px; border-radius: 999px;
   background: var(--surface); border: 1px solid var(--border); color: var(--muted);
@@ -228,6 +228,8 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent-soft
 .prio-high, .prio-bg-high { background: #f59e0b; }
 .prio-medium, .prio-bg-medium { background: #6366f1; }
 .prio-low, .prio-bg-low { background: #94a3b8; }
+.pill.prio-urgent, .pill.prio-medium { color: #fff; }
+.pill.prio-high, .pill.prio-low { color: #111827; }
 .meta-tag { font-size: 11px; color: var(--muted); }
 .meta-done { color: var(--ok); font-weight: 600; }
 .meta-overdue { color: var(--danger); font-weight: 700; }
@@ -360,3 +362,7 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent-soft
 @media (max-width: 600px) {
   .kpi-strip, .two-col, .form-grid-2, .form-grid-3 { grid-template-columns: 1fr; }
 }
+
+.kicker { font-size: 12px; font-weight: 700; letter-spacing: .08em; color: var(--muted); }
+.persona-meta { min-width: 0; }
+.card { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; }
