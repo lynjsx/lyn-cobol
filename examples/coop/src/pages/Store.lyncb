@@ -22,7 +22,7 @@
            RETURN (
                <div class="card">
                    <h3>Coop Mart Catalog ({WS-PRODUCTS.length} Products)</h3>
-                   <table class="table">
+                   <table>
                        <thead><tr><th>SKU</th><th>Product</th><th>Category</th><th>Retail</th><th>Member Price</th><th>Stock</th></tr></thead>
                        <tbody>
                            {WS-PRODUCTS.map((p) => (

@@ -21,7 +21,7 @@
            CALL "LYN-DB-QUERY" USING "SELECT * FROM raffles ORDER BY id ASC" "[]" WS-RAFFLES
            RETURN (
                <div class="card">
-                   <table class="table">
+                   <table>
                        <thead><tr><th>Event</th><th>Prize</th><th>Ticket</th><th>Draw Date</th><th>Status</th><th>Winner</th></tr></thead>
                        <tbody>
                            {WS-RAFFLES.map((r) => (

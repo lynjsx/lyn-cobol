@@ -23,10 +23,10 @@
                        <div class="kpi-card"><div class="kpi-label">Dead-Letter</div><div class="kpi-val">{WS-STATS.dead}</div></div>
                    </div>
                    <div class="panel" style="margin-top:16px">
-                       <div class="panel-head"><strong>Job History ({WS-JOBS.length})</strong></div>
+                       <div class="row-between"><strong>Job History ({WS-JOBS.length})</strong></div>
                        <div class="stack">
                            {WS-JOBS.map((j) => (
-                               <div class="row-item"><strong>#{j.id} {j.type}</strong><span class="pill">{j.status}</span><span class="small muted">{j.progress}%</span></div>
+                               <div class="activity-row"><strong>#{j.id} {j.type}</strong><span class="pill">{j.status}</span><span class="small muted">{j.progress}%</span></div>
                            ))}
                        </div>
                    </div>

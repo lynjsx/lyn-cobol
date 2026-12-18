@@ -55,9 +55,9 @@
                        </div>
                    </div>
                    {WS-NOTE != "" ? <p class="muted" role="status">{WS-NOTE}</p> : null}
-                   <div class="filter-bar">
-                       <input class="search-input" value={WS-SEARCH} onInput={MOVE EVENT-VALUE TO WS-SEARCH} placeholder="Search tasks by code or title..." />
-                       <div class="chip-group">
+                   <div class="toolbar">
+                       <input type="search" class="search-input" value={WS-SEARCH} onInput={MOVE EVENT-VALUE TO WS-SEARCH} placeholder="Search tasks by code or title..." />
+                       <div class="filter-group">
                            <a href={"/?project=" & WS-PROJ.code} class={WS-PRIO = "ALL" ? "chip active" : "chip"}>All ({WS-TASKS.length})</a>
                            <a href={"/?project=" & WS-PROJ.code & "&priority=urgent"} class={WS-PRIO = "urgent" ? "chip active" : "chip"}>Urgent</a>
                            <a href={"/?project=" & WS-PROJ.code & "&priority=high"} class={WS-PRIO = "high" ? "chip active" : "chip"}>High</a>
@@ -65,7 +65,7 @@
                            <a href={"/?project=" & WS-PROJ.code & "&priority=low"} class={WS-PRIO = "low" ? "chip active" : "chip"}>Low</a>
                        </div>
                    </div>
-                   <div class="board-grid">
+                   <div class="kanban-board">
                        {WS-COLS.map((col) => (
                            <div class="kanban-col">
                                <div class="col-head">

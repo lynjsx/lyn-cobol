@@ -14,7 +14,7 @@
            RETURN (
                <div class="page">
                    <div class="page-head"><div><div class="kicker">CAPACITY &amp; COLLABORATION</div><h1>Team &amp; Digest</h1></div></div>
-                   <div class="card-grid">
+                   <div class="team-grid">
                        {WS-MEMBERS.map((m) => (
                            <div class="panel">
                                <div class="persona-row">

@@ -22,7 +22,7 @@
            END-IF
            RETURN (
                <div>
-                   <div class="stat-grid">
+                   <div class="grid grid-4">
                        <div class="stat-card"><div class="stat-label">Share Capital (CBU)</div><div class="stat-value">{Fmt.money(WS-MEM.share_capital, "₱")}</div></div>
                        <div class="stat-card"><div class="stat-label">Regular Savings</div><div class="stat-value">{Fmt.money(WS-MEM.regular_savings, "₱")}</div></div>
                        <div class="stat-card"><div class="stat-label">Time Deposit</div><div class="stat-value">{Fmt.money(WS-MEM.time_deposit, "₱")}</div></div>

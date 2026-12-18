@@ -21,7 +21,7 @@
            CALL "LYN-DB-QUERY" USING "SELECT * FROM ledger WHERE member_id=? ORDER BY id DESC" WS-P1 WS-LEDGER
            RETURN (
                <div>
-                   <div class="stat-grid">
+                   <div class="grid grid-4">
                        <div class="stat-card"><div class="stat-label">Total Cooperative Equity</div><div class="stat-value">{Fmt.money(WS-MEM.share_capital + WS-MEM.regular_savings + WS-MEM.time_deposit, "₱")}</div></div>
                        <div class="stat-card"><div class="stat-label">Share Capital (CBU)</div><div class="stat-value">{Fmt.money(WS-MEM.share_capital, "₱")}</div></div>
                        <div class="stat-card"><div class="stat-label">Regular Savings</div><div class="stat-value">{Fmt.money(WS-MEM.regular_savings, "₱")}</div></div>
@@ -29,7 +29,7 @@
                    </div>
                    <div class="card" style="margin-top:20px">
                        <div class="card-header"><h3>Passbook Ledger</h3><a class="btn btn-sm" href="/export/ledger.csv">Download CSV</a></div>
-                       <table class="table">
+                       <table>
                            <thead><tr><th>Date</th><th>Type</th><th>Amount</th><th>Balance After</th><th>Note</th></tr></thead>
                            <tbody>
                                {WS-LEDGER.map((r) => (

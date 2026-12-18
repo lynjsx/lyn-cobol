@@ -602,3 +602,9 @@ th {
 }
 .demo-name { font-weight: 700; display: block; color: var(--text); }
 .demo-role { font-size: 0.74rem; color: var(--muted); }
+
+.stack { display: flex; flex-direction: column; gap: 14px; }
+.shell-section { display: flex; flex-direction: column; gap: 20px; }
+.form-field { display: flex; flex-direction: column; gap: 6px; font-size: 13px; font-weight: 600; }
+.form-field input, .form-field select { width: 100%; box-sizing: border-box; padding: 10px 12px; border: 1px solid var(--border-strong); border-radius: 8px; background: var(--surface); color: var(--text); font: inherit; font-weight: 400; }
+.form-field input:focus, .form-field select:focus { outline: 2px solid var(--primary); outline-offset: 1px; }

@@ -16,20 +16,20 @@
            RETURN (
                <div class="page">
                    <div class="page-head"><div><div class="kicker">ITERATIONS &amp; PLANNING</div><h1>Sprints &amp; Backlog</h1></div></div>
-                   <div class="card-grid">
+                   <div class="team-grid">
                        {WS-SPRINTS.map((s) => (
                            <div class="panel">
-                               <div class="panel-head"><strong>{s.name}</strong><span class="pill">{s.status}</span></div>
+                               <div class="row-between"><strong>{s.name}</strong><span class="pill">{s.status}</span></div>
                                <p class="muted">{s.goal}</p>
                                <div class="small muted">{s.project_code} · {s.start_date} to {s.end_date} · {s.task_count} tasks</div>
                            </div>
                        ))}
                    </div>
                    <div class="panel" style="margin-top:20px">
-                       <div class="panel-head"><strong>Unscheduled Backlog ({WS-BACKLOG.length})</strong></div>
+                       <div class="row-between"><strong>Unscheduled Backlog ({WS-BACKLOG.length})</strong></div>
                        <div class="stack">
                            {WS-BACKLOG.map((t) => (
-                               <div class="row-item"><span class="task-code">{t.code}</span><span>{t.title}</span><span class="pill pill-subtle">{t.story_points} pts</span></div>
+                               <div class="activity-row"><span class="task-code">{t.code}</span><span>{t.title}</span><span class="pill pill-subtle">{t.story_points} pts</span></div>
                            ))}
                        </div>
                    </div>

@@ -293,7 +293,8 @@ input:focus, select:focus { outline: 2px solid var(--accent-soft); border-color:
 
 .budget-row { display: flex; flex-direction: column; gap: 6px; }
 .audit-list { display: flex; flex-direction: column; gap: 8px; }
-.audit-row { border-bottom: 1px solid var(--border); padding-bottom: 8px; }
+.audit-row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; border-bottom: 1px solid var(--border); padding-bottom: 8px; }
+.row-between + .stack { margin-top: 10px; }
 .audit-row:last-child { border-bottom: none; padding-bottom: 0; }
 
 .simple-table { width: 100%; border-collapse: collapse; font-size: 13px; }
@@ -367,3 +368,7 @@ input:focus, select:focus { outline: 2px solid var(--accent-soft); border-color:
   .kpi-strip { grid-template-columns: repeat(2, 1fr); }
   .two-col, .form-grid { grid-template-columns: 1fr; }
 }
+
+.kicker { font-size: 12px; font-weight: 700; letter-spacing: .08em; color: var(--muted); }
+.persona-meta { min-width: 0; }
+.card { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; }

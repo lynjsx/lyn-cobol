@@ -11,6 +11,7 @@
        PROCEDURE DIVISION.
        RENDER-COMPONENT.
            CALL "LYN-PAGE-STYLESHEET" USING "/site.css"
+           CALL "LYN-PAGE-STYLESHEET" USING "/shop.css"
            RETURN (
                <div data-lyn-layout="1" class={WS-DARK = 1 ? "site dark" : "site"}>
                    <nav>
@@ -19,7 +20,7 @@
                        <a href="/about">About</a>
                        <span class="spacer"></span>
                        <span class="cart">Cart: {Object.values(WS-CART).reduce((a, b) => a + b, 0)}</span>
-                       <button onClick={TOGGLE WS-DARK}>{WS-DARK = 1 ? "Light" : "Dark"}</button>
+                       <button class="btn" onClick={TOGGLE WS-DARK}>{WS-DARK = 1 ? "Light" : "Dark"}</button>
                    </nav>
                    <main>{children}</main>
                </div>

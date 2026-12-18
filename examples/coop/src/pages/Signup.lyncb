@@ -26,7 +26,7 @@
                            <div><div class="brand-title">BayaniCoop</div><div class="brand-sub">New Member Application</div></div>
                        </div>
                        <form class="stack" onSubmit={PREVENT-DEFAULT; CALL "registerMember" USING WS-NAME WS-EMAIL WS-PASS WS-PLEDGE ON EXCEPTION MOVE EVENT-ERROR TO WS-ERROR NOT ON EXCEPTION NAVIGATE "/pending" END-CALL}>
-                           <label class="form-field"><span>Full Name</span><input value={WS-NAME} onInput={MOVE EVENT-VALUE TO WS-NAME} required /></label>
+                           <label class="form-field"><span>Full Name</span><input type="text" value={WS-NAME} onInput={MOVE EVENT-VALUE TO WS-NAME} required /></label>
                            <label class="form-field"><span>Email</span><input type="email" value={WS-EMAIL} onInput={MOVE EVENT-VALUE TO WS-EMAIL} required /></label>
                            <label class="form-field"><span>Password</span><input type="password" value={WS-PASS} onInput={MOVE EVENT-VALUE TO WS-PASS} required /></label>
                            <label class="form-field"><span>Initial CBU Pledge (₱)</span><input type="number" value={WS-PLEDGE} onInput={MOVE EVENT-VALUE TO WS-PLEDGE} /></label>

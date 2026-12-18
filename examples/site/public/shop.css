@@ -1,0 +1,8 @@
+.cart { font-weight: 600; }
+.in-cart { min-height: 1.5em; color: #047857; }
+.card { border: 1px solid #e5e7eb; border-radius: 10px; }
+.btn, .add { font: inherit; padding: .4rem .9rem; border: 1px solid #d1d5db; border-radius: 8px; background: #fff; color: #1f2937; cursor: pointer; }
+.btn:disabled { opacity: .5; cursor: default; }
+.btn-sm { font-size: .9rem; padding: .25rem .7rem; }
+.btn-primary, .add { background: #047857; border-color: #047857; color: #fff; }
+input { font: inherit; padding: .4rem .7rem; border: 1px solid #d1d5db; border-radius: 8px; background: #fff; color: #1f2937; }
