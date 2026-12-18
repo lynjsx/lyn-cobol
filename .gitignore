@@ -1,0 +1,16 @@
+build/
+.lyn-cache/
+examples/*/.lyn-cache/
+examples/*/data/
+*.o
+*.a
+*.dylib
+*.so
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.DS_Store
+bin/
+.env
+.env.*
+!.env.example

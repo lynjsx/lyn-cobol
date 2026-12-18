@@ -1,0 +1,35 @@
+{
+  "name": "lyn-cobol",
+  "displayName": "Lyn COBOL (.lyncb)",
+  "description": "Syntax highlighting and language support for Lyn COBOL (.lyncb) — valid free-format GnuCOBOL + embedded JSX.",
+  "version": "0.1.0",
+  "publisher": "lyn",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "contributes": {
+    "languages": [
+      {
+        "id": "lyncb",
+        "aliases": [
+          "Lyn COBOL",
+          "lyncb"
+        ],
+        "extensions": [
+          ".lyncb"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "lyncb",
+        "scopeName": "source.lyncb",
+        "path": "./syntaxes/lyncb.tmLanguage.json"
+      }
+    ]
+  }
+}

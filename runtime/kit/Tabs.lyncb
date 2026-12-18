@@ -1,0 +1,22 @@
+*> @Namespace("App.Components")
+*> Tabs with a text each: <Tabs items={WS-TABS} />, where WS-TABS is JSON: [{"label":"About","text":"..."}, ...]
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. Tabs.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-ITEMS           PIC X(8192) VALUE "[]" IS JSON.
+       01 WS-OPEN            PIC 9(2)    VALUE 0 IS STATE.
+       PROCEDURE DIVISION.
+       RENDER-COMPONENT.
+           CALL "LYN-PROP-GET" USING "items" WS-ITEMS
+           RETURN (
+               <div class="tabs">
+                   <div role="tablist">
+                       {WS-ITEMS.map((t, i) => (
+                           <button type="button" role="tab" aria-selected={WS-OPEN = i ? "true" : "false"} class={WS-OPEN = i ? "tab active" : "tab"} onClick={MOVE i TO WS-OPEN}>{t.label}</button>
+                       ))}
+                   </div>
+                   {WS-ITEMS.filter((t, i) => i = WS-OPEN).map((t) => (<div role="tabpanel">{t.text}</div>))}
+               </div>
+           ).
+       END PROGRAM Tabs.

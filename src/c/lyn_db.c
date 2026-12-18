@@ -1,0 +1,505 @@
+#define _POSIX_C_SOURCE 200809L
+#include "lyn_db.h"
+
+#include <ctype.h>
+#include <sqlite3.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+static double now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
+}
+
+static bool is_ident_char(char c) {
+    return isalnum((unsigned char)c) || c == '_';
+}
+
+/* Inspect SQL for FROM/JOIN (read) and INSERT INTO / UPDATE / DELETE FROM (write) */
+static void detect_tables(LynDb *db, const char *sql) {
+    if (!db || !db->hook || !sql) return;
+    size_t len = strlen(sql);
+    for (size_t i = 0; i < len; i++) {
+        if (i > 0 && is_ident_char(sql[i - 1])) continue;
+        bool is_write = false;
+        size_t adv = 0;
+        if (lyn_strncasecmp(sql + i, "INTO", 4) == 0 && !is_ident_char(sql[i + 4])) {
+            is_write = true; adv = 4;
+        } else if (lyn_strncasecmp(sql + i, "UPDATE", 6) == 0 && !is_ident_char(sql[i + 6])) {
+            is_write = true; adv = 6;
+        } else if (lyn_strncasecmp(sql + i, "DELETE", 6) == 0 && !is_ident_char(sql[i + 6])) {
+            /* skip to FROM */
+            const char *f = sql + i + 6;
+            while (*f && isspace((unsigned char)*f)) f++;
+            if (lyn_strncasecmp(f, "FROM", 4) == 0 && !is_ident_char(f[4])) {
+                is_write = true; adv = (size_t)((f + 4) - (sql + i));
+            }
+        } else if (lyn_strncasecmp(sql + i, "FROM", 4) == 0 && !is_ident_char(sql[i + 4])) {
+            is_write = false; adv = 4;
+        } else if (lyn_strncasecmp(sql + i, "JOIN", 4) == 0 && !is_ident_char(sql[i + 4])) {
+            is_write = false; adv = 4;
+        }
+        if (adv > 0) {
+            size_t j = i + adv;
+            while (j < len && isspace((unsigned char)sql[j])) j++;
+            if (j < len && (sql[j] == '"' || sql[j] == '`' || sql[j] == '[')) j++;
+            size_t st = j;
+            while (j < len && is_ident_char(sql[j])) j++;
+            if (j > st && j - st < 64) {
+                char tbl[64];
+                memcpy(tbl, sql + st, j - st);
+                tbl[j - st] = '\0';
+                if (lyn_strcasecmp(tbl, "sqlite_master") != 0 && tbl[0] != '_') {
+                    db->hook(tbl, is_write, db->hook_ud);
+                }
+            }
+            i = j;
+        }
+    }
+}
+
+LynDb *lyn_db_open(const char *path) {
+    if (!path) path = ":memory:";
+    if (strcmp(path, ":memory:") != 0) {
+        const char *slash = strrchr(path, '/');
+        if (slash && slash > path) {
+            char *dir = lyn_strndup(path, (size_t)(slash - path));
+            lyn_mkdir_p(dir);
+            free(dir);
+        }
+    }
+    sqlite3 *h = NULL;
+    if (sqlite3_open(path, &h) != SQLITE_OK) {
+        if (h) sqlite3_close(h);
+        return NULL;
+    }
+    sqlite3_busy_timeout(h, 5000);
+    sqlite3_exec(h, "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;", NULL, NULL, NULL);
+    LynDb *db = (LynDb *)calloc(1, sizeof(LynDb));
+    db->sqlite_handle = h;
+    db->path = lyn_strdup(path);
+    pthread_mutex_init(&db->mu, NULL);
+    db->query_log = lyn_arr();
+    db->log_queries = true;
+    return db;
+}
+
+void lyn_db_close(LynDb *db) {
+    if (!db) return;
+    pthread_mutex_lock(&db->mu);
+    if (db->sqlite_handle) sqlite3_close((sqlite3 *)db->sqlite_handle);
+    db->sqlite_handle = NULL;
+    pthread_mutex_unlock(&db->mu);
+    pthread_mutex_destroy(&db->mu);
+    free(db->path);
+    lyn_free(db->query_log);
+    free(db);
+}
+
+void lyn_db_set_hook(LynDb *db, LynDbTableHook hook, void *ud) {
+    if (!db) return;
+    db->hook = hook;
+    db->hook_ud = ud;
+}
+
+static void bind_params(sqlite3_stmt *stmt, const LynVal *params) {
+    if (!params) return;
+    if (params->type == LYN_ARR) {
+        for (size_t i = 0; i < params->u.a.len; i++) {
+            int idx = (int)i + 1;
+            const LynVal *v = params->u.a.items[i];
+            if (!v || v->type == LYN_NULL) sqlite3_bind_null(stmt, idx);
+            else if (v->type == LYN_BOOL)  sqlite3_bind_int(stmt, idx, v->u.b ? 1 : 0);
+            else if (v->type == LYN_INT)   sqlite3_bind_int64(stmt, idx, v->u.i);
+            else if (v->type == LYN_DOUBLE) sqlite3_bind_double(stmt, idx, v->u.d);
+            else if (v->type == LYN_STR)   sqlite3_bind_text(stmt, idx, v->u.s.ptr, (int)v->u.s.len, SQLITE_TRANSIENT);
+            else {
+                char *js = lyn_json_stringify(v);
+                sqlite3_bind_text(stmt, idx, js, -1, SQLITE_TRANSIENT);
+                free(js);
+            }
+        }
+    } else if (params->type == LYN_OBJ) {
+        for (size_t i = 0; i < params->u.o.len; i++) {
+            char pname[128];
+            const char *k = params->u.o.entries[i].key;
+            if (k[0] == ':' || k[0] == '@' || k[0] == '$') snprintf(pname, sizeof(pname), "%s", k);
+            else snprintf(pname, sizeof(pname), ":%s", k);
+            int idx = sqlite3_bind_parameter_index(stmt, pname);
+            if (idx <= 0) continue;
+            const LynVal *v = params->u.o.entries[i].val;
+            if (!v || v->type == LYN_NULL) sqlite3_bind_null(stmt, idx);
+            else if (v->type == LYN_BOOL)  sqlite3_bind_int(stmt, idx, v->u.b ? 1 : 0);
+            else if (v->type == LYN_INT)   sqlite3_bind_int64(stmt, idx, v->u.i);
+            else if (v->type == LYN_DOUBLE) sqlite3_bind_double(stmt, idx, v->u.d);
+            else if (v->type == LYN_STR)   sqlite3_bind_text(stmt, idx, v->u.s.ptr, (int)v->u.s.len, SQLITE_TRANSIENT);
+            else {
+                char *js = lyn_json_stringify(v);
+                sqlite3_bind_text(stmt, idx, js, -1, SQLITE_TRANSIENT);
+                free(js);
+            }
+        }
+    }
+}
+
+static void record_query(LynDb *db, const char *sql, double elapsed_ms) {
+    if (!db->log_queries || !db->query_log) return;
+    if (lyn_arr_len(db->query_log) >= 200) {
+        lyn_free(db->query_log);
+        db->query_log = lyn_arr();
+    }
+    LynVal *entry = lyn_obj();
+    lyn_obj_set_str(entry, "sql", sql);
+    lyn_obj_set_double(entry, "ms", elapsed_ms);
+    lyn_arr_push(db->query_log, entry);
+}
+
+/* A failed statement is always in the server's log; the visitor never sees its text */
+static void db_failed(LynDb *db, const char *msg, const char *sql) {
+    snprintf(db->last_err, sizeof(db->last_err), "%s", msg);
+    char one_line[200];
+    size_t i = 0;
+    for (; sql[i] && i + 1 < sizeof(one_line); i++) one_line[i] = (unsigned char)sql[i] < 0x20 ? ' ' : sql[i];
+    one_line[i] = '\0';
+    if (!db->quiet) fprintf(stderr, "[lyn] SQL: %s in: %s\n", msg, one_line);
+}
+
+LynVal *lyn_db_query(LynDb *db, const char *sql, const LynVal *params) {
+    if (!db || !db->sqlite_handle || !sql) return lyn_arr();
+    pthread_mutex_lock(&db->mu);
+    double t0 = now_ms();
+    sqlite3 *h = (sqlite3 *)db->sqlite_handle;
+    sqlite3_stmt *stmt = NULL;
+    LynVal *rows = lyn_arr();
+    db->last_err[0] = '\0';
+
+    if (sqlite3_prepare_v2(h, sql, -1, &stmt, NULL) != SQLITE_OK) {
+        db_failed(db, sqlite3_errmsg(h), sql);
+        pthread_mutex_unlock(&db->mu);
+        return rows;
+    }
+    bind_params(stmt, params);
+    int ncols = sqlite3_column_count(stmt), step;
+    while ((step = sqlite3_step(stmt)) == SQLITE_ROW) {
+        LynVal *row = lyn_obj();
+        for (int c = 0; c < ncols; c++) {
+            const char *name = sqlite3_column_name(stmt, c);
+            int ct = sqlite3_column_type(stmt, c);
+            if (ct == SQLITE_NULL) lyn_obj_set(row, name, lyn_null());
+            else if (ct == SQLITE_INTEGER) lyn_obj_set_int(row, name, sqlite3_column_int64(stmt, c));
+            else if (ct == SQLITE_FLOAT)   lyn_obj_set_double(row, name, sqlite3_column_double(stmt, c));
+            else {
+                const char *txt = (const char *)sqlite3_column_text(stmt, c);
+                int bytes = sqlite3_column_bytes(stmt, c);
+                lyn_obj_set(row, name, lyn_strn(txt ? txt : "", (size_t)bytes));
+            }
+        }
+        lyn_arr_push(rows, row);
+    }
+    if (step != SQLITE_DONE) db_failed(db, sqlite3_errmsg(h), sql);
+    sqlite3_finalize(stmt);
+    record_query(db, sql, now_ms() - t0);
+    pthread_mutex_unlock(&db->mu);
+    detect_tables(db, sql);
+    return rows;
+}
+
+LynVal *lyn_db_query_one(LynDb *db, const char *sql, const LynVal *params) {
+    LynVal *rows = lyn_db_query(db, sql, params);
+    LynVal *first = NULL;
+    if (lyn_arr_len(rows) > 0) first = lyn_clone(lyn_arr_get(rows, 0));
+    lyn_free(rows);
+    return first;
+}
+
+int64_t lyn_db_exec(LynDb *db, const char *sql, const LynVal *params) {
+    if (!db || !db->sqlite_handle || !sql) return -1;
+    pthread_mutex_lock(&db->mu);
+    double t0 = now_ms();
+    sqlite3 *h = (sqlite3 *)db->sqlite_handle;
+    sqlite3_stmt *stmt = NULL;
+    db->last_err[0] = '\0';
+
+    if (sqlite3_prepare_v2(h, sql, -1, &stmt, NULL) != SQLITE_OK) {
+        db_failed(db, sqlite3_errmsg(h), sql);
+        pthread_mutex_unlock(&db->mu);
+        return -1;
+    }
+    bind_params(stmt, params);
+    int rc = sqlite3_step(stmt);
+    if (rc != SQLITE_DONE && rc != SQLITE_ROW) {
+        db_failed(db, sqlite3_errmsg(h), sql);
+        sqlite3_finalize(stmt);
+        pthread_mutex_unlock(&db->mu);
+        return -1;
+    }
+    int64_t ch = sqlite3_changes(h);
+    sqlite3_finalize(stmt);
+    record_query(db, sql, now_ms() - t0);
+    pthread_mutex_unlock(&db->mu);
+    detect_tables(db, sql);
+    return ch;
+}
+
+bool lyn_db_exec_script(LynDb *db, const char *sql) {
+    if (!db || !db->sqlite_handle || !sql) return false;
+    pthread_mutex_lock(&db->mu);
+    sqlite3 *h = (sqlite3 *)db->sqlite_handle;
+    char *err = NULL;
+    int rc = sqlite3_exec(h, sql, NULL, NULL, &err);
+    if (err) {
+        db_failed(db, err, sql);
+        sqlite3_free(err);
+    }
+    pthread_mutex_unlock(&db->mu);
+    return rc == SQLITE_OK;
+}
+
+int64_t lyn_db_last_insert_id(LynDb *db) {
+    if (!db || !db->sqlite_handle) return 0;
+    pthread_mutex_lock(&db->mu);
+    int64_t id = sqlite3_last_insert_rowid((sqlite3 *)db->sqlite_handle);
+    pthread_mutex_unlock(&db->mu);
+    return id;
+}
+
+int64_t lyn_db_changes(LynDb *db) {
+    if (!db || !db->sqlite_handle) return 0;
+    pthread_mutex_lock(&db->mu);
+    int64_t c = sqlite3_changes((sqlite3 *)db->sqlite_handle);
+    pthread_mutex_unlock(&db->mu);
+    return c;
+}
+
+/* Called after every request: work that was begun and not committed must not leak into the next
+ * visitor's request, which uses the same connection. True when something was rolled back. */
+bool lyn_db_end_request(LynDb *db) {
+    if (!db || !db->sqlite_handle) return false;
+    pthread_mutex_lock(&db->mu);
+    bool open = !sqlite3_get_autocommit((sqlite3 *)db->sqlite_handle);
+    if (open) sqlite3_exec((sqlite3 *)db->sqlite_handle, "ROLLBACK", NULL, NULL, NULL);
+    pthread_mutex_unlock(&db->mu);
+    return open;
+}
+
+/* A column that holds a secret: never in exports, Studio, the console or the signed-in user's data */
+bool lyn_db_is_secret_column(const char *name) {
+    static const char *const PARTS[] = {"password","passwd","pass_hash","pin_hash","secret","token","api_key","private_key","otp","salt",NULL};
+    char low[128];
+    size_t i = 0;
+    for (; name && name[i] && i + 1 < sizeof(low); i++) low[i] = (char)tolower((unsigned char)name[i]);
+    low[i] = '\0';
+    for (int k = 0; PARTS[k]; k++) if (strstr(low, PARTS[k])) return true;
+    return false;
+}
+
+void lyn_db_drop_secrets(LynVal *row) {
+    if (!row) return;
+    if (row->type == LYN_ARR) {
+        for (size_t i = 0; i < row->u.a.len; i++) lyn_db_drop_secrets(row->u.a.items[i]);
+    } else if (row->type == LYN_OBJ) {
+        for (size_t i = row->u.o.len; i-- > 0;) {
+            if (lyn_db_is_secret_column(row->u.o.entries[i].key)) {
+                char *k = lyn_strdup(row->u.o.entries[i].key);
+                lyn_obj_del(row, k);
+                free(k);
+            }
+        }
+    }
+}
+
+bool lyn_db_begin(LynDb *db)    { return lyn_db_exec(db, "BEGIN IMMEDIATE", NULL) >= 0; }
+bool lyn_db_commit(LynDb *db)   { return lyn_db_exec(db, "COMMIT", NULL) >= 0; }
+bool lyn_db_rollback(LynDb *db) { return lyn_db_exec(db, "ROLLBACK", NULL) >= 0; }
+
+LynVal *lyn_db_tables(LynDb *db) {
+    LynVal *rows = lyn_db_query(db, "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name", NULL);
+    LynVal *out = lyn_arr();
+    for (size_t i = 0; i < lyn_arr_len(rows); i++) {
+        lyn_arr_push(out, lyn_str(lyn_obj_get_str(lyn_arr_get(rows, i), "name", "")));
+    }
+    lyn_free(rows);
+    return out;
+}
+
+LynVal *lyn_db_table_info(LynDb *db, const char *table) {
+    if (!table) return lyn_arr();
+    /* Validate identifier strictly to prevent SQL injection in PRAGMA */
+    for (const char *p = table; *p; p++) {
+        if (!is_ident_char(*p)) return lyn_arr();
+    }
+    char sql[128];
+    snprintf(sql, sizeof(sql), "PRAGMA table_info(%s)", table);
+    return lyn_db_query(db, sql, NULL);
+}
+
+/* ---------------- Migrations ---------------- */
+
+bool lyn_migrator_init(LynDb *db) {
+    return lyn_db_exec_script(db,
+        "CREATE TABLE IF NOT EXISTS _lyn_migrations ("
+        "id TEXT PRIMARY KEY, batch INTEGER NOT NULL, applied_at TEXT NOT NULL)");
+}
+
+int lyn_migrator_run(LynDb *db, const LynMigration *migs, size_t count) {
+    if (!lyn_migrator_init(db)) return -1;
+    LynVal *row = lyn_db_query_one(db, "SELECT COALESCE(MAX(batch), 0) AS b FROM _lyn_migrations", NULL);
+    int64_t batch = row ? lyn_obj_get_int(row, "b", 0) + 1 : 1;
+    lyn_free(row);
+    int applied = 0;
+    for (size_t i = 0; i < count; i++) {
+        LynVal *p = lyn_arr(); lyn_arr_push(p, lyn_str(migs[i].id));
+        LynVal *ex = lyn_db_query_one(db, "SELECT id FROM _lyn_migrations WHERE id = ?", p);
+        lyn_free(p);
+        if (ex) { lyn_free(ex); continue; }
+        if (!lyn_db_exec_script(db, migs[i].up_sql)) return -1;
+        LynVal *ins = lyn_arr();
+        lyn_arr_push(ins, lyn_str(migs[i].id));
+        lyn_arr_push(ins, lyn_int(batch));
+        lyn_db_exec(db, "INSERT INTO _lyn_migrations (id, batch, applied_at) VALUES (?, ?, datetime('now'))", ins);
+        lyn_free(ins);
+        applied++;
+    }
+    return applied;
+}
+
+bool lyn_migrator_rollback(LynDb *db, const LynMigration *migs, size_t count) {
+    if (!lyn_migrator_init(db)) return false;
+    LynVal *row = lyn_db_query_one(db, "SELECT MAX(batch) AS b FROM _lyn_migrations", NULL);
+    int64_t batch = row ? lyn_obj_get_int(row, "b", 0) : 0;
+    lyn_free(row);
+    if (batch <= 0) return true;
+    LynVal *p = lyn_arr(); lyn_arr_push(p, lyn_int(batch));
+    LynVal *rows = lyn_db_query(db, "SELECT id FROM _lyn_migrations WHERE batch = ? ORDER BY id DESC", p);
+    lyn_free(p);
+    for (size_t i = 0; i < lyn_arr_len(rows); i++) {
+        const char *mid = lyn_obj_get_str(lyn_arr_get(rows, i), "id", "");
+        for (size_t j = 0; j < count; j++) {
+            if (strcmp(migs[j].id, mid) == 0 && migs[j].down_sql) {
+                lyn_db_exec_script(db, migs[j].down_sql);
+                break;
+            }
+        }
+        LynVal *dp = lyn_arr(); lyn_arr_push(dp, lyn_str(mid));
+        lyn_db_exec(db, "DELETE FROM _lyn_migrations WHERE id = ?", dp);
+        lyn_free(dp);
+    }
+    lyn_free(rows);
+    return true;
+}
+
+LynVal *lyn_migrator_status(LynDb *db, const LynMigration *migs, size_t count) {
+    lyn_migrator_init(db);
+    LynVal *out = lyn_arr();
+    for (size_t i = 0; i < count; i++) {
+        LynVal *p = lyn_arr(); lyn_arr_push(p, lyn_str(migs[i].id));
+        LynVal *ex = lyn_db_query_one(db, "SELECT batch, applied_at FROM _lyn_migrations WHERE id = ?", p);
+        lyn_free(p);
+        LynVal *item = lyn_obj();
+        lyn_obj_set_str(item, "id", migs[i].id);
+        lyn_obj_set_bool(item, "applied", ex != NULL);
+        if (ex) {
+            lyn_obj_set_int(item, "batch", lyn_obj_get_int(ex, "batch", 0));
+            lyn_obj_set_str(item, "applied_at", lyn_obj_get_str(ex, "applied_at", ""));
+        }
+        lyn_free(ex);
+        lyn_arr_push(out, item);
+    }
+    return out;
+}
+
+/* ---------------- ActiveRecord Model (H-27 Fail-Closed guarded=["*"]) ---------------- */
+
+static bool list_contains(const char **list, const char *item) {
+    if (!list) return false;
+    for (size_t i = 0; list[i]; i++) {
+        if (strcmp(list[i], item) == 0) return true;
+    }
+    return false;
+}
+
+LynVal *lyn_model_filter_attrs(const LynModelSchema *schema, const LynVal *attrs) {
+    LynVal *filtered = lyn_obj();
+    if (!schema || !attrs || attrs->type != LYN_OBJ) return filtered;
+    /* H-27: Fail closed when fillable is empty/NULL and guarded is not explicitly empty */
+    bool guarded_all = (!schema->guarded) || list_contains(schema->guarded, "*");
+    for (size_t i = 0; i < attrs->u.o.len; i++) {
+        const char *k = attrs->u.o.entries[i].key;
+        bool valid_ident = k[0] != '\0';
+        for (const char *p = k; *p; p++) if (!is_ident_char(*p)) { valid_ident = false; break; }
+        if (!valid_ident) continue;
+        if (schema->fillable) {
+            if (!list_contains(schema->fillable, k)) continue;
+        } else if (guarded_all || list_contains(schema->guarded, k)) {
+            continue;
+        }
+        lyn_obj_set(filtered, k, lyn_clone(attrs->u.o.entries[i].val));
+    }
+    return filtered;
+}
+
+int64_t lyn_model_create(LynDb *db, const LynModelSchema *schema, const LynVal *attrs) {
+    LynVal *f = lyn_model_filter_attrs(schema, attrs);
+    if (f->u.o.len == 0) { lyn_free(f); return -1; }
+    LynBuf sql, vals;
+    lynbuf_init(&sql); lynbuf_init(&vals);
+    LynVal *params = lyn_arr();
+    lynbuf_appendf(&sql, "INSERT INTO %s (", schema->table);
+    for (size_t i = 0; i < f->u.o.len; i++) {
+        if (i > 0) { lynbuf_puts(&sql, ", "); lynbuf_puts(&vals, ", "); }
+        lynbuf_puts(&sql, f->u.o.entries[i].key);
+        lynbuf_putc(&vals, '?');
+        lyn_arr_push(params, lyn_clone(f->u.o.entries[i].val));
+    }
+    lynbuf_appendf(&sql, ") VALUES (%s)", vals.data);
+    int64_t rc = lyn_db_exec(db, sql.data, params);
+    int64_t id = (rc >= 0) ? lyn_db_last_insert_id(db) : -1;
+    lynbuf_free(&sql); lynbuf_free(&vals); lyn_free(params); lyn_free(f);
+    return id;
+}
+
+bool lyn_model_update(LynDb *db, const LynModelSchema *schema, int64_t id, const LynVal *attrs) {
+    LynVal *f = lyn_model_filter_attrs(schema, attrs);
+    if (f->u.o.len == 0) { lyn_free(f); return false; }
+    LynBuf sql;
+    lynbuf_init(&sql);
+    LynVal *params = lyn_arr();
+    lynbuf_appendf(&sql, "UPDATE %s SET ", schema->table);
+    for (size_t i = 0; i < f->u.o.len; i++) {
+        if (i > 0) lynbuf_puts(&sql, ", ");
+        lynbuf_appendf(&sql, "%s = ?", f->u.o.entries[i].key);
+        lyn_arr_push(params, lyn_clone(f->u.o.entries[i].val));
+    }
+    lynbuf_appendf(&sql, " WHERE %s = ?", schema->pk ? schema->pk : "id");
+    lyn_arr_push(params, lyn_int(id));
+    int64_t rc = lyn_db_exec(db, sql.data, params);
+    lynbuf_free(&sql); lyn_free(params); lyn_free(f);
+    return rc >= 0;
+}
+
+LynVal *lyn_model_find(LynDb *db, const LynModelSchema *schema, int64_t id) {
+    char sql[128];
+    snprintf(sql, sizeof(sql), "SELECT * FROM %s WHERE %s = ?", schema->table, schema->pk ? schema->pk : "id");
+    LynVal *p = lyn_arr(); lyn_arr_push(p, lyn_int(id));
+    LynVal *row = lyn_db_query_one(db, sql, p);
+    lyn_free(p);
+    return row;
+}
+
+LynVal *lyn_model_all(LynDb *db, const LynModelSchema *schema) {
+    char sql[128];
+    snprintf(sql, sizeof(sql), "SELECT * FROM %s", schema->table);
+    return lyn_db_query(db, sql, NULL);
+}
+
+bool lyn_model_delete(LynDb *db, const LynModelSchema *schema, int64_t id) {
+    char sql[128];
+    snprintf(sql, sizeof(sql), "DELETE FROM %s WHERE %s = ?", schema->table, schema->pk ? schema->pk : "id");
+    LynVal *p = lyn_arr(); lyn_arr_push(p, lyn_int(id));
+    int64_t rc = lyn_db_exec(db, sql, p);
+    lyn_free(p);
+    return rc > 0;
+}

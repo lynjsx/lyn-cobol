@@ -1,0 +1,88 @@
+*> @Namespace("Coop.Pages")
+*> @Use("Coop.Store")
+*> @Use("Coop.Components")
+*> BayaniCoop Loans & Co-Makers Portal (/loans) — Real GnuCOBOL COMP-3 Amortization
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. Loans.
+
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-MEM             PIC X(2048) VALUE SPACES.
+       01 WS-P1              PIC X(64)   VALUE SPACES.
+       01 WS-STAFF-OK        BINARY-LONG VALUE 0.
+       01 WS-CONFIGS         PIC X(16384)  VALUE "[]" IS JSON.
+       01 WS-ALL-LOANS       PIC X(16384)  VALUE "[]" IS JSON.
+       01 WS-SAMPLE-QUOTE    PIC X(1024)   VALUE "{}" IS JSON.
+       01 WS-S-CID           BINARY-LONG   VALUE 1.
+       01 WS-S-PRINC         BINARY-DOUBLE VALUE 3000000.
+       01 WS-S-RATE          BINARY-LONG   VALUE 1200.
+       01 WS-S-TERM          BINARY-LONG   VALUE 12.
+       01 WS-S-FEE           BINARY-LONG   VALUE 200.
+       01 WS-S-FLAT          BINARY-LONG   VALUE 0.
+       01 WS-CONFIG-ID       PIC 9(2)      VALUE 1 IS STATE.
+       01 WS-PRINCIPAL       PIC 9(8)      VALUE 30000 IS STATE.
+       01 WS-TERM-MONTHS     PIC 9(2)      VALUE 12 IS STATE.
+       01 WS-PURPOSE         PIC X(128)    VALUE "Home improvement" IS STATE.
+       01 WS-ERROR           PIC X(256)   VALUE SPACES IS STATE.
+
+       PROCEDURE DIVISION.
+       RENDER-COMPONENT.
+           CALL "LYN-PAGE-TITLE" USING "Loans & Co-Makers — BayaniCoop"
+           CALL "PAGE-MEMBER" USING WS-MEM WS-P1 WS-STAFF-OK
+           IF WS-MEM = SPACES
+               GOBACK
+           END-IF
+           CALL "LYN-DB-QUERY" USING "SELECT * FROM loan_configs WHERE active=1 ORDER BY id ASC" "[]" WS-CONFIGS
+           CALL "LYN-DB-QUERY" USING
+               "SELECT l.*, m.name AS member_name, c.name AS config_name FROM loans l JOIN members m ON l.member_id=m.id JOIN loan_configs c ON l.config_id=c.id ORDER BY l.id DESC"
+               "[]" WS-ALL-LOANS
+           CALL "LYN-AMORT-JSON" USING WS-S-CID WS-S-PRINC WS-S-RATE WS-S-TERM WS-S-FEE WS-S-FLAT WS-SAMPLE-QUOTE
+           RETURN (
+               <div>
+                   <div class="stat-grid">
+                       <div class="stat-card"><div class="stat-label">Sample ₱30k / 12m Monthly (REG)</div><div class="stat-value">{Fmt.money(WS-SAMPLE-QUOTE.monthlyPayment, "₱")}</div></div>
+                       <div class="stat-card"><div class="stat-label">Processing Fee (2%)</div><div class="stat-value">{Fmt.money(WS-SAMPLE-QUOTE.processingFee, "₱")}</div></div>
+                       <div class="stat-card"><div class="stat-label">Net Proceeds</div><div class="stat-value">{Fmt.money(WS-SAMPLE-QUOTE.netProceeds, "₱")}</div></div>
+                       <div class="stat-card"><div class="stat-label">Total Payable</div><div class="stat-value">{Fmt.money(WS-SAMPLE-QUOTE.totalPayable, "₱")}</div></div>
+                   </div>
+
+                   <div class="card" style="margin-top:20px">
+                       <h3>Loan Products ({WS-CONFIGS.length})</h3>
+                       <table class="table">
+                           <thead><tr><th>Code</th><th>Product</th><th>Rate</th><th>Method</th><th>Limits</th><th>Co-Makers</th></tr></thead>
+                           <tbody>
+                               {WS-CONFIGS.map((c) => (
+                                   <tr><td><span class="badge badge-primary">{c.code}</span></td><td>{c.name}</td><td>{c.interest_rate_annual}% p.a.</td><td>{c.interest_method}</td><td>{Fmt.money(c.min_amount, "₱")} – {Fmt.money(c.max_amount, "₱")}</td><td>{c.required_comakers}</td></tr>
+                               ))}
+                           </tbody>
+                       </table>
+                   </div>
+
+                   <div class="card" style="margin-top:20px">
+                       <h3>Apply for Loan</h3>
+                       <form class="stack" onSubmit={PREVENT-DEFAULT; CALL "applyLoan" USING WS-CONFIG-ID WS-PRINCIPAL WS-TERM-MONTHS WS-PURPOSE
+                                   ON EXCEPTION MOVE EVENT-ERROR TO WS-ERROR NOT ON EXCEPTION RELOAD END-CALL}>
+                           <label class="form-field"><span>Loan Config ID</span><input type="number" value={WS-CONFIG-ID} onInput={MOVE EVENT-VALUE TO WS-CONFIG-ID} /></label>
+                           <label class="form-field"><span>Principal (₱)</span><input type="number" value={WS-PRINCIPAL} onInput={MOVE EVENT-VALUE TO WS-PRINCIPAL} /></label>
+                           <label class="form-field"><span>Term (months)</span><input type="number" value={WS-TERM-MONTHS} onInput={MOVE EVENT-VALUE TO WS-TERM-MONTHS} /></label>
+                           <label class="form-field"><span>Purpose</span><input value={WS-PURPOSE} onInput={MOVE EVENT-VALUE TO WS-PURPOSE} /></label>
+                           <button type="submit" class="btn btn-primary">Submit Loan Application</button>
+                           {WS-ERROR != "" ? <div class="alert alert-danger">{WS-ERROR}</div> : null}
+                       </form>
+                   </div>
+
+                   <div class="card" style="margin-top:20px">
+                       <h3>Cooperative Loan Ledger ({WS-ALL-LOANS.length})</h3>
+                       <table class="table">
+                           <thead><tr><th>Loan No.</th><th>Member</th><th>Product</th><th>Principal</th><th>Monthly</th><th>Status</th></tr></thead>
+                           <tbody>
+                               {WS-ALL-LOANS.map((l) => (
+                                   <tr><td>{l.loan_no}</td><td>{l.member_name}</td><td>{l.config_name}</td><td>{Fmt.money(l.principal, "₱")}</td><td>{Fmt.money(l.monthly_payment, "₱")}</td><td><span class="badge">{l.status}</span></td></tr>
+                               ))}
+                           </tbody>
+                       </table>
+                   </div>
+                   <CoMakerCheck />
+               </div>
+           ).
+       END PROGRAM Loans.

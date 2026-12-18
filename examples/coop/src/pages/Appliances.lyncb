@@ -1,0 +1,42 @@
+*> @Namespace("Coop.Pages")
+*> @Use("Coop.Store")
+*> BayaniCoop Appliance Loans Page (/appliances)
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. Appliances.
+
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-MEM             PIC X(2048) VALUE SPACES.
+       01 WS-P1              PIC X(64)   VALUE SPACES.
+       01 WS-STAFF-OK        BINARY-LONG VALUE 0.
+       01 WS-ITEMS           PIC X(16384) VALUE "[]" IS JSON.
+
+       PROCEDURE DIVISION.
+       RENDER-COMPONENT.
+           CALL "LYN-PAGE-TITLE" USING "Appliance Loans — BayaniCoop"
+           CALL "PAGE-MEMBER" USING WS-MEM WS-P1 WS-STAFF-OK
+           IF WS-MEM = SPACES
+               GOBACK
+           END-IF
+           CALL "LYN-DB-QUERY" USING "SELECT * FROM store_products WHERE appliance_eligible=1 ORDER BY id ASC" "[]" WS-ITEMS
+           RETURN (
+               <div class="card">
+                   <h3>Appliance-Eligible Catalog ({WS-ITEMS.length})</h3>
+                   <table class="table">
+                       <thead><tr><th>SKU</th><th>Appliance</th><th>Member Price</th><th>12m Est. Monthly</th><th>Warranty</th><th>Stock</th></tr></thead>
+                       <tbody>
+                           {WS-ITEMS.map((p) => (
+                               <tr>
+                                   <td><span class="badge">{p.sku}</span></td>
+                                   <td><strong>{p.name}</strong></td>
+                                   <td>{Fmt.money(p.member_price, "₱")}</td>
+                                   <td>{Fmt.money(Cobol.amortCalc(p.member_price, 10.0, 12, 1.5, true).monthly_payment, "₱")}/mo</td>
+                                   <td>{p.warranty_months} mos</td>
+                                   <td>{p.stock}</td>
+                               </tr>
+                           ))}
+                       </tbody>
+                   </table>
+               </div>
+           ).
+       END PROGRAM Appliances.

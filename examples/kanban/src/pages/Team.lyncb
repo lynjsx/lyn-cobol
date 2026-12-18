@@ -1,0 +1,30 @@
+*> @Namespace("Kanban.Pages")
+*> SprintFlow Team & Digest Page (/team)
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. Team.
+
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-MEMBERS         PIC X(8192) VALUE "[]" IS JSON.
+
+       PROCEDURE DIVISION.
+       RENDER-COMPONENT.
+           CALL "LYN-PAGE-TITLE" USING "Team & Digest — SprintFlow"
+           CALL "LYN-DB-QUERY" USING "SELECT u.id, u.name, u.role, u.title, u.avatar_color, u.capacity_pts, (SELECT COALESCE(SUM(t.story_points),0) FROM tasks t JOIN columns c ON t.column_id=c.id WHERE t.assignee_id=u.id AND c.is_done=0) AS open_pts FROM users u ORDER BY u.id ASC" "[]" WS-MEMBERS
+           RETURN (
+               <div class="page">
+                   <div class="page-head"><div><div class="kicker">CAPACITY &amp; COLLABORATION</div><h1>Team &amp; Digest</h1></div></div>
+                   <div class="card-grid">
+                       {WS-MEMBERS.map((m) => (
+                           <div class="panel">
+                               <div class="persona-row">
+                                   <div class="avatar" style={"background:" & m.avatar_color}>{m.name.slice(0, 2).toUpperCase()}</div>
+                                   <div><strong>{m.name}</strong><div class="small muted">{m.role.toUpperCase()} · {m.title}</div></div>
+                               </div>
+                               <div class="small muted" style="margin-top:12px">Open load: {m.open_pts} / {m.capacity_pts} pts</div>
+                           </div>
+                       ))}
+                   </div>
+               </div>
+           ).
+       END PROGRAM Team.

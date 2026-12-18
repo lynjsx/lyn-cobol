@@ -1,0 +1,31 @@
+// `lyncb check` names every mistake with its file and line, and says nothing about what is right.
+// node tests/test_check.mjs
+import { app, check, done, program, run } from './lib.mjs';
+
+const field = '       01 WS-N               PIC 9(4)    VALUE 1 IS STATE.';
+const page = (markup, above = '', before = '') => program('Index', field, `${before}           RETURN ( ${markup} ).`, above);
+const wrong = {
+  'an unknown field': [page('<p>{WS-MISSING}</p>'), /:7: WS-MISSING isn't declared/],
+  'an unknown field in an event': [page('<p onClick={ADD 1 TO WS-MISSING}>x</p>'), /:7: .*WS-MISSING/],
+  'an unknown component': [page('<Nope />'), /:7: There is no component Nope/],
+  'an unknown function': [page('<p onClick={CALL "nope"}>x</p>'), /:7: There is no program or function nope/],
+  'an unknown host call': [page('<p>x</p>', '', '           CALL "LYN-PAGE-TITEL" USING "x"\n'), /:7: .*LYN-PAGE-TITEL/],
+  'a tag that is not closed': [page('<p><b>x</p>'), /:7: /],
+  'a misspelled guard': [page('<p>x</p>', '*> @Permision("a")\n'), /:1: There is no annotation @Permision/],
+  'a permission nobody has': [page('<p>x</p>', '*> @Permission("a.b")\n'), /:1: No role has the permission "a\.b"/],
+  'COBOL that cobc refuses': [page('<p>x</p>', '', '           MOVE 1 TO\n'), /:[78]: /],
+  'two programs with one name': [page('<p>x</p>') + page('<p>y</p>'), /:\d+: .*Index/],
+};
+for (const [what, [text, message]] of Object.entries(wrong)) {
+  const r = await run(['check', app('check', { 'src/pages/Index.lyncb': text })]);
+  check(r.code === 1 && r.out.split('\n').some(l => /Index\.lyncb:\d+: /.test(l) && message.test(l)), `reports ${what}`, r.out);
+}
+const right = app('check', { 'src/pages/Index.lyncb': page('<p onClick={ADD 1 TO WS-N}>{WS-N}</p>') });
+check((await run(['check', right])).out.startsWith('OK'), 'and nothing about a right page');
+const kit = (await run(['ui:list'])).out.match(/^ +\w+/gm).map(x => x.trim());
+check(kit.length >= 9, 'the kit has components', kit);
+for (const name of kit) { const r = await run(['ui:add', name, right]); check(r.code === 0, `ui:add ${name}`, r.out); }
+const all = await run(['check', right]);
+check(all.code === 0, 'the whole kit compiles', all.out);
+check((await run(['ui:add', kit[0], right])).code !== 0, 'ui:add leaves a file that exists alone');
+done('Check');

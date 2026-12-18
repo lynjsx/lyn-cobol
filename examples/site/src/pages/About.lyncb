@@ -1,0 +1,20 @@
+*> @Namespace("Site.Pages")
+*> Static About page: /about — 0 bytes of component JS emitted!
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. About.
+
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+
+       PROCEDURE DIVISION.
+       RENDER-COMPONENT.
+           CALL "LYN-PAGE-TITLE" USING "About us"
+           CALL "LYN-PAGE-HEAD" USING "<meta name=""description"" content=""Who sells the tea"" />"
+           RETURN (
+               <section>
+                   <h1>About us</h1>
+                   <p>A small shop. This page has no interactive parts, so it ships no JavaScript of its own.</p>
+                   <p><a href="/nowhere">A broken link</a> shows the NotFound page.</p>
+               </section>
+           ).
+       END PROGRAM About.

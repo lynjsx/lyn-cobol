@@ -1,0 +1,9 @@
+{
+  "name": "BayaniCoop",
+  "database": "data/coop.sqlite",
+  "sessionCookie": "bayanicoop_session",
+  "port": 8084,
+  "auth": {
+    "table": "members"
+  }
+}

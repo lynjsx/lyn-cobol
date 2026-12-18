@@ -1,0 +1,235 @@
+*> @Namespace("Roster.Store")
+*> ShiftGrid — Native GnuCOBOL Store, 5 Depts, 12 Staff, 46 Shifts, COMP-3 Payroll & RPCs
+*> @Init
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. ROSTER-INIT.
+
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-COUNT           BINARY-DOUBLE VALUE 0.
+       01 WS-PW-HASH         PIC X(256) VALUE SPACES.
+       01 WS-PARAMS          PIC X(512) VALUE SPACES.
+
+       PROCEDURE DIVISION.
+       INIT-MAIN.
+           CALL "LYN-DB-EXEC-SCRIPT" USING "CREATE TABLE IF NOT EXISTS departments (id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT UNIQUE NOT NULL, name TEXT NOT NULL, color TEXT NOT NULL, min_daily_staff INTEGER DEFAULT 2, weekly_budget REAL DEFAULT 3000.0);"
+           CALL "LYN-DB-EXEC-SCRIPT" USING "CREATE TABLE IF NOT EXISTS employees (id INTEGER PRIMARY KEY AUTOINCREMENT, department_id INTEGER NOT NULL, name TEXT NOT NULL, email TEXT UNIQUE NOT NULL, password_hash TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'staff', title TEXT DEFAULT '', hourly_rate REAL DEFAULT 25.0, max_hours_week INTEGER DEFAULT 40, skills TEXT DEFAULT '', active INTEGER DEFAULT 1);"
+           CALL "LYN-DB-EXEC-SCRIPT" USING "CREATE TABLE IF NOT EXISTS shifts (id INTEGER PRIMARY KEY AUTOINCREMENT, employee_id INTEGER, department_id INTEGER NOT NULL, work_date TEXT NOT NULL, start_time TEXT NOT NULL, end_time TEXT NOT NULL, break_mins INTEGER DEFAULT 30, shift_type TEXT DEFAULT 'morning', status TEXT DEFAULT 'published', notes TEXT DEFAULT '');"
+           CALL "LYN-DB-EXEC-SCRIPT" USING "CREATE TABLE IF NOT EXISTS time_off (id INTEGER PRIMARY KEY AUTOINCREMENT, employee_id INTEGER NOT NULL, start_date TEXT NOT NULL, end_date TEXT NOT NULL, type TEXT DEFAULT 'pto', reason TEXT DEFAULT '', status TEXT DEFAULT 'pending');"
+           CALL "LYN-DB-EXEC-SCRIPT" USING "CREATE TABLE IF NOT EXISTS shift_swaps (id INTEGER PRIMARY KEY AUTOINCREMENT, shift_id INTEGER NOT NULL, requester_id INTEGER NOT NULL, target_id INTEGER, reason TEXT DEFAULT '', status TEXT DEFAULT 'pending');"
+           CALL "LYN-DB-EXEC-SCRIPT" USING "CREATE TABLE IF NOT EXISTS payroll_exports (job_id INTEGER PRIMARY KEY, employee_id INTEGER NOT NULL);"
+
+           CALL "LYN-LIVE-ALLOW" USING "shifts" "auth"
+           CALL "LYN-LIVE-ALLOW" USING "time_off" "auth"
+           CALL "LYN-LIVE-ALLOW" USING "job:*" "owner"
+
+           CALL "LYN-PERM-DEFINE-ROLE" USING "manager" "Full scheduling, approval, and payroll export access"
+           CALL "LYN-PERM-DEFINE-ROLE" USING "lead" "Department scheduling and swap approvals"
+           CALL "LYN-PERM-DEFINE-ROLE" USING "staff" "Claim open shifts and submit requests"
+           CALL "LYN-PERM-GRANT-ROLE" USING "manager" "*"
+           CALL "LYN-PERM-GRANT-ROLE" USING "lead" "shifts.*"
+           CALL "LYN-PERM-GRANT-ROLE" USING "lead" "payroll.export"
+           CALL "LYN-PERM-GRANT-ROLE" USING "staff" "shifts.claim"
+
+           CALL "LYN-DB-SCALAR-INT" USING "SELECT COUNT(*) FROM departments" "[]" WS-COUNT
+           IF WS-COUNT > 0
+               GOBACK
+           END-IF
+
+           CALL "LYN-DB-EXEC-SCRIPT" USING "INSERT INTO departments (code,name,color,min_daily_staff,weekly_budget) VALUES ('ER','Emergency Care','#ef4444',3,6200.0),('ICU','Intensive Care','#6366f1',2,5400.0),('DESK','Front Desk & Intake','#0ea5e9',2,3200.0);"
+           CALL "LYN-DB-EXEC-SCRIPT" USING "INSERT INTO departments (code,name,color,min_daily_staff,weekly_budget) VALUES ('PHARM','Pharmacy','#10b981',2,4400.0),('OPS','Logistics & Dispatch','#f59e0b',1,2800.0);"
+
+           CALL "LYN-AUTH-HASH" USING "demo1234" WS-PW-HASH
+           CALL "LYN-JSON-ARR1" USING WS-PW-HASH WS-PARAMS
+
+           CALL "LYN-DB-EXEC" USING "INSERT INTO employees (department_id,name,email,password_hash,role,title,hourly_rate,max_hours_week,skills) VALUES (1,'Elena Vance','elena@shiftgrid.io',?,'manager','Operations Manager',48.0,40,'ACLS,Triage,Scheduling')" WS-PARAMS
+           CALL "LYN-DB-EXEC" USING "INSERT INTO employees (department_id,name,email,password_hash,role,title,hourly_rate,max_hours_week,skills) VALUES (1,'Marcus Reyes','marcus@shiftgrid.io',?,'lead','Charge Nurse',42.0,40,'ACLS,Trauma,PALS')" WS-PARAMS
+           CALL "LYN-DB-EXEC" USING "INSERT INTO employees (department_id,name,email,password_hash,role,title,hourly_rate,max_hours_week,skills) VALUES (1,'Priya Nair','priya@shiftgrid.io',?,'staff','ER RN',36.0,36,'ACLS,Triage')" WS-PARAMS
+           CALL "LYN-DB-EXEC" USING "INSERT INTO employees (department_id,name,email,password_hash,role,title,hourly_rate,max_hours_week,skills) VALUES (1,'Devon Brooks','devon@shiftgrid.io',?,'staff','ER Paramedic',31.0,40,'BLS,Trauma')" WS-PARAMS
+           CALL "LYN-DB-EXEC" USING "INSERT INTO employees (department_id,name,email,password_hash,role,title,hourly_rate,max_hours_week,skills) VALUES (2,'Hannah Lind','hannah@shiftgrid.io',?,'lead','ICU Lead RN',44.0,40,'CCRN,Ventilator,ACLS')" WS-PARAMS
+           CALL "LYN-DB-EXEC" USING "INSERT INTO employees (department_id,name,email,password_hash,role,title,hourly_rate,max_hours_week,skills) VALUES (2,'Kenji Sato','kenji@shiftgrid.io',?,'staff','Critical Care RN',39.0,36,'CCRN,ACLS')" WS-PARAMS
+           CALL "LYN-DB-EXEC" USING "INSERT INTO employees (department_id,name,email,password_hash,role,title,hourly_rate,max_hours_week,skills) VALUES (2,'Sofia Morales','sofia@shiftgrid.io',?,'staff','Respiratory Therapist',35.0,40,'Ventilator,BLS')" WS-PARAMS
+           CALL "LYN-DB-EXEC" USING "INSERT INTO employees (department_id,name,email,password_hash,role,title,hourly_rate,max_hours_week,skills) VALUES (3,'Liam O''Connor','liam@shiftgrid.io',?,'staff','Intake Coordinator',24.0,40,'Bilingual,EHR')" WS-PARAMS
+           CALL "LYN-DB-EXEC" USING "INSERT INTO employees (department_id,name,email,password_hash,role,title,hourly_rate,max_hours_week,skills) VALUES (3,'Amara Okafor','amara@shiftgrid.io',?,'staff','Patient Access Lead',27.0,40,'EHR,Insurance')" WS-PARAMS
+           CALL "LYN-DB-EXEC" USING "INSERT INTO employees (department_id,name,email,password_hash,role,title,hourly_rate,max_hours_week,skills) VALUES (4,'Claire Chen','claire@shiftgrid.io',?,'lead','Clinical Pharmacist',56.0,40,'PharmD,Compounding')" WS-PARAMS
+           CALL "LYN-DB-EXEC" USING "INSERT INTO employees (department_id,name,email,password_hash,role,title,hourly_rate,max_hours_week,skills) VALUES (4,'Mateo Silva','mateo@shiftgrid.io',?,'staff','Pharmacy Tech',26.0,40,'CPhT,Inventory')" WS-PARAMS
+           CALL "LYN-DB-EXEC" USING "INSERT INTO employees (department_id,name,email,password_hash,role,title,hourly_rate,max_hours_week,skills) VALUES (5,'Noah Keller','noah@shiftgrid.io',?,'staff','Supply Dispatcher',25.0,40,'ColdChain,Forklift')" WS-PARAMS
+
+           CALL "LYN-PERM-ASSIGN" USING "1" "manager"
+           CALL "LYN-PERM-ASSIGN" USING "2" "lead"
+           CALL "LYN-PERM-ASSIGN" USING "3" "staff"
+           CALL "LYN-PERM-ASSIGN" USING "4" "staff"
+           CALL "LYN-PERM-ASSIGN" USING "5" "lead"
+           CALL "LYN-PERM-ASSIGN" USING "6" "staff"
+           CALL "LYN-PERM-ASSIGN" USING "7" "staff"
+           CALL "LYN-PERM-ASSIGN" USING "8" "staff"
+           CALL "LYN-PERM-ASSIGN" USING "9" "staff"
+           CALL "LYN-PERM-ASSIGN" USING "10" "lead"
+           CALL "LYN-PERM-ASSIGN" USING "11" "staff"
+           CALL "LYN-PERM-ASSIGN" USING "12" "staff"
+
+           *> 46 Shifts (41 assigned + 5 open shifts; Marcus Reyes works 44h -> triggers 1.5x COMP-3 overtime)
+           CALL "LYN-DB-EXEC-SCRIPT" USING "INSERT INTO shifts (employee_id,department_id,work_date,start_time,end_time,break_mins,shift_type,status,notes) VALUES (1,1,'2026-12-14','07:00','15:30',30,'morning','published','Ops review'),(1,1,'2026-12-15','07:00','15:30',30,'morning','published',''),(1,1,'2026-12-16','08:00','16:30',30,'morning','published',''),(1,1,'2026-12-17','07:00','15:30',30,'morning','draft','');"
+           CALL "LYN-DB-EXEC-SCRIPT" USING "INSERT INTO shifts (employee_id,department_id,work_date,start_time,end_time,break_mins,shift_type,status,notes) VALUES (2,1,'2026-12-14','07:00','19:30',30,'morning','published','12h Trauma'),(2,1,'2026-12-15','07:00','19:30',30,'morning','published','12h Trauma'),(2,1,'2026-12-16','07:00','19:30',30,'morning','published',''),(2,1,'2026-12-18','07:00','15:30',30,'morning','draft','Overtime alert');"
+           CALL "LYN-DB-EXEC-SCRIPT" USING "INSERT INTO shifts (employee_id,department_id,work_date,start_time,end_time,break_mins,shift_type,status,notes) VALUES (3,1,'2026-12-14','15:00','23:30',30,'afternoon','published',''),(3,1,'2026-12-15','15:00','23:30',30,'afternoon','published',''),(3,1,'2026-12-17','15:00','23:30',30,'afternoon','published',''),(3,1,'2026-12-19','07:00','15:30',30,'morning','draft','');"
+           CALL "LYN-DB-EXEC-SCRIPT" USING "INSERT INTO shifts (employee_id,department_id,work_date,start_time,end_time,break_mins,shift_type,status,notes) VALUES (4,1,'2026-12-14','23:00','07:30',30,'night','published','Night ER'),(4,1,'2026-12-16','23:00','07:30',30,'night','published','Night ER'),(4,1,'2026-12-18','23:00','07:30',30,'night','draft','Night ER');"
+           CALL "LYN-DB-EXEC-SCRIPT" USING "INSERT INTO shifts (employee_id,department_id,work_date,start_time,end_time,break_mins,shift_type,status,notes) VALUES (5,2,'2026-12-14','07:00','19:30',30,'morning','published','ICU Lead'),(5,2,'2026-12-16','07:00','19:30',30,'morning','published',''),(5,2,'2026-12-18','07:00','19:30',30,'morning','draft','');"
+           CALL "LYN-DB-EXEC-SCRIPT" USING "INSERT INTO shifts (employee_id,department_id,work_date,start_time,end_time,break_mins,shift_type,status,notes) VALUES (6,2,'2026-12-15','19:00','07:30',30,'night','published','ICU Night'),(6,2,'2026-12-17','19:00','07:30',30,'night','published','ICU Night'),(6,2,'2026-12-19','19:00','07:30',30,'night','draft','');"
+           CALL "LYN-DB-EXEC-SCRIPT" USING "INSERT INTO shifts (employee_id,department_id,work_date,start_time,end_time,break_mins,shift_type,status,notes) VALUES (7,2,'2026-12-14','08:00','16:30',30,'morning','published','Vent rounds'),(7,2,'2026-12-16','08:00','16:30',30,'morning','published',''),(7,2,'2026-12-17','08:00','16:30',30,'morning','draft','');"
+           CALL "LYN-DB-EXEC-SCRIPT" USING "INSERT INTO shifts (employee_id,department_id,work_date,start_time,end_time,break_mins,shift_type,status,notes) VALUES (8,3,'2026-12-14','07:00','15:30',30,'morning','published',''),(8,3,'2026-12-15','07:00','15:30',30,'morning','published',''),(8,3,'2026-12-16','07:00','15:30',30,'morning','published','');"
+           CALL "LYN-DB-EXEC-SCRIPT" USING "INSERT INTO shifts (employee_id,department_id,work_date,start_time,end_time,break_mins,shift_type,status,notes) VALUES (9,3,'2026-12-15','13:00','21:30',30,'afternoon','published',''),(9,3,'2026-12-17','07:00','15:30',30,'morning','draft',''),(9,3,'2026-12-18','07:00','15:30',30,'morning','draft','');"
+           CALL "LYN-DB-EXEC-SCRIPT" USING "INSERT INTO shifts (employee_id,department_id,work_date,start_time,end_time,break_mins,shift_type,status,notes) VALUES (10,4,'2026-12-14','08:00','16:30',30,'morning','published',''),(10,4,'2026-12-15','08:00','16:30',30,'morning','published',''),(10,4,'2026-12-16','08:00','16:30',30,'morning','published',''),(10,4,'2026-12-17','08:00','16:30',30,'morning','draft','');"
+           CALL "LYN-DB-EXEC-SCRIPT" USING "INSERT INTO shifts (employee_id,department_id,work_date,start_time,end_time,break_mins,shift_type,status,notes) VALUES (11,4,'2026-12-14','10:00','18:30',30,'afternoon','published',''),(11,4,'2026-12-16','10:00','18:30',30,'afternoon','published',''),(11,4,'2026-12-18','10:00','18:30',30,'afternoon','draft','');"
+           CALL "LYN-DB-EXEC-SCRIPT" USING "INSERT INTO shifts (employee_id,department_id,work_date,start_time,end_time,break_mins,shift_type,status,notes) VALUES (12,5,'2026-12-14','06:00','14:30',30,'morning','published','Cold-chain'),(12,5,'2026-12-15','06:00','14:30',30,'morning','published',''),(12,5,'2026-12-17','06:00','14:30',30,'morning','draft',''),(12,5,'2026-12-18','06:00','14:30',30,'morning','draft','');"
+           CALL "LYN-DB-EXEC-SCRIPT" USING "INSERT INTO shifts (employee_id,department_id,work_date,start_time,end_time,break_mins,shift_type,status,notes) VALUES (NULL,1,'2026-12-16','15:00','23:30',30,'afternoon','open','Urgent triage'),(NULL,1,'2026-12-19','15:00','23:30',30,'afternoon','open','Weekend ER'),(NULL,2,'2026-12-20','07:00','19:30',30,'morning','open','Sunday ICU');"
+           CALL "LYN-DB-EXEC-SCRIPT" USING "INSERT INTO shifts (employee_id,department_id,work_date,start_time,end_time,break_mins,shift_type,status,notes) VALUES (NULL,3,'2026-12-19','08:00','16:30',30,'morning','open','Saturday intake'),(NULL,4,'2026-12-19','09:00','17:30',30,'morning','open','Weekend pharmacy');"
+
+           CALL "LYN-DB-EXEC-SCRIPT" USING "INSERT INTO time_off (employee_id,start_date,end_date,type,reason,status) VALUES (8,'2026-12-18','2026-12-19','pto','Family wedding out of town','approved'),(3,'2026-12-20','2026-12-20','personal','Medical checkup','pending');"
+           CALL "LYN-DB-EXEC-SCRIPT" USING "INSERT INTO shift_swaps (shift_id,requester_id,target_id,reason,status) VALUES (9,3,4,'Need afternoon off for family event','pending');"
+           GOBACK.
+       END PROGRAM ROSTER-INIT.
+
+*> @Public
+*> @RateLimit(30, 60)
+*> @Params(email: string, password: string)
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. signInEmployee.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-EMAIL           PIC X(128) VALUE SPACES.
+       01 WS-PASS            PIC X(128) VALUE SPACES.
+       01 WS-PARAMS          PIC X(256) VALUE SPACES.
+       01 WS-ROW             PIC X(1024) VALUE SPACES.
+       01 WS-HASH            PIC X(256) VALUE SPACES.
+       01 WS-OK              BINARY-LONG VALUE 0.
+       PROCEDURE DIVISION.
+           CALL "LYN-RPC-ARG-STR" USING 1 WS-EMAIL
+           CALL "LYN-RPC-ARG-STR" USING 2 WS-PASS
+           CALL "LYN-JSON-ARR1" USING WS-EMAIL WS-PARAMS
+           CALL "LYN-DB-ONE" USING "SELECT id,name,email,password_hash,role,title FROM employees WHERE lower(email)=lower(?) AND active=1" WS-PARAMS WS-ROW
+           IF FUNCTION TRIM(WS-ROW) = SPACES
+               CALL "LYN-AUTH-DUMMY-VERIFY" USING WS-PASS
+               CALL "LYN-RPC-THROW" USING "Invalid credentials."
+               GOBACK
+           END-IF
+           CALL "LYN-JSON-FIELD" USING WS-ROW "password_hash" WS-HASH
+           CALL "LYN-AUTH-VERIFY" USING WS-PASS WS-HASH WS-OK
+           IF WS-OK = 0
+               CALL "LYN-RPC-THROW" USING "Invalid credentials."
+               GOBACK
+           END-IF
+           CALL "LYN-DB-ONE" USING "SELECT id,name,email,role,title FROM employees WHERE lower(email)=lower(?) AND active=1" WS-PARAMS WS-ROW
+           CALL "LYN-SESSION-DEL" USING "signed_out"
+           CALL "LYN-AUTH-LOGIN" USING WS-ROW
+           CALL "LYN-RPC-RETURN-JSON" USING WS-ROW
+           GOBACK.
+       END PROGRAM signInEmployee.
+
+*> The demo lets a visitor try every role without a password; leave this out of a real app
+*> @Public
+*> @RateLimit(60, 60)
+*> @Params(employeeId: int)
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. switchPersona.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-EID             BINARY-LONG VALUE 1.
+       01 WS-EID-S           PIC Z(8)9 VALUE ZERO.
+       01 WS-PARAMS          PIC X(64) VALUE SPACES.
+       01 WS-ROW             PIC X(512) VALUE SPACES.
+       PROCEDURE DIVISION.
+           CALL "LYN-RPC-ARG-INT" USING 1 WS-EID
+           MOVE WS-EID TO WS-EID-S
+           STRING "[" FUNCTION TRIM(WS-EID-S) "]" DELIMITED BY SIZE INTO WS-PARAMS
+           CALL "LYN-DB-ONE" USING "SELECT id,name,email,role,title FROM employees WHERE id=? AND active=1" WS-PARAMS WS-ROW
+           IF FUNCTION TRIM(WS-ROW) = SPACES
+               CALL "LYN-RPC-THROW" USING "Employee not found."
+               GOBACK
+           END-IF
+           CALL "LYN-SESSION-DEL" USING "signed_out"
+           CALL "LYN-AUTH-LOGIN" USING WS-ROW
+           CALL "LYN-RPC-RETURN-JSON" USING WS-ROW
+           GOBACK.
+       END PROGRAM switchPersona.
+
+*> @Public
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. signOutEmployee.
+       PROCEDURE DIVISION.
+           CALL "LYN-AUTH-LOGOUT"
+           CALL "LYN-SESSION-SET" USING "signed_out" "1"
+           CALL "LYN-RPC-RETURN-JSON" USING "{""ok"":true}"
+           GOBACK.
+       END PROGRAM signOutEmployee.
+
+*> @Permission("payroll.export")
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. runPayrollExport.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-UJSON           PIC X(1024) VALUE SPACES.
+       01 WS-LOGGED          BINARY-LONG VALUE 0.
+       01 WS-UID             BINARY-DOUBLE VALUE 0.
+       01 WS-JOB-ID          BINARY-DOUBLE VALUE 0.
+       01 WS-JOB-S           PIC Z(8)9 VALUE ZERO.
+       01 WS-PARAMS          PIC X(64)  VALUE SPACES.
+       01 WS-URL             PIC X(64)  VALUE SPACES.
+       01 WS-OUT             PIC X(512) VALUE SPACES.
+       PROCEDURE DIVISION.
+           CALL "LYN-AUTH-USER" USING WS-UJSON WS-LOGGED
+           CALL "LYN-JSON-INT" USING WS-UJSON "id" WS-UID
+           CALL "LYN-QUEUE-PUSH" USING "export_payroll_csv" "[]" WS-JOB-ID
+           CALL "LYN-JSON-ADD-INT" USING WS-PARAMS WS-JOB-ID
+           CALL "LYN-JSON-ADD-INT" USING WS-PARAMS WS-UID
+           CALL "LYN-DB-EXEC" USING "INSERT OR REPLACE INTO payroll_exports (job_id,employee_id) VALUES (?,?)" WS-PARAMS
+           MOVE WS-JOB-ID TO WS-JOB-S
+           STRING "/api/payroll/" FUNCTION TRIM(WS-JOB-S) "/download" DELIMITED BY SIZE INTO WS-URL
+           CALL "LYN-JSON-SET-INT" USING WS-OUT "jobId" WS-JOB-ID
+           CALL "LYN-JSON-SET-TEXT" USING WS-OUT "downloadUrl" WS-URL
+           CALL "LYN-RPC-RETURN-JSON" USING WS-OUT
+           GOBACK.
+       END PROGRAM runPayrollExport.
+
+*> Writes the file; it can be downloaded by the person who asked for it
+*> @Job("export_payroll_csv")
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. EXPORT-PAYROLL-CSV.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-JOB-ID          BINARY-DOUBLE VALUE 0.
+       01 WS-JOB-S           PIC Z(8)9 VALUE ZERO.
+       01 WS-PATH            PIC X(128) VALUE SPACES.
+       01 WS-CSV             PIC X(16384) VALUE SPACES.
+       PROCEDURE DIVISION.
+           CALL "LYN-JOB-ID" USING WS-JOB-ID
+           MOVE WS-JOB-ID TO WS-JOB-S
+           STRING "exports/payroll-" FUNCTION TRIM(WS-JOB-S) ".csv" DELIMITED BY SIZE INTO WS-PATH
+           CALL "LYN-CSV-FROM-QUERY" USING "SELECT e.name AS Employee, d.name AS Department, e.title AS Role, e.hourly_rate AS Rate, e.max_hours_week AS CapHours FROM employees e JOIN departments d ON e.department_id=d.id ORDER BY e.id ASC" "[]" WS-CSV
+           CALL "LYN-STORAGE-PUT" USING WS-PATH WS-CSV
+           CALL "LYN-RPC-RETURN-JSON" USING "{""status"":""ready""}"
+           GOBACK.
+       END PROGRAM EXPORT-PAYROLL-CSV.
+
+*> @Admin(label="Payroll Summary (COBOL COMP-3)", renderer="table", group="Operations")
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. adminPayrollSummary.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-OUT             PIC X(16384) VALUE SPACES.
+       PROCEDURE DIVISION.
+           CALL "LYN-ROSTER-PAYROLL" USING WS-OUT
+           CALL "LYN-RPC-RETURN-JSON" USING WS-OUT
+           GOBACK.
+       END PROGRAM adminPayrollSummary.
+
+*> @Admin(label="Staff Roster", renderer="table", group="Staff")
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. adminStaffList.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-OUT             PIC X(8192) VALUE SPACES.
+       PROCEDURE DIVISION.
+           CALL "LYN-DB-QUERY" USING "SELECT id,name,email,role,title,hourly_rate,max_hours_week FROM employees ORDER BY id ASC" "[]" WS-OUT
+           CALL "LYN-RPC-RETURN-JSON" USING WS-OUT
+           GOBACK.
+       END PROGRAM adminStaffList.

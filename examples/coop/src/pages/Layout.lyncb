@@ -1,0 +1,196 @@
+*> @Namespace("Coop.Pages")
+*> @Use("Coop.Store")
+*> BayaniCoop Root Layout Shell — Exact CSS structure matching phpeir/examples/coop/public/style.css
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. Layout.
+
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-PATH            PIC X(128)  VALUE "/".
+       01 WS-TITLE           PIC X(128)  VALUE "Dashboard".
+       01 WS-SUBTITLE        PIC X(256)  VALUE "Member & Treasury Portal · Powered by GnuCOBOL 3.2 COMP-3".
+       01 WS-LOGGED          BINARY-LONG VALUE 0.
+       01 WS-UJSON           PIC X(1024) VALUE SPACES.
+       01 WS-UID             PIC X(16)   VALUE "0".
+       01 WS-P1              PIC X(64)   VALUE SPACES.
+       01 WS-MEMBER          PIC X(2048) VALUE "{}" IS JSON.
+       01 WS-HAS-MEMBER      BINARY-LONG VALUE 0.
+       01 WS-IS-STAFF        BINARY-LONG VALUE 0.
+       01 WS-IS-DIR          BINARY-DOUBLE VALUE 0.
+       01 WS-IS-EMP          BINARY-DOUBLE VALUE 0.
+       01 WS-B-ROLE          PIC X(32)   VALUE SPACES.
+       01 WS-S-ROLE          PIC X(32)   VALUE SPACES.
+       01 WS-STATUS          PIC X(16)   VALUE SPACES.
+       01 WS-ROLE-LABEL      PIC X(96)   VALUE "Guest".
+       01 WS-PEND-CM         BINARY-DOUBLE VALUE 0.
+       01 WS-PEND-ORD        BINARY-DOUBLE VALUE 0.
+       01 WS-PEND-MEM        BINARY-DOUBLE VALUE 0.
+       01 WS-PEND-LN         BINARY-DOUBLE VALUE 0.
+       01 WS-PEND-APP        BINARY-DOUBLE VALUE 0.
+       01 WS-PEND-BRD        BINARY-DOUBLE VALUE 0.
+
+       PROCEDURE DIVISION.
+       RENDER-COMPONENT.
+           CALL "LYN-PAGE-STYLESHEET" USING "/style.css"
+           CALL "LYN-PAGE-HEAD" USING "<link rel=""icon"" type=""image/svg+xml"" href=""/favicon.svg"" />"
+           CALL "LYN-PAGE-PATH" USING WS-PATH
+
+           EVALUATE FUNCTION TRIM(WS-PATH)
+               WHEN "/"
+                   MOVE "Dashboard" TO WS-TITLE
+                   MOVE "Cooperative Member Overview · Powered by GnuCOBOL 3.2 COMP-3" TO WS-SUBTITLE
+               WHEN "/balances"
+                   MOVE "Balance View" TO WS-TITLE
+                   MOVE "Consolidated member equity & transaction passbook" TO WS-SUBTITLE
+               WHEN "/savings"
+                   MOVE "Savings & CBU" TO WS-TITLE
+                   MOVE "Deposit to Share Capital (CBU), Regular Savings, or Time Deposit" TO WS-SUBTITLE
+               WHEN "/loans"
+                   MOVE "Loans & Co-Makers" TO WS-TITLE
+                   MOVE "Amortization computed via GnuCOBOL 3.2 COMP-3 (LYN-AMORT-CALC)" TO WS-SUBTITLE
+               WHEN "/appliances"
+                   MOVE "Appliance Loans" TO WS-TITLE
+                   MOVE "Finance Coop Mart appliances and laptops with GnuCOBOL COMP-3 amortization" TO WS-SUBTITLE
+               WHEN "/store"
+                   MOVE "Online Store" TO WS-TITLE
+                   MOVE "Coop Mart discounted member pricing on appliances, tech, and groceries" TO WS-SUBTITLE
+               WHEN "/raffles"
+                   MOVE "Raffle Draws" TO WS-TITLE
+                   MOVE "Cooperative patronage raffle events and draw history" TO WS-SUBTITLE
+               WHEN "/approvals"
+                   MOVE "Approvals Queue" TO WS-TITLE
+                   MOVE "Review pending membership signups and loan applications" TO WS-SUBTITLE
+               WHEN "/employees"
+                   MOVE "Employees & Config" TO WS-TITLE
+                   MOVE "Cooperative staff roster and loan product configurations" TO WS-SUBTITLE
+               WHEN "/board"
+                   MOVE "Board of Directors" TO WS-TITLE
+                   MOVE "Cooperative governance, directors, and board resolutions" TO WS-SUBTITLE
+               WHEN "/petty-cash"
+                   MOVE "Petty Cash" TO WS-TITLE
+                   MOVE "Operating float disbursements and reimbursement vouchers" TO WS-SUBTITLE
+               WHEN OTHER
+                   MOVE "BayaniCoop" TO WS-TITLE
+                   MOVE "Member & Treasury Portal" TO WS-SUBTITLE
+           END-EVALUATE
+
+           CALL "LYN-AUTH-USER" USING WS-UJSON WS-LOGGED
+           IF WS-LOGGED = 1
+               CALL "LYN-JSON-FIELD" USING WS-UJSON "id" WS-UID
+               STRING "[" FUNCTION TRIM(WS-UID) "]" DELIMITED BY SIZE INTO WS-P1
+               CALL "LYN-DB-ONE" USING "SELECT id, name, member_code, status, is_director, is_employee, board_role, staff_role, share_capital, regular_savings, reward_points FROM members WHERE id = ?" WS-P1 WS-MEMBER
+               IF FUNCTION TRIM(WS-MEMBER) NOT = SPACES
+                   MOVE 1 TO WS-HAS-MEMBER
+                   CALL "LYN-JSON-INT"   USING WS-MEMBER "is_director" WS-IS-DIR
+                   CALL "LYN-JSON-INT"   USING WS-MEMBER "is_employee" WS-IS-EMP
+                   CALL "LYN-JSON-FIELD" USING WS-MEMBER "board_role" WS-B-ROLE
+                   CALL "LYN-JSON-FIELD" USING WS-MEMBER "staff_role" WS-S-ROLE
+                   CALL "LYN-JSON-FIELD" USING WS-MEMBER "status" WS-STATUS
+                   IF WS-IS-DIR = 1 OR WS-IS-EMP = 1
+                       MOVE 1 TO WS-IS-STAFF
+                   END-IF
+                   IF WS-IS-DIR = 1 AND WS-IS-EMP = 1
+                       STRING "Board (" FUNCTION TRIM(WS-B-ROLE) ") · Staff (" FUNCTION TRIM(WS-S-ROLE) ")" DELIMITED BY SIZE INTO WS-ROLE-LABEL
+                   ELSE
+                       IF WS-IS-DIR = 1
+                           STRING "Board (" FUNCTION TRIM(WS-B-ROLE) ")" DELIMITED BY SIZE INTO WS-ROLE-LABEL
+                       ELSE
+                           IF WS-IS-EMP = 1
+                               STRING "Staff (" FUNCTION TRIM(WS-S-ROLE) ")" DELIMITED BY SIZE INTO WS-ROLE-LABEL
+                           ELSE
+                               IF FUNCTION TRIM(WS-STATUS) = "active"
+                                   MOVE "Active Member" TO WS-ROLE-LABEL
+                               ELSE
+                                   MOVE "Pending Approval" TO WS-ROLE-LABEL
+                               END-IF
+                           END-IF
+                       END-IF
+                   END-IF
+                   CALL "LYN-DB-SCALAR-INT" USING "SELECT COUNT(*) FROM comaker_requests WHERE comaker_id=? AND status='pending'" WS-P1 WS-PEND-CM
+               END-IF
+           END-IF
+
+           CALL "LYN-DB-SCALAR-INT" USING "SELECT COUNT(*) FROM store_orders WHERE status='pending'" "[]" WS-PEND-ORD
+           CALL "LYN-DB-SCALAR-INT" USING "SELECT COUNT(*) FROM members WHERE status='pending'" "[]" WS-PEND-MEM
+           CALL "LYN-DB-SCALAR-INT" USING "SELECT COUNT(*) FROM loans WHERE status='pending_approval'" "[]" WS-PEND-LN
+           COMPUTE WS-PEND-APP = WS-PEND-MEM + WS-PEND-LN
+           CALL "LYN-DB-SCALAR-INT" USING "SELECT COUNT(*) FROM board_resolutions WHERE status='open'" "[]" WS-PEND-BRD
+
+           RETURN (
+               <div data-lyn-layout="1" class="layout">
+                   <aside class="sidebar">
+                       <div class="brand">
+                           <div class="brand-mark">BC</div>
+                           <div>
+                               <div class="brand-title">BayaniCoop</div>
+                               <div class="brand-sub">Member &amp; Treasury Portal</div>
+                           </div>
+                       </div>
+                       <div>
+                           <div class="nav-section-label">Member Services</div>
+                           <nav class="nav-list">
+                               <a class={WS-PATH = "/" ? "nav-link active" : "nav-link"} href="/"><span>Dashboard</span></a>
+                               <a class={WS-PATH = "/balances" ? "nav-link active" : "nav-link"} href="/balances"><span>Balance View</span></a>
+                               <a class={WS-PATH = "/savings" ? "nav-link active" : "nav-link"} href="/savings"><span>Savings &amp; CBU</span></a>
+                               <a class={WS-PATH = "/loans" ? "nav-link active" : "nav-link"} href="/loans">
+                                   <span>Loans &amp; Co-Makers</span>
+                                   {WS-PEND-CM > 0 ? <span class="nav-pill">{WS-PEND-CM}</span> : null}
+                               </a>
+                               <a class={WS-PATH = "/appliances" ? "nav-link active" : "nav-link"} href="/appliances"><span>Appliance Loans</span></a>
+                               <a class={WS-PATH = "/store" ? "nav-link active" : "nav-link"} href="/store">
+                                   <span>Online Store</span>
+                                   {WS-IS-STAFF = 1 && WS-PEND-ORD > 0 ? <span class="nav-pill">{WS-PEND-ORD}</span> : null}
+                               </a>
+                               <a class={WS-PATH = "/raffles" ? "nav-link active" : "nav-link"} href="/raffles"><span>Raffle Draws</span></a>
+                           </nav>
+                       </div>
+                       <div>
+                           <div class="nav-section-label">Operations &amp; Governance</div>
+                           <nav class="nav-list">
+                               <a class={WS-PATH = "/approvals" ? "nav-link active" : "nav-link"} href="/approvals">
+                                   <span>Approvals Queue</span>
+                                   {WS-PEND-APP > 0 ? <span class="nav-pill">{WS-PEND-APP}</span> : null}
+                               </a>
+                               <a class={WS-PATH = "/employees" ? "nav-link active" : "nav-link"} href="/employees"><span>Employees &amp; Config</span></a>
+                               <a class={WS-PATH = "/board" ? "nav-link active" : "nav-link"} href="/board">
+                                   <span>Board of Directors</span>
+                                   {WS-PEND-BRD > 0 ? <span class="nav-pill">{WS-PEND-BRD}</span> : null}
+                               </a>
+                               <a class={WS-PATH = "/petty-cash" ? "nav-link active" : "nav-link"} href="/petty-cash"><span>Petty Cash</span></a>
+                           </nav>
+                       </div>
+                       <div class="sidebar-footer">
+                           {WS-HAS-MEMBER = 1 ? (
+                               <div>
+                                   <div class="user-chip">
+                                       <div class="user-chip-name">{WS-MEMBER.name}</div>
+                                       <div class="user-chip-role">{WS-MEMBER.member_code}</div>
+                                       <div class="user-chip-role">{WS-ROLE-LABEL}</div>
+                                   </div>
+                                   <button class="btn btn-sm" style="width:100%" type="button" onClick={CALL "signOutMember"; NAVIGATE "/login"}>Sign Out</button>
+                               </div>
+                           ) : (
+                               <a class="btn btn-primary btn-sm" style="width:100%" href="/login">Sign In</a>
+                           )}
+                       </div>
+                   </aside>
+
+                   <div class="main-col">
+                       <header class="topbar">
+                           <div>
+                               <h1>{WS-TITLE}</h1>
+                               <div class="topbar-sub">{WS-SUBTITLE}</div>
+                           </div>
+                           {WS-HAS-MEMBER = 1 ? (
+                               <div class="topbar-actions">
+                                   <span class="badge badge-primary">CBU: {Fmt.money(WS-MEMBER.share_capital, "₱")}</span>
+                                   <span class="badge badge-success">Savings: {Fmt.money(WS-MEMBER.regular_savings, "₱")}</span>
+                                   <span class="badge">Pts: {WS-MEMBER.reward_points}</span>
+                               </div>
+                           ) : null}
+                       </header>
+                       <main class="content">{children}</main>
+                   </div>
+               </div>
+           ).
+       END PROGRAM Layout.

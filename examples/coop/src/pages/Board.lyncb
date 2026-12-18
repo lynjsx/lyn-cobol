@@ -1,0 +1,50 @@
+*> @Namespace("Coop.Pages")
+*> @Use("Coop.Store")
+*> BayaniCoop Board of Directors (/board)
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. Board.
+
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-MEM             PIC X(2048) VALUE SPACES.
+       01 WS-P1              PIC X(64)   VALUE SPACES.
+       01 WS-STAFF-OK        BINARY-LONG VALUE 0.
+       01 WS-DIRECTORS       PIC X(8192) VALUE "[]" IS JSON.
+       01 WS-RESOLUTIONS     PIC X(8192) VALUE "[]" IS JSON.
+
+       PROCEDURE DIVISION.
+       RENDER-COMPONENT.
+           CALL "LYN-PAGE-TITLE" USING "Board of Directors — BayaniCoop"
+           CALL "PAGE-MEMBER" USING WS-MEM WS-P1 WS-STAFF-OK
+           IF WS-MEM = SPACES
+               GOBACK
+           END-IF
+           CALL "LYN-DB-QUERY" USING "SELECT member_code, name, board_role, share_capital FROM members WHERE is_director=1 ORDER BY id ASC" "[]" WS-DIRECTORS
+           CALL "LYN-DB-QUERY" USING "SELECT * FROM board_resolutions ORDER BY id ASC" "[]" WS-RESOLUTIONS
+           RETURN (
+               <div>
+                   <div class="card">
+                       <h3>Board Resolutions ({WS-RESOLUTIONS.length})</h3>
+                       <table class="table">
+                           <thead><tr><th>No.</th><th>Title</th><th>Votes For</th><th>Status</th></tr></thead>
+                           <tbody>
+                               {WS-RESOLUTIONS.map((r) => (
+                                   <tr><td><span class="badge badge-primary">{r.resolution_no}</span></td><td><strong>{r.title}</strong></td><td>{r.votes_for}</td><td><span class="badge">{r.status}</span></td></tr>
+                               ))}
+                           </tbody>
+                       </table>
+                   </div>
+                   <div class="card" style="margin-top:20px">
+                       <h3>Sitting Directors ({WS-DIRECTORS.length})</h3>
+                       <table class="table">
+                           <thead><tr><th>Code</th><th>Director</th><th>Board Role</th><th>CBU</th></tr></thead>
+                           <tbody>
+                               {WS-DIRECTORS.map((d) => (
+                                   <tr><td>{d.member_code}</td><td>{d.name}</td><td><span class="badge">{d.board_role}</span></td><td>{Fmt.money(d.share_capital, "₱")}</td></tr>
+                               ))}
+                           </tbody>
+                       </table>
+                   </div>
+               </div>
+           ).
+       END PROGRAM Board.

@@ -1,0 +1,27 @@
+*> @Namespace("App.Components")
+*> A field of a form with its label and its error:
+*> <FormField name="email" label="Email" type="email" value={WS-EMAIL} error={WS-EMAIL-ERROR} />
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. FormField.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-NAME            PIC X(64)  VALUE SPACES.
+       01 WS-LABEL           PIC X(64)  VALUE SPACES.
+       01 WS-TYPE            PIC X(16)  VALUE "text".
+       01 WS-VALUE           PIC X(512) VALUE SPACES.
+       01 WS-ERROR           PIC X(256) VALUE SPACES.
+       PROCEDURE DIVISION.
+       RENDER-COMPONENT.
+           CALL "LYN-PROP-GET" USING "name" WS-NAME
+           CALL "LYN-PROP-GET" USING "label" WS-LABEL
+           CALL "LYN-PROP-GET" USING "type" WS-TYPE
+           CALL "LYN-PROP-GET" USING "value" WS-VALUE
+           CALL "LYN-PROP-GET" USING "error" WS-ERROR
+           RETURN (
+               <label class="form-field">
+                   <span>{WS-LABEL}</span>
+                   <input name={WS-NAME} type={WS-TYPE} value={WS-VALUE} aria-invalid={WS-ERROR != "" ? "true" : "false"} />
+                   {WS-ERROR != "" ? <small class="form-error" role="alert">{WS-ERROR}</small> : null}
+               </label>
+           ).
+       END PROGRAM FormField.

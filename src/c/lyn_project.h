@@ -1,0 +1,28 @@
+#ifndef LYN_PROJECT_H
+#define LYN_PROJECT_H
+
+#include "lyn_http.h"
+#include <stdbool.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Compiles the app in root_dir, opens its database and runs its @Init programs. NULL when something is wrong;
+ * *errors_out (free it) says what: array of { code, file, line, message }. */
+LynApp *lyn_app_load(const char *root_dir, LynVal **errors_out);
+LynApp *lyn_app_broken(const char *root_dir, const LynVal *errors);
+void    lyn_app_free(LynApp *app);
+/* Compiles only, down to the shared library: touches no data of the app */
+bool    lyn_app_build(const char *root_dir, LynVal **errors_out);
+void    lyn_source_files(const char *dir, LynVal *out_paths); /* every .lyncb file below dir, in order */
+bool    lyn_app_scaffold_new(const char *target_dir, char *err, size_t cap);
+
+/* Main CLI bridge invoked directly by GnuCOBOL cobol/lyn-cli.cob */
+int32_t lyn_c_cli_main(int32_t *argc_ptr, char *cmdline, int32_t *cmdlen_ptr);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* LYN_PROJECT_H */

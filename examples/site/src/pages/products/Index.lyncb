@@ -1,0 +1,46 @@
+*> @Namespace("Site.Pages.Products")
+*> @Use("Site.Catalog")
+*> @Use("Site.Components")
+*> Products listing page: /products?sort=price&q=tea
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. ProductsIndex.
+
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-SORT            PIC X(32)   VALUE "name".
+       01 WS-Q               PIC X(64)   VALUE SPACES.
+       01 WS-TITLE           PIC X(128)  VALUE "Products".
+       01 WS-ITEMS           PIC X(2048) VALUE "[]" IS JSON.
+
+       PROCEDURE DIVISION.
+       RENDER-COMPONENT.
+           CALL "LYN-QUERY-GET" USING "sort" WS-SORT
+           CALL "LYN-QUERY-GET" USING "q" WS-Q
+           IF FUNCTION TRIM(WS-Q) NOT = SPACES
+               MOVE SPACES TO WS-TITLE
+               STRING "Products matching " DELIMITED BY SIZE
+                      FUNCTION TRIM(WS-Q)  DELIMITED BY SIZE
+                      INTO WS-TITLE
+           END-IF
+           CALL "LYN-PAGE-TITLE" USING WS-TITLE
+           CALL "CATALOG-LIST" USING WS-SORT WS-Q WS-ITEMS
+           RETURN (
+               <section>
+                   <h1>Products</h1>
+                   <div class="tabs">
+                       <a href={WS-Q = "" ? "/products" : "/products?q=" & encodeURIComponent(WS-Q)}>By name</a>
+                       <a href={WS-Q = "" ? "/products?sort=price" : "/products?sort=price&q=" & encodeURIComponent(WS-Q)}>By price</a>
+                   </div>
+                   <ul class="products">
+                       {WS-ITEMS.map((p) => (
+                           <li>
+                               <a href={"/products/" & p.sku}>{p.name}</a>
+                               <span>{p.priceFmt}</span>
+                           </li>
+                       ))}
+                   </ul>
+                   {WS-ITEMS.length = 0 ? <p>No products match "{WS-Q}".</p> : null}
+                   <DeliveryQuote />
+               </section>
+           ).
+       END PROGRAM ProductsIndex.

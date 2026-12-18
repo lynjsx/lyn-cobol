@@ -1,0 +1,12 @@
+*> @Namespace("App.Pages")
+*> What every page has around it
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. Layout.
+
+       PROCEDURE DIVISION.
+       RENDER-COMPONENT.
+           CALL "LYN-PAGE-STYLESHEET" USING "/style.css"
+           RETURN (
+               <main>{children}</main>
+           ).
+       END PROGRAM Layout.

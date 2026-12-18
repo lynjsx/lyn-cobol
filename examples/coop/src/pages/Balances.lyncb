@@ -1,0 +1,43 @@
+*> @Namespace("Coop.Pages")
+*> @Use("Coop.Store")
+*> BayaniCoop Balance View (/balances)
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. Balances.
+
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-MEM             PIC X(2048) VALUE SPACES IS JSON.
+       01 WS-P1              PIC X(64)   VALUE SPACES.
+       01 WS-STAFF-OK        BINARY-LONG VALUE 0.
+       01 WS-LEDGER          PIC X(16384) VALUE "[]" IS JSON.
+
+       PROCEDURE DIVISION.
+       RENDER-COMPONENT.
+           CALL "LYN-PAGE-TITLE" USING "Balance View — BayaniCoop"
+           CALL "PAGE-MEMBER" USING WS-MEM WS-P1 WS-STAFF-OK
+           IF WS-MEM = SPACES
+               GOBACK
+           END-IF
+           CALL "LYN-DB-QUERY" USING "SELECT * FROM ledger WHERE member_id=? ORDER BY id DESC" WS-P1 WS-LEDGER
+           RETURN (
+               <div>
+                   <div class="stat-grid">
+                       <div class="stat-card"><div class="stat-label">Total Cooperative Equity</div><div class="stat-value">{Fmt.money(WS-MEM.share_capital + WS-MEM.regular_savings + WS-MEM.time_deposit, "₱")}</div></div>
+                       <div class="stat-card"><div class="stat-label">Share Capital (CBU)</div><div class="stat-value">{Fmt.money(WS-MEM.share_capital, "₱")}</div></div>
+                       <div class="stat-card"><div class="stat-label">Regular Savings</div><div class="stat-value">{Fmt.money(WS-MEM.regular_savings, "₱")}</div></div>
+                       <div class="stat-card"><div class="stat-label">Time Deposit</div><div class="stat-value">{Fmt.money(WS-MEM.time_deposit, "₱")}</div></div>
+                   </div>
+                   <div class="card" style="margin-top:20px">
+                       <div class="card-header"><h3>Passbook Ledger</h3><a class="btn btn-sm" href="/export/ledger.csv">Download CSV</a></div>
+                       <table class="table">
+                           <thead><tr><th>Date</th><th>Type</th><th>Amount</th><th>Balance After</th><th>Note</th></tr></thead>
+                           <tbody>
+                               {WS-LEDGER.map((r) => (
+                                   <tr><td>{r.created_at}</td><td>{r.type}</td><td>{Fmt.money(r.amount, "₱")}</td><td>{Fmt.money(r.balance_after, "₱")}</td><td>{r.note}</td></tr>
+                               ))}
+                           </tbody>
+                       </table>
+                   </div>
+               </div>
+           ).
+       END PROGRAM Balances.

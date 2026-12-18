@@ -1,0 +1,48 @@
+*> @Namespace("Coop.Components")
+*> Asks the server with checkCoMaker and shows the answer: the IF follows the state in the browser.
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. CoMakerCheck.
+
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-LOAN            PIC 9(6)    VALUE 1000 IS STATE.
+       01 WS-ANSWER          PIC X(64)   VALUE SPACES IS STATE.
+
+       PROCEDURE DIVISION.
+       RENDER-COMPONENT.
+           IF WS-ANSWER NOT = SPACES
+               RETURN (
+                   <div class="card" style="display:block;margin-top:16px;padding:16px">
+                       <strong>{WS-ANSWER}</strong>
+                       {" "}<button type="button" class="btn btn-sm" onClick={MOVE SPACES TO WS-ANSWER}>Change</button>
+                   </div>
+               ).
+           END-IF
+           RETURN (
+               <div class="card" style="display:block;margin-top:16px;padding:16px">
+                   <strong>Co-maker check:</strong> {WS-LOAN} to borrow
+                   {" "}<button type="button" class="btn btn-sm" disabled={WS-LOAN <= 1000} onClick={SUBTRACT 1000 FROM WS-LOAN}>Less</button>
+                   {" "}<button type="button" class="btn btn-sm" onClick={ADD 1000 TO WS-LOAN}>More</button>
+                   {" "}<button type="button" class="btn btn-sm btn-primary" onClick={CALL "checkCoMaker" USING WS-LOAN GIVING WS-ANSWER}>Ask the co-op</button>
+               </div>
+           ).
+       END PROGRAM CoMakerCheck.
+
+*> @Public
+*> @Params(amount: int)
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. checkCoMaker.
+
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-LOAN            BINARY-LONG VALUE 0.
+
+       PROCEDURE DIVISION.
+           CALL "LYN-RPC-ARG-INT" USING 1 WS-LOAN
+           IF WS-LOAN >= 5000
+               CALL "LYN-RPC-RETURN-TEXT" USING "This loan needs a co-maker"
+           ELSE
+               CALL "LYN-RPC-RETURN-TEXT" USING "No co-maker needed"
+           END-IF
+           GOBACK.
+       END PROGRAM checkCoMaker.

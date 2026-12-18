@@ -1,0 +1,36 @@
+*> @Namespace("Coop.Pages")
+*> @Use("Coop.Store")
+*> BayaniCoop Petty Cash (/petty-cash)
+*> @Route("/petty-cash")
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. PettyCash.
+
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-MEM             PIC X(2048) VALUE SPACES.
+       01 WS-P1              PIC X(64)   VALUE SPACES.
+       01 WS-STAFF-OK        BINARY-LONG VALUE 0.
+       01 WS-VOUCHERS        PIC X(8192) VALUE "[]" IS JSON.
+
+       PROCEDURE DIVISION.
+       RENDER-COMPONENT.
+           CALL "LYN-PAGE-TITLE" USING "Petty Cash — BayaniCoop"
+           CALL "PAGE-MEMBER" USING WS-MEM WS-P1 WS-STAFF-OK
+           IF WS-MEM = SPACES
+               GOBACK
+           END-IF
+           CALL "LYN-DB-QUERY" USING "SELECT * FROM petty_cash ORDER BY id DESC" "[]" WS-VOUCHERS
+           RETURN (
+               <div class="card">
+                   <h3>Petty Cash Vouchers ({WS-VOUCHERS.length})</h3>
+                   <table class="table">
+                       <thead><tr><th>Voucher No.</th><th>Category</th><th>Description</th><th>Requested By</th><th>Amount</th><th>Status</th></tr></thead>
+                       <tbody>
+                           {WS-VOUCHERS.map((v) => (
+                               <tr><td>{v.voucher_no}</td><td><span class="badge">{v.category}</span></td><td>{v.description}</td><td>{v.requested_by}</td><td>{Fmt.money(v.amount, "₱")}</td><td><span class="badge badge-success">{v.status}</span></td></tr>
+                           ))}
+                       </tbody>
+                   </table>
+               </div>
+           ).
+       END PROGRAM PettyCash.

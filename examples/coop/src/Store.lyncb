@@ -1,0 +1,679 @@
+*> @Namespace("Coop.Store")
+*> BayaniCoop — SQLite3 Store, 7 Members, 4 Loan Configs, 8 Store Products
+*> Real GnuCOBOL COMP-3 Amortization (LYN-AMORT-CALC) + RBAC + RPC + Admin
+
+*> @Init
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. COOP-INIT.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-SQL             PIC X(1024) VALUE SPACES.
+       01 WS-CNT             BINARY-DOUBLE VALUE 0.
+       01 WS-PW              PIC X(256)  VALUE SPACES.
+       01 WS-P1              PIC X(512)  VALUE SPACES.
+       01 WS-CFG-ID          BINARY-LONG   VALUE 1.
+       01 WS-PRINC           BINARY-DOUBLE VALUE 0.
+       01 WS-RATE-BPS        BINARY-LONG   VALUE 0.
+       01 WS-TERM            BINARY-LONG   VALUE 6.
+       01 WS-FEE-BPS         BINARY-LONG   VALUE 0.
+       01 WS-FLAT            BINARY-LONG   VALUE 0.
+       01 WS-QJSON           PIC X(1024) VALUE SPACES.
+       01 WS-MPAY            PIC X(32)   VALUE SPACES.
+       01 WS-TPAY            PIC X(32)   VALUE SPACES.
+       01 WS-LP              PIC X(256)  VALUE SPACES.
+
+       PROCEDURE DIVISION.
+       INIT-COOP-DB.
+           MOVE SPACES TO WS-SQL
+           STRING "CREATE TABLE IF NOT EXISTS members (id INTEGER PRIMARY KEY AUTOINCREMENT, member_code TEXT UNIQUE NOT NULL, name TEXT NOT NULL, email TEXT UNIQUE NOT NULL, password_hash TEXT NOT NULL, phone TEXT DEFAULT '', department TEXT DEFAULT '', address TEXT DEFAULT '', status TEXT DEFAULT 'pending', "
+                  "is_employee INTEGER DEFAULT 0, staff_role TEXT DEFAULT 'none', monthly_salary REAL DEFAULT 0, is_director INTEGER DEFAULT 0, board_role TEXT DEFAULT 'none', share_capital REAL DEFAULT 0, regular_savings REAL DEFAULT 0, time_deposit REAL DEFAULT 0, reward_points INTEGER DEFAULT 0, pledged_cbu REAL DEFAULT 0, created_at TEXT DEFAULT '');"
+                  DELIMITED BY SIZE INTO WS-SQL
+           CALL "LYN-DB-EXEC-SCRIPT" USING WS-SQL
+           MOVE SPACES TO WS-SQL
+           STRING "CREATE TABLE IF NOT EXISTS loan_configs (id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT UNIQUE NOT NULL, name TEXT NOT NULL, description TEXT DEFAULT '', interest_rate_annual REAL NOT NULL, interest_method TEXT NOT NULL, min_amount REAL NOT NULL, max_amount REAL NOT NULL, "
+                  "min_term_months INTEGER NOT NULL, max_term_months INTEGER NOT NULL, processing_fee_pct REAL NOT NULL, required_comakers INTEGER DEFAULT 1, min_cbu_ratio REAL DEFAULT 0.1, board_approval_above REAL DEFAULT 50000, is_appliance INTEGER DEFAULT 0, active INTEGER DEFAULT 1);"
+                  DELIMITED BY SIZE INTO WS-SQL
+           CALL "LYN-DB-EXEC-SCRIPT" USING WS-SQL
+           CALL "LYN-DB-EXEC-SCRIPT" USING
+               "CREATE TABLE IF NOT EXISTS store_products (id INTEGER PRIMARY KEY AUTOINCREMENT, sku TEXT UNIQUE NOT NULL, name TEXT NOT NULL, category TEXT NOT NULL, retail_price REAL NOT NULL, member_price REAL NOT NULL, stock INTEGER DEFAULT 0, appliance_eligible INTEGER DEFAULT 0, warranty_months INTEGER DEFAULT 0, description TEXT DEFAULT '');"
+           CALL "LYN-DB-EXEC-SCRIPT" USING
+               "CREATE TABLE IF NOT EXISTS loans (id INTEGER PRIMARY KEY AUTOINCREMENT, loan_no TEXT UNIQUE NOT NULL, member_id INTEGER NOT NULL, config_id INTEGER NOT NULL, principal REAL NOT NULL, term_months INTEGER NOT NULL, monthly_payment REAL NOT NULL, total_payable REAL NOT NULL, outstanding_balance REAL NOT NULL, purpose TEXT DEFAULT '', status TEXT DEFAULT 'pending', created_at TEXT DEFAULT '');"
+           CALL "LYN-DB-EXEC-SCRIPT" USING
+               "CREATE TABLE IF NOT EXISTS comaker_requests (id INTEGER PRIMARY KEY AUTOINCREMENT, loan_id INTEGER NOT NULL, comaker_id INTEGER NOT NULL, status TEXT DEFAULT 'pending');"
+           CALL "LYN-DB-EXEC-SCRIPT" USING
+               "CREATE TABLE IF NOT EXISTS store_orders (id INTEGER PRIMARY KEY AUTOINCREMENT, order_no TEXT UNIQUE NOT NULL, member_id INTEGER NOT NULL, product_id INTEGER NOT NULL, qty INTEGER DEFAULT 1, total_amount REAL NOT NULL, payment_mode TEXT DEFAULT 'savings', status TEXT DEFAULT 'pending', created_at TEXT DEFAULT '');"
+           CALL "LYN-DB-EXEC-SCRIPT" USING
+               "CREATE TABLE IF NOT EXISTS raffles (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, prize TEXT NOT NULL, ticket_price REAL NOT NULL, status TEXT DEFAULT 'open', draw_date TEXT DEFAULT '', winner_name TEXT DEFAULT '');"
+           CALL "LYN-DB-EXEC-SCRIPT" USING
+               "CREATE TABLE IF NOT EXISTS board_resolutions (id INTEGER PRIMARY KEY AUTOINCREMENT, resolution_no TEXT UNIQUE NOT NULL, title TEXT NOT NULL, summary TEXT DEFAULT '', votes_for INTEGER DEFAULT 0, votes_against INTEGER DEFAULT 0, status TEXT DEFAULT 'open');"
+           CALL "LYN-DB-EXEC-SCRIPT" USING
+               "CREATE TABLE IF NOT EXISTS petty_cash (id INTEGER PRIMARY KEY AUTOINCREMENT, voucher_no TEXT UNIQUE NOT NULL, category TEXT NOT NULL, description TEXT NOT NULL, amount REAL NOT NULL, requested_by TEXT NOT NULL, status TEXT DEFAULT 'disbursed', created_at TEXT DEFAULT '');"
+           CALL "LYN-DB-EXEC-SCRIPT" USING
+               "CREATE TABLE IF NOT EXISTS ledger (id INTEGER PRIMARY KEY AUTOINCREMENT, member_id INTEGER NOT NULL, type TEXT NOT NULL, amount REAL NOT NULL, balance_after REAL NOT NULL, note TEXT DEFAULT '', created_at TEXT DEFAULT '');"
+
+           CALL "LYN-LIVE-ALLOW" USING "loans" "auth"
+           CALL "LYN-LIVE-ALLOW" USING "members" "auth"
+           CALL "LYN-LIVE-ALLOW" USING "store_orders" "auth"
+           CALL "LYN-LIVE-ALLOW" USING "board_resolutions" "auth"
+
+           CALL "LYN-PERM-DEFINE-ROLE" USING "chair" "Board Chairperson full governance access"
+           CALL "LYN-PERM-DEFINE-ROLE" USING "treasurer" "Treasury, accounting, and petty cash access"
+           CALL "LYN-PERM-DEFINE-ROLE" USING "loan_officer" "Loan underwriting and member approval access"
+           CALL "LYN-PERM-DEFINE-ROLE" USING "member" "Standard active cooperative member"
+           CALL "LYN-PERM-GRANT-ROLE" USING "chair" "*"
+           CALL "LYN-PERM-GRANT-ROLE" USING "treasurer" "*"
+           CALL "LYN-PERM-GRANT-ROLE" USING "loan_officer" "loans.*"
+           CALL "LYN-PERM-GRANT-ROLE" USING "loan_officer" "approvals.*"
+           CALL "LYN-PERM-GRANT-ROLE" USING "member" "loans.apply"
+           CALL "LYN-PERM-GRANT-ROLE" USING "member" "store.order"
+
+           CALL "LYN-DB-SCALAR-INT" USING "SELECT COUNT(*) FROM members" "[]" WS-CNT
+           IF WS-CNT > 0
+               GOBACK
+           END-IF
+
+           CALL "LYN-AUTH-HASH" USING "coop1234" WS-PW
+           CALL "LYN-JSON-ARR1" USING WS-PW WS-P1
+
+           CALL "LYN-DB-EXEC" USING
+               "INSERT INTO members VALUES (NULL,'COOP-2026-001','Elena Santos','elena@coop.local',?,'0917-555-0101','Executive Governance','14 Mabini St, QC','active',0,'none',0,1,'chair',85000,42000,50000,420,0,'2026-01-10')" WS-P1
+           CALL "LYN-DB-EXEC" USING
+               "INSERT INTO members VALUES (NULL,'COOP-2026-002','Marco Reyes','marco@coop.local',?,'0917-555-0102','Credit & Loans Desk','88 Rizal Ave, Pasig','active',1,'loan_officer',38000,0,'none',45000,26500,15000,210,0,'2026-01-10')" WS-P1
+           CALL "LYN-DB-EXEC" USING
+               "INSERT INTO members VALUES (NULL,'COOP-2026-003','Carla Mendoza','carla@coop.local',?,'0917-555-0103','Operations','22 Katipunan Rd, QC','active',0,'none',0,0,'none',32000,19800,10000,185,0,'2026-01-10')" WS-P1
+           CALL "LYN-DB-EXEC" USING
+               "INSERT INTO members VALUES (NULL,'COOP-2026-004','David Lim','david@coop.local',?,'0917-555-0104','Treasury & Audit','5 Ayala Ext, Makati','active',1,'accountant',44000,1,'treasurer',72000,54000,40000,340,0,'2026-01-10')" WS-P1
+           CALL "LYN-DB-EXEC" USING
+               "INSERT INTO members VALUES (NULL,'COOP-2026-005','Sofia Cruz','sofia@coop.local',?,'0917-555-0105','Coop Mart & Petty Cash','41 Shaw Blvd, Manda','active',1,'store_clerk',29500,0,'none',28000,14200,0,160,0,'2026-01-10')" WS-P1
+           CALL "LYN-DB-EXEC" USING
+               "INSERT INTO members VALUES (NULL,'COOP-2026-006','Ramon Torres','ramon@coop.local',?,'0917-555-0106','Engineering','9 Ortigas Ave, SJ','active',0,'none',0,1,'director',60000,31000,25000,260,0,'2026-01-10')" WS-P1
+           CALL "LYN-DB-EXEC" USING
+               "INSERT INTO members VALUES (NULL,'COOP-2026-007','Lia Navarro','lia@coop.local',?,'0917-555-0107','Customer Care','77 Taft Ave, Manila','pending',0,'none',0,0,'none',0,0,0,0,5000,'2026-01-10')" WS-P1
+
+           CALL "LYN-PERM-ASSIGN" USING "1" "chair"
+           CALL "LYN-PERM-ASSIGN" USING "2" "loan_officer"
+           CALL "LYN-PERM-ASSIGN" USING "3" "member"
+           CALL "LYN-PERM-ASSIGN" USING "4" "treasurer"
+           CALL "LYN-PERM-ASSIGN" USING "5" "member"
+           CALL "LYN-PERM-ASSIGN" USING "6" "member"
+           CALL "LYN-PERM-ASSIGN" USING "7" "member"
+
+           CALL "LYN-DB-EXEC" USING
+               "INSERT INTO loan_configs VALUES (NULL,'REG','Regular Multi-Purpose Loan','Flexible member loan for education, home repair, or personal needs.',12.0,'diminishing',5000,150000,3,24,2.0,2,0.25,50000,0,1)" "[]"
+           CALL "LYN-DB-EXEC" USING
+               "INSERT INTO loan_configs VALUES (NULL,'EMG','Emergency Assistance Loan','Fast-track assistance for medical or urgent family needs.',6.0,'flat',2000,30000,3,12,1.0,1,0.10,25000,0,1)" "[]"
+           CALL "LYN-DB-EXEC" USING
+               "INSERT INTO loan_configs VALUES (NULL,'APP','Appliance & Gadget Loan','Zero-hassle financing for Coop Mart appliances and laptops.',10.0,'flat',5000,100000,6,24,1.5,1,0.15,40000,1,1)" "[]"
+           CALL "LYN-DB-EXEC" USING
+               "INSERT INTO loan_configs VALUES (NULL,'CAL','Calamity & Livelihood Loan','Low-rate recovery and small-enterprise support for active members.',4.0,'diminishing',5000,80000,6,36,0.5,1,0.10,50000,0,1)" "[]"
+
+           CALL "LYN-DB-EXEC" USING
+               "INSERT INTO store_products (sku,name,category,retail_price,member_price,stock,appliance_eligible,warranty_months,description) VALUES ('APP-REF-230','FrostFree Inverter Refrigerator 8.2 cu.ft','Appliances',24990,22490,8,1,24,'Energy-saving dual-cooling inverter refrigerator.')" "[]"
+           CALL "LYN-DB-EXEC" USING
+               "INSERT INTO store_products (sku,name,category,retail_price,member_price,stock,appliance_eligible,warranty_months,description) VALUES ('APP-AC-150','EcoCool Split-Type Inverter Aircon 1.5HP','Appliances',32500,29500,6,1,36,'Whisper-quiet 1.5HP inverter air conditioner.')" "[]"
+           CALL "LYN-DB-EXEC" USING
+               "INSERT INTO store_products (sku,name,category,retail_price,member_price,stock,appliance_eligible,warranty_months,description) VALUES ('APP-WM-080','TurboWash Automatic Washing Machine 8.5kg','Appliances',18500,16800,10,1,24,'Top-load fully automatic washer with air-dry spin.')" "[]"
+           CALL "LYN-DB-EXEC" USING
+               "INSERT INTO store_products (sku,name,category,retail_price,member_price,stock,appliance_eligible,warranty_months,description) VALUES ('APP-TV-055','VisionPlus 55 4K UHD Google Smart TV','Appliances',27900,24900,5,1,24,'4K HDR display with Dolby Audio and smart apps.')" "[]"
+           CALL "LYN-DB-EXEC" USING
+               "INSERT INTO store_products (sku,name,category,retail_price,member_price,stock,appliance_eligible,warranty_months,description) VALUES ('TECH-LT-014','WorkPro 14 Ryzen 5 Laptop (16GB / 512GB)','Tech & Work',36900,33500,7,1,12,'Lightweight productivity laptop for WFH & students.')" "[]"
+           CALL "LYN-DB-EXEC" USING
+               "INSERT INTO store_products (sku,name,category,retail_price,member_price,stock,appliance_eligible,warranty_months,description) VALUES ('GRO-RICE-25','Dinorado Premium Rice (25kg Sack)','Groceries',1650,1480,65,0,0,'Fresh harvest aromatic white rice from partner farmers.')" "[]"
+           CALL "LYN-DB-EXEC" USING
+               "INSERT INTO store_products (sku,name,category,retail_price,member_price,stock,appliance_eligible,warranty_months,description) VALUES ('GRO-OIL-05','Coop Harvest Cooking Oil (5L)','Groceries',540,485,42,0,0,'Pure vegetable cooking oil for household kitchens.')" "[]"
+           CALL "LYN-DB-EXEC" USING
+               "INSERT INTO store_products (sku,name,category,retail_price,member_price,stock,appliance_eligible,warranty_months,description) VALUES ('GRO-COF-01','Cordillera Arabica Ground Coffee (1kg)','Groceries',690,610,30,0,0,'Single-origin highland roast from member growers.')" "[]"
+
+      *> Compute seed loans using REAL compiled GnuCOBOL COMP-3 LYN-AMORT-CALC
+           MOVE 1 TO WS-CFG-ID
+           MOVE 3000000 TO WS-PRINC
+           MOVE 1200 TO WS-RATE-BPS
+           MOVE 6 TO WS-TERM
+           MOVE 200 TO WS-FEE-BPS
+           MOVE 0 TO WS-FLAT
+           CALL "LYN-AMORT-JSON" USING WS-CFG-ID WS-PRINC WS-RATE-BPS WS-TERM WS-FEE-BPS WS-FLAT WS-QJSON
+           CALL "LYN-JSON-FIELD" USING WS-QJSON "monthlyPayment" WS-MPAY
+           CALL "LYN-JSON-FIELD" USING WS-QJSON "totalPayable" WS-TPAY
+           MOVE SPACES TO WS-LP
+           STRING "[" FUNCTION TRIM(WS-MPAY) "," FUNCTION TRIM(WS-TPAY) "," FUNCTION TRIM(WS-TPAY) "]" DELIMITED BY SIZE INTO WS-LP
+           CALL "LYN-DB-EXEC" USING
+               "INSERT INTO loans (loan_no,member_id,config_id,principal,term_months,monthly_payment,total_payable,outstanding_balance,purpose,status,created_at) VALUES ('LN-2026-0001',3,1,30000,6,?,?,?,'Home renovation','active','2026-09-01')" WS-LP
+
+           MOVE 2 TO WS-CFG-ID
+           MOVE 1500000 TO WS-PRINC
+           MOVE 600 TO WS-RATE-BPS
+           MOVE 6 TO WS-TERM
+           MOVE 100 TO WS-FEE-BPS
+           MOVE 1 TO WS-FLAT
+           CALL "LYN-AMORT-JSON" USING WS-CFG-ID WS-PRINC WS-RATE-BPS WS-TERM WS-FEE-BPS WS-FLAT WS-QJSON
+           CALL "LYN-JSON-FIELD" USING WS-QJSON "monthlyPayment" WS-MPAY
+           CALL "LYN-JSON-FIELD" USING WS-QJSON "totalPayable" WS-TPAY
+           MOVE SPACES TO WS-LP
+           STRING "[" FUNCTION TRIM(WS-MPAY) "," FUNCTION TRIM(WS-TPAY) "," FUNCTION TRIM(WS-TPAY) "]" DELIMITED BY SIZE INTO WS-LP
+           CALL "LYN-DB-EXEC" USING
+               "INSERT INTO loans (loan_no,member_id,config_id,principal,term_months,monthly_payment,total_payable,outstanding_balance,purpose,status,created_at) VALUES ('LN-2026-0002',5,2,15000,6,?,?,?,'Medical bills','pending_approval','2026-11-15')" WS-LP
+
+           MOVE 3 TO WS-CFG-ID
+           MOVE 2249000 TO WS-PRINC
+           MOVE 1000 TO WS-RATE-BPS
+           MOVE 12 TO WS-TERM
+           MOVE 150 TO WS-FEE-BPS
+           MOVE 1 TO WS-FLAT
+           CALL "LYN-AMORT-JSON" USING WS-CFG-ID WS-PRINC WS-RATE-BPS WS-TERM WS-FEE-BPS WS-FLAT WS-QJSON
+           CALL "LYN-JSON-FIELD" USING WS-QJSON "monthlyPayment" WS-MPAY
+           CALL "LYN-JSON-FIELD" USING WS-QJSON "totalPayable" WS-TPAY
+           MOVE SPACES TO WS-LP
+           STRING "[" FUNCTION TRIM(WS-MPAY) "," FUNCTION TRIM(WS-TPAY) "," FUNCTION TRIM(WS-TPAY) "]" DELIMITED BY SIZE INTO WS-LP
+           CALL "LYN-DB-EXEC" USING
+               "INSERT INTO loans (loan_no,member_id,config_id,principal,term_months,monthly_payment,total_payable,outstanding_balance,purpose,status,created_at) VALUES ('LN-2026-0003',2,3,22490,12,?,?,?,'FrostFree Inverter Refrigerator','active','2026-10-10')" WS-LP
+
+           CALL "LYN-DB-EXEC" USING "INSERT INTO comaker_requests (loan_id,comaker_id,status) VALUES (1,1,'accepted')" "[]"
+           CALL "LYN-DB-EXEC" USING "INSERT INTO comaker_requests (loan_id,comaker_id,status) VALUES (1,4,'accepted')" "[]"
+           CALL "LYN-DB-EXEC" USING "INSERT INTO comaker_requests (loan_id,comaker_id,status) VALUES (2,3,'pending')" "[]"
+           CALL "LYN-DB-EXEC" USING "INSERT INTO comaker_requests (loan_id,comaker_id,status) VALUES (2,6,'pending')" "[]"
+           CALL "LYN-DB-EXEC" USING "INSERT INTO comaker_requests (loan_id,comaker_id,status) VALUES (3,1,'accepted')" "[]"
+
+           CALL "LYN-DB-EXEC" USING
+               "INSERT INTO store_orders (order_no,member_id,product_id,qty,total_amount,payment_mode,status,created_at) VALUES ('ORD-2026-001',3,6,2,2960,'savings','pending','2026-12-01')" "[]"
+
+           CALL "LYN-DB-EXEC" USING
+               "INSERT INTO raffles (title,prize,ticket_price,status,draw_date,winner_name) VALUES ('Q4 Year-End Cooperative Grand Raffle','VisionPlus 55 4K Smart TV + PHP 10,000 CBU',100,'open','2026-12-28','')" "[]"
+           CALL "LYN-DB-EXEC" USING
+               "INSERT INTO raffles (title,prize,ticket_price,status,draw_date,winner_name) VALUES ('Mid-Year Patronage Refund Draw','WorkPro 14 Laptop',50,'drawn','2026-06-30','Carla Mendoza')" "[]"
+
+           CALL "LYN-DB-EXEC" USING
+               "INSERT INTO board_resolutions (resolution_no,title,summary,votes_for,votes_against,status) VALUES ('BR-2026-01','Approve 10% Annual Dividend & Patronage Refund Rate','Distribute net surplus to active members based on average CBU.',3,0,'approved')" "[]"
+           CALL "LYN-DB-EXEC" USING
+               "INSERT INTO board_resolutions (resolution_no,title,summary,votes_for,votes_against,status) VALUES ('BR-2026-02','Increase Appliance Loan Ceiling to PHP 100,000','Support high-efficiency inverter appliances in Coop Mart.',2,0,'open')" "[]"
+           CALL "LYN-DB-EXEC" USING
+               "INSERT INTO board_resolutions (resolution_no,title,summary,votes_for,votes_against,status) VALUES ('BR-2026-03','Authorize Petty Cash Replenishment Fund (PHP 25,000)','Maintain monthly office & Coop Mart operating float.',1,0,'open')" "[]"
+
+           CALL "LYN-DB-EXEC" USING
+               "INSERT INTO petty_cash (voucher_no,category,description,amount,requested_by,status,created_at) VALUES ('PCV-2026-001','Office Supplies','Receipt paper & passbook printing stock',1850,'Sofia Cruz','disbursed','2026-11-20')" "[]"
+           CALL "LYN-DB-EXEC" USING
+               "INSERT INTO petty_cash (voucher_no,category,description,amount,requested_by,status,created_at) VALUES ('PCV-2026-002','Transport','Bank deposit courier & notarization',950,'Marco Reyes','disbursed','2026-12-02')" "[]"
+
+           CALL "LYN-DB-EXEC" USING
+               "INSERT INTO ledger (member_id,type,amount,balance_after,note,created_at) VALUES (1,'CBU_DEPOSIT',85000,85000,'Share capital balance','2026-01-10')" "[]"
+           CALL "LYN-DB-EXEC" USING
+               "INSERT INTO ledger (member_id,type,amount,balance_after,note,created_at) VALUES (3,'SAVINGS_DEPOSIT',19800,19800,'Regular savings deposit','2026-03-14')" "[]"
+           CALL "LYN-DB-EXEC" USING
+               "INSERT INTO ledger (member_id,type,amount,balance_after,note,created_at) VALUES (3,'LOAN_RELEASE',30000,19800,'Released LN-2026-0001','2026-09-01')" "[]"
+           GOBACK.
+       END PROGRAM COOP-INIT.
+
+*> @Rpc(signInMember)
+*> @Public
+*> @RateLimit(30, 60)
+*> @Params(email:string, password:string)
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. COOP-SIGN-IN.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-EMAIL           PIC X(128)  VALUE SPACES.
+       01 WS-PASS            PIC X(128)  VALUE SPACES.
+       01 WS-P               PIC X(256)  VALUE SPACES.
+       01 WS-ROW             PIC X(2048) VALUE SPACES.
+       01 WS-HASH            PIC X(256)  VALUE SPACES.
+       01 WS-OK              BINARY-LONG VALUE 0.
+       01 WS-ID              BINARY-DOUBLE VALUE 0.
+       01 WS-NAME            PIC X(64)   VALUE SPACES.
+       01 WS-CODE            PIC X(32)   VALUE SPACES.
+       01 WS-STATUS          PIC X(16)   VALUE SPACES.
+       01 WS-IS-DIR          BINARY-DOUBLE VALUE 0.
+       01 WS-IS-EMP          BINARY-DOUBLE VALUE 0.
+       01 WS-ROLE            PIC X(32)   VALUE "member".
+       01 WS-REDIR           PIC X(16)   VALUE "/".
+       01 WS-SAFE            PIC X(1024) VALUE SPACES.
+       01 WS-OUT             PIC X(1536) VALUE SPACES.
+
+       PROCEDURE DIVISION.
+           CALL "LYN-RPC-ARG-STR" USING 1 WS-EMAIL
+           CALL "LYN-RPC-ARG-STR" USING 2 WS-PASS
+           CALL "LYN-JSON-ARR1" USING WS-EMAIL WS-P
+           CALL "LYN-DB-ONE" USING "SELECT * FROM members WHERE lower(email) = lower(?)" WS-P WS-ROW
+           IF FUNCTION TRIM(WS-ROW) = SPACES
+               CALL "LYN-AUTH-DUMMY-VERIFY" USING WS-PASS
+               CALL "LYN-RPC-THROW" USING "Invalid email or password."
+               GOBACK
+           END-IF
+           CALL "LYN-JSON-FIELD" USING WS-ROW "password_hash" WS-HASH
+           CALL "LYN-AUTH-VERIFY" USING WS-PASS WS-HASH WS-OK
+           IF WS-OK = 0
+               CALL "LYN-RPC-THROW" USING "Invalid email or password."
+               GOBACK
+           END-IF
+           CALL "LYN-JSON-FIELD" USING WS-ROW "name" WS-NAME
+           CALL "LYN-JSON-FIELD" USING WS-ROW "email" WS-EMAIL
+           CALL "LYN-JSON-FIELD" USING WS-ROW "member_code" WS-CODE
+           CALL "LYN-JSON-FIELD" USING WS-ROW "status" WS-STATUS
+           CALL "LYN-JSON-INT"   USING WS-ROW "is_director" WS-IS-DIR
+           CALL "LYN-JSON-INT"   USING WS-ROW "is_employee" WS-IS-EMP
+           IF WS-IS-DIR = 1
+               CALL "LYN-JSON-FIELD" USING WS-ROW "board_role" WS-ROLE
+           ELSE
+               IF WS-IS-EMP = 1
+                   CALL "LYN-JSON-FIELD" USING WS-ROW "staff_role" WS-ROLE
+               ELSE
+                   MOVE "member" TO WS-ROLE
+               END-IF
+           END-IF
+           IF FUNCTION TRIM(WS-STATUS) = "pending"
+               MOVE "/pending" TO WS-REDIR
+           ELSE
+               MOVE "/" TO WS-REDIR
+           END-IF
+           CALL "LYN-JSON-INT" USING WS-ROW "id" WS-ID
+           CALL "LYN-JSON-SET-INT" USING WS-SAFE "id" WS-ID
+           CALL "LYN-JSON-SET-TEXT" USING WS-SAFE "name" WS-NAME
+           CALL "LYN-JSON-SET-TEXT" USING WS-SAFE "email" WS-EMAIL
+           CALL "LYN-JSON-SET-TEXT" USING WS-SAFE "member_code" WS-CODE
+           CALL "LYN-JSON-SET-TEXT" USING WS-SAFE "status" WS-STATUS
+           CALL "LYN-JSON-SET-TEXT" USING WS-SAFE "role" WS-ROLE
+           CALL "LYN-AUTH-LOGIN" USING WS-SAFE
+           CALL "LYN-JSON-SET-TEXT" USING WS-OUT "redirect" WS-REDIR
+           CALL "LYN-JSON-SET" USING WS-OUT "member" WS-SAFE
+           CALL "LYN-RPC-RETURN-JSON" USING WS-OUT
+           GOBACK.
+       END PROGRAM COOP-SIGN-IN.
+
+*> @Rpc(signOutMember)
+*> @Public
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. COOP-SIGN-OUT.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       PROCEDURE DIVISION.
+           CALL "LYN-AUTH-LOGOUT"
+           CALL "LYN-RPC-RETURN-JSON" USING """/login"""
+           GOBACK.
+       END PROGRAM COOP-SIGN-OUT.
+
+*> @Rpc(registerMember)
+*> @Public
+*> @RateLimit(10, 60)
+*> @Params(name:string, email:string, password:string, pledge:float)
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. COOP-REGISTER.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-NAME            PIC X(128) VALUE SPACES.
+       01 WS-EMAIL           PIC X(128) VALUE SPACES.
+       01 WS-PASS            PIC X(128) VALUE SPACES.
+       01 WS-PLEDGE-CENTS    BINARY-DOUBLE VALUE 0.
+       01 WS-PLEDGE          PIC Z(9)9.99 VALUE ZERO.
+       01 WS-P               PIC X(256) VALUE SPACES.
+       01 WS-EX              PIC X(256) VALUE SPACES.
+       01 WS-SQL             PIC X(1024) VALUE SPACES.
+       01 WS-CNT             BINARY-DOUBLE VALUE 0.
+       01 WS-SEQ             PIC 9(3)   VALUE 0.
+       01 WS-CODE            PIC X(32)  VALUE SPACES.
+       01 WS-HASH            PIC X(256) VALUE SPACES.
+       01 WS-TODAY           PIC X(16)  VALUE SPACES.
+       01 WS-SQL-P           PIC X(1024) VALUE SPACES.
+       01 WS-NID             BINARY-DOUBLE VALUE 0.
+       01 WS-NID-S           PIC Z(8)9  VALUE ZERO.
+       01 WS-UID             PIC X(16)  VALUE SPACES.
+       01 WS-PLEDGE-S        PIC X(16)  VALUE SPACES.
+       01 WS-VALID           PIC X(1024) VALUE SPACES.
+       01 WS-DATA            PIC X(1024) VALUE SPACES.
+       01 WS-SAFE            PIC X(512) VALUE SPACES.
+       01 WS-OUT             PIC X(512) VALUE SPACES.
+
+       PROCEDURE DIVISION.
+           CALL "LYN-RPC-ARG-STR" USING 1 WS-NAME
+           CALL "LYN-RPC-ARG-STR" USING 2 WS-EMAIL
+           CALL "LYN-RPC-ARG-STR" USING 3 WS-PASS
+           CALL "LYN-RPC-ARG-DEC" USING 4 WS-PLEDGE-CENTS
+           CALL "LYN-JSON-SET-TEXT" USING WS-DATA "name" WS-NAME
+           CALL "LYN-JSON-SET-TEXT" USING WS-DATA "email" WS-EMAIL
+           CALL "LYN-JSON-SET-TEXT" USING WS-DATA "password" WS-PASS
+           CALL "LYN-VALIDATE" USING WS-DATA "{""name"":""required"",""email"":""required|email"",""password"":""required|min:6""}" WS-VALID
+           IF WS-VALID NOT = SPACES OR WS-PLEDGE-CENTS < 0
+               CALL "LYN-RPC-THROW" USING "Name, valid email, and password (6+ chars) are required."
+               GOBACK
+           END-IF
+           MOVE FUNCTION LOWER-CASE(FUNCTION TRIM(WS-EMAIL)) TO WS-EMAIL
+           CALL "LYN-JSON-ARR1" USING WS-EMAIL WS-P
+           CALL "LYN-DB-ONE" USING "SELECT id FROM members WHERE lower(email) = ?" WS-P WS-EX
+           IF FUNCTION TRIM(WS-EX) NOT = SPACES
+               CALL "LYN-RPC-THROW" USING "Email already registered."
+               GOBACK
+           END-IF
+           CALL "LYN-DB-SCALAR-INT" USING "SELECT COALESCE(MAX(id),0) FROM members" "[]" WS-CNT
+           COMPUTE WS-SEQ = WS-CNT + 1
+           STRING "COOP-2026-" WS-SEQ DELIMITED BY SIZE INTO WS-CODE
+           CALL "LYN-AUTH-HASH" USING WS-PASS WS-HASH
+           CALL "LYN-DATE-TODAY" USING WS-TODAY
+           COMPUTE WS-PLEDGE = WS-PLEDGE-CENTS / 100
+           MOVE WS-PLEDGE TO WS-PLEDGE-S
+           CALL "LYN-JSON-ADD" USING WS-SQL-P WS-CODE
+           CALL "LYN-JSON-ADD" USING WS-SQL-P WS-NAME
+           CALL "LYN-JSON-ADD" USING WS-SQL-P WS-EMAIL
+           CALL "LYN-JSON-ADD" USING WS-SQL-P WS-HASH
+           CALL "LYN-JSON-ADD" USING WS-SQL-P WS-PLEDGE-S
+           CALL "LYN-JSON-ADD" USING WS-SQL-P WS-TODAY
+           CALL "LYN-DB-EXEC" USING
+               "INSERT INTO members (member_code,name,email,password_hash,status,pledged_cbu,created_at) VALUES (?,?,?,?,'pending',?,?)" WS-SQL-P
+           CALL "LYN-DB-LAST-ID" USING WS-NID
+           MOVE WS-NID TO WS-NID-S
+           MOVE FUNCTION TRIM(WS-NID-S) TO WS-UID
+           CALL "LYN-PERM-ASSIGN" USING WS-UID "member"
+           CALL "LYN-JSON-SET-INT" USING WS-SAFE "id" WS-NID
+           CALL "LYN-JSON-SET-TEXT" USING WS-SAFE "name" WS-NAME
+           CALL "LYN-JSON-SET-TEXT" USING WS-SAFE "email" WS-EMAIL
+           CALL "LYN-JSON-SET-TEXT" USING WS-SAFE "member_code" WS-CODE
+           CALL "LYN-JSON-SET-TEXT" USING WS-SAFE "status" "pending"
+           CALL "LYN-JSON-SET-TEXT" USING WS-SAFE "role" "member"
+           CALL "LYN-AUTH-LOGIN" USING WS-SAFE
+           CALL "LYN-JSON-SET-INT" USING WS-OUT "id" WS-NID
+           CALL "LYN-JSON-SET-TEXT" USING WS-OUT "memberCode" WS-CODE
+           CALL "LYN-JSON-SET-TEXT" USING WS-OUT "redirect" "/pending"
+           CALL "LYN-RPC-RETURN-JSON" USING WS-OUT
+           GOBACK.
+       END PROGRAM COOP-REGISTER.
+
+*> @Rpc(depositSavings)
+*> @Auth
+*> @Params(accountType:string, amount:float)
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. COOP-DEPOSIT.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-TYPE            PIC X(32)  VALUE SPACES.
+       01 WS-AMT-CENTS       BINARY-DOUBLE VALUE 0.
+       01 WS-AMT-S           PIC Z(9)9.99 VALUE ZERO.
+       01 WS-AMT-T           PIC X(16)  VALUE SPACES.
+       01 WS-ID-P            PIC X(64)  VALUE SPACES.
+       01 WS-ROW             PIC X(128) VALUE SPACES.
+       01 WS-BAL             PIC X(32)  VALUE SPACES.
+       01 WS-NOTE            PIC X(64)  VALUE SPACES.
+       01 WS-ACTIVE          BINARY-LONG VALUE 0.
+       01 WS-UID             PIC X(16)  VALUE SPACES.
+       01 WS-TODAY           PIC X(16)  VALUE SPACES.
+       01 WS-P               PIC X(256) VALUE SPACES.
+       01 WS-LP              PIC X(512) VALUE SPACES.
+
+       PROCEDURE DIVISION.
+           CALL "LYN-RPC-ARG-STR" USING 1 WS-TYPE
+           CALL "LYN-RPC-ARG-DEC" USING 2 WS-AMT-CENTS
+           IF WS-AMT-CENTS <= 0 OR WS-AMT-CENTS > 100000000
+               CALL "LYN-RPC-THROW" USING "Amount must be between 0.01 and 1,000,000."
+               GOBACK
+           END-IF
+           CALL "ACTIVE-MEMBER" USING WS-UID WS-ACTIVE
+           IF WS-ACTIVE = 0
+               CALL "LYN-RPC-THROW" USING "Only approved active members can do this."
+               GOBACK
+           END-IF
+           COMPUTE WS-AMT-S = WS-AMT-CENTS / 100
+           MOVE FUNCTION TRIM(WS-AMT-S) TO WS-AMT-T
+           CALL "LYN-JSON-ARR2" USING WS-AMT-T WS-UID WS-P
+           CALL "LYN-JSON-ARR1" USING WS-UID WS-ID-P
+           EVALUATE FUNCTION TRIM(WS-TYPE)
+               WHEN "shareCapital"
+                   CALL "LYN-DB-EXEC" USING "UPDATE members SET share_capital = ROUND(share_capital + ?, 2) WHERE id = ?" WS-P
+                   CALL "LYN-DB-ONE" USING "SELECT share_capital AS bal FROM members WHERE id = ?" WS-ID-P WS-ROW
+               WHEN "timeDeposit"
+                   CALL "LYN-DB-EXEC" USING "UPDATE members SET time_deposit = ROUND(time_deposit + ?, 2) WHERE id = ?" WS-P
+                   CALL "LYN-DB-ONE" USING "SELECT time_deposit AS bal FROM members WHERE id = ?" WS-ID-P WS-ROW
+               WHEN "regularSavings"
+                   CALL "LYN-DB-EXEC" USING "UPDATE members SET regular_savings = ROUND(regular_savings + ?, 2) WHERE id = ?" WS-P
+                   CALL "LYN-DB-ONE" USING "SELECT regular_savings AS bal FROM members WHERE id = ?" WS-ID-P WS-ROW
+               WHEN OTHER
+                   CALL "LYN-RPC-THROW" USING "Choose an account."
+                   GOBACK
+           END-EVALUATE
+           CALL "LYN-JSON-FIELD" USING WS-ROW "bal" WS-BAL
+           CALL "LYN-DATE-TODAY" USING WS-TODAY
+           STRING "Deposit to " FUNCTION TRIM(WS-TYPE) DELIMITED BY SIZE INTO WS-NOTE
+           CALL "LYN-JSON-ADD" USING WS-LP WS-UID
+           CALL "LYN-JSON-ADD" USING WS-LP WS-AMT-T
+           CALL "LYN-JSON-ADD" USING WS-LP WS-BAL
+           CALL "LYN-JSON-ADD" USING WS-LP WS-NOTE
+           CALL "LYN-JSON-ADD" USING WS-LP WS-TODAY
+           CALL "LYN-DB-EXEC" USING
+               "INSERT INTO ledger (member_id,type,amount,balance_after,note,created_at) VALUES (?,'SAVINGS_DEPOSIT',?,?,?,?)" WS-LP
+           CALL "LYN-RPC-RETURN-JSON" USING "{""ok"":true}"
+           GOBACK.
+       END PROGRAM COOP-DEPOSIT.
+
+*> @Rpc(applyLoan)
+*> @Auth
+*> @Params(configId:int, principal:float, termMonths:int, purpose:string)
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. COOP-APPLY-LOAN.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-CFG-ID          BINARY-LONG VALUE 1.
+       01 WS-PRINC-CENTS     BINARY-DOUBLE VALUE 0.
+       01 WS-TERM            BINARY-LONG VALUE 12.
+       01 WS-PURPOSE         PIC X(128) VALUE SPACES.
+       01 WS-ACTIVE          BINARY-LONG VALUE 0.
+       01 WS-UID             PIC X(16)  VALUE SPACES.
+       01 WS-CID-S           PIC Z(8)9  VALUE ZERO.
+       01 WS-P1              PIC X(64)  VALUE SPACES.
+       01 WS-CFG             PIC X(1024) VALUE SPACES.
+       01 WS-RATE-S          PIC X(32)  VALUE "12".
+       01 WS-FEE-S           PIC X(32)  VALUE "2".
+       01 WS-METHOD          PIC X(32)  VALUE SPACES.
+       01 WS-RATE-BPS        BINARY-LONG VALUE 1200.
+       01 WS-FEE-BPS         BINARY-LONG VALUE 200.
+       01 WS-FLAT            BINARY-LONG VALUE 0.
+       01 WS-NUM             PIC X(32)  VALUE SPACES.
+       01 WS-MIN-CENTS       BINARY-DOUBLE VALUE 0.
+       01 WS-MAX-CENTS       BINARY-DOUBLE VALUE 0.
+       01 WS-NEED-CENTS      BINARY-DOUBLE VALUE 0.
+       01 WS-MIN-TERM        BINARY-DOUBLE VALUE 0.
+       01 WS-MAX-TERM        BINARY-DOUBLE VALUE 0.
+       01 WS-LOW             PIC ZZZ,ZZZ,ZZ9 VALUE ZERO.
+       01 WS-HIGH            PIC ZZZ,ZZZ,ZZ9 VALUE ZERO.
+       01 WS-MSG             PIC X(128) VALUE SPACES.
+       01 WS-CBU-ROW         PIC X(128) VALUE SPACES.
+       01 WS-QJSON           PIC X(1024) VALUE SPACES.
+       01 WS-MPAY            PIC X(32)  VALUE SPACES.
+       01 WS-TPAY            PIC X(32)  VALUE SPACES.
+       01 WS-SQL             PIC X(1024) VALUE SPACES.
+       01 WS-CNT             BINARY-DOUBLE VALUE 0.
+       01 WS-SEQ             PIC 9(4)   VALUE 0.
+       01 WS-LNO             PIC X(32)  VALUE SPACES.
+       01 WS-PRINC-S         PIC Z(9)9.99 VALUE ZERO.
+       01 WS-TERM-S          PIC Z(8)9  VALUE ZERO.
+       01 WS-TODAY           PIC X(16)  VALUE SPACES.
+       01 WS-LP              PIC X(1024) VALUE SPACES.
+       01 WS-OUT             PIC X(1536) VALUE SPACES.
+
+       PROCEDURE DIVISION.
+           CALL "LYN-RPC-ARG-INT" USING 1 WS-CFG-ID
+           CALL "LYN-RPC-ARG-DEC" USING 2 WS-PRINC-CENTS
+           CALL "LYN-RPC-ARG-INT" USING 3 WS-TERM
+           CALL "LYN-RPC-ARG-STR" USING 4 WS-PURPOSE
+           CALL "ACTIVE-MEMBER" USING WS-UID WS-ACTIVE
+           IF WS-ACTIVE = 0
+               CALL "LYN-RPC-THROW" USING "Only approved active members can do this."
+               GOBACK
+           END-IF
+           MOVE WS-CFG-ID TO WS-CID-S
+           STRING "[" FUNCTION TRIM(WS-CID-S) "]" DELIMITED BY SIZE INTO WS-P1
+           CALL "LYN-DB-ONE" USING "SELECT * FROM loan_configs WHERE id = ? AND active = 1" WS-P1 WS-CFG
+           IF FUNCTION TRIM(WS-CFG) = SPACES
+               CALL "LYN-RPC-THROW" USING "Invalid loan configuration."
+               GOBACK
+           END-IF
+           CALL "LYN-JSON-FIELD" USING WS-CFG "min_amount" WS-NUM
+           COMPUTE WS-MIN-CENTS = FUNCTION NUMVAL(WS-NUM) * 100
+           CALL "LYN-JSON-FIELD" USING WS-CFG "max_amount" WS-NUM
+           COMPUTE WS-MAX-CENTS = FUNCTION NUMVAL(WS-NUM) * 100
+           IF WS-PRINC-CENTS < WS-MIN-CENTS OR WS-PRINC-CENTS > WS-MAX-CENTS
+               COMPUTE WS-LOW = WS-MIN-CENTS / 100
+               COMPUTE WS-HIGH = WS-MAX-CENTS / 100
+               STRING "Amount must be between " FUNCTION TRIM(WS-LOW) " and " FUNCTION TRIM(WS-HIGH) "." DELIMITED BY SIZE INTO WS-MSG
+               CALL "LYN-RPC-THROW" USING WS-MSG
+               GOBACK
+           END-IF
+           CALL "LYN-JSON-INT" USING WS-CFG "min_term_months" WS-MIN-TERM
+           CALL "LYN-JSON-INT" USING WS-CFG "max_term_months" WS-MAX-TERM
+           IF WS-TERM < WS-MIN-TERM OR WS-TERM > WS-MAX-TERM
+               MOVE WS-MIN-TERM TO WS-LOW
+               MOVE WS-MAX-TERM TO WS-HIGH
+               STRING "Term must be between " FUNCTION TRIM(WS-LOW) " and " FUNCTION TRIM(WS-HIGH) " months." DELIMITED BY SIZE INTO WS-MSG
+               CALL "LYN-RPC-THROW" USING WS-MSG
+               GOBACK
+           END-IF
+           CALL "LYN-JSON-FIELD" USING WS-CFG "min_cbu_ratio" WS-NUM
+           COMPUTE WS-NEED-CENTS = WS-PRINC-CENTS * FUNCTION NUMVAL(WS-NUM)
+           CALL "LYN-JSON-ARR1" USING WS-UID WS-P1
+           CALL "LYN-DB-ONE" USING "SELECT share_capital AS cbu FROM members WHERE id = ?" WS-P1 WS-CBU-ROW
+           CALL "LYN-JSON-FIELD" USING WS-CBU-ROW "cbu" WS-NUM
+           IF FUNCTION NUMVAL(WS-NUM) * 100 < WS-NEED-CENTS
+               CALL "LYN-RPC-THROW" USING "Your share capital is too low for a loan of this size."
+               GOBACK
+           END-IF
+           CALL "LYN-JSON-FIELD" USING WS-CFG "interest_rate_annual" WS-RATE-S
+           CALL "LYN-JSON-FIELD" USING WS-CFG "processing_fee_pct" WS-FEE-S
+           CALL "LYN-JSON-FIELD" USING WS-CFG "interest_method" WS-METHOD
+           COMPUTE WS-RATE-BPS = FUNCTION NUMVAL(WS-RATE-S) * 100
+           COMPUTE WS-FEE-BPS  = FUNCTION NUMVAL(WS-FEE-S) * 100
+           IF FUNCTION TRIM(WS-METHOD) = "flat"
+               MOVE 1 TO WS-FLAT
+           ELSE
+               MOVE 0 TO WS-FLAT
+           END-IF
+           CALL "LYN-AMORT-JSON" USING WS-CFG-ID WS-PRINC-CENTS WS-RATE-BPS WS-TERM WS-FEE-BPS WS-FLAT WS-QJSON
+           CALL "LYN-JSON-FIELD" USING WS-QJSON "monthlyPayment" WS-MPAY
+           CALL "LYN-JSON-FIELD" USING WS-QJSON "totalPayable" WS-TPAY
+           CALL "LYN-DB-SCALAR-INT" USING "SELECT COALESCE(MAX(id),0) FROM loans" "[]" WS-CNT
+           COMPUTE WS-SEQ = WS-CNT + 1
+           STRING "LN-2026-" WS-SEQ DELIMITED BY SIZE INTO WS-LNO
+           COMPUTE WS-PRINC-S = WS-PRINC-CENTS / 100
+           MOVE WS-TERM TO WS-TERM-S
+           CALL "LYN-DATE-TODAY" USING WS-TODAY
+           CALL "LYN-JSON-ADD" USING WS-LP WS-LNO
+           CALL "LYN-JSON-ADD" USING WS-LP WS-UID
+           MOVE FUNCTION TRIM(WS-CID-S) TO WS-NUM
+           CALL "LYN-JSON-ADD" USING WS-LP WS-NUM
+           MOVE FUNCTION TRIM(WS-PRINC-S) TO WS-NUM
+           CALL "LYN-JSON-ADD" USING WS-LP WS-NUM
+           MOVE FUNCTION TRIM(WS-TERM-S) TO WS-NUM
+           CALL "LYN-JSON-ADD" USING WS-LP WS-NUM
+           CALL "LYN-JSON-ADD" USING WS-LP WS-MPAY
+           CALL "LYN-JSON-ADD" USING WS-LP WS-TPAY
+           CALL "LYN-JSON-ADD" USING WS-LP WS-TPAY
+           CALL "LYN-JSON-ADD" USING WS-LP WS-PURPOSE
+           CALL "LYN-JSON-ADD" USING WS-LP "pending_approval"
+           CALL "LYN-JSON-ADD" USING WS-LP WS-TODAY
+           CALL "LYN-DB-EXEC" USING
+               "INSERT INTO loans (loan_no,member_id,config_id,principal,term_months,monthly_payment,total_payable,outstanding_balance,purpose,status,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)" WS-LP
+           CALL "LYN-JSON-SET-TEXT" USING WS-OUT "loanNo" WS-LNO
+           CALL "LYN-JSON-SET" USING WS-OUT "quote" WS-QJSON
+           CALL "LYN-RPC-RETURN-JSON" USING WS-OUT
+           GOBACK.
+       END PROGRAM COOP-APPLY-LOAN.
+
+*> @Admin(label="Cooperative Summary", renderer="stats", group="Treasury")
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. COOP-ADMIN-SUMMARY.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-M               PIC X(512) VALUE SPACES.
+       01 WS-L               PIC X(512) VALUE SPACES.
+       01 WS-MC              PIC X(32)  VALUE "0".
+       01 WS-CBU             PIC X(32)  VALUE "0".
+       01 WS-SAV             PIC X(32)  VALUE "0".
+       01 WS-LC              PIC X(32)  VALUE "0".
+       01 WS-BAL             PIC X(32)  VALUE "0".
+       01 WS-OUT             PIC X(512) VALUE SPACES.
+
+       PROCEDURE DIVISION.
+           CALL "LYN-DB-ONE" USING "SELECT COUNT(*) AS c, COALESCE(SUM(share_capital),0) AS cbu, COALESCE(SUM(regular_savings),0) AS sav FROM members WHERE status='active'" "[]" WS-M
+           CALL "LYN-DB-ONE" USING "SELECT COUNT(*) AS c, COALESCE(SUM(outstanding_balance),0) AS bal FROM loans WHERE status='active'" "[]" WS-L
+           CALL "LYN-JSON-FIELD" USING WS-M "c" WS-MC
+           CALL "LYN-JSON-FIELD" USING WS-M "cbu" WS-CBU
+           CALL "LYN-JSON-FIELD" USING WS-M "sav" WS-SAV
+           CALL "LYN-JSON-FIELD" USING WS-L "c" WS-LC
+           CALL "LYN-JSON-FIELD" USING WS-L "bal" WS-BAL
+           STRING "{""activeMembers"":" FUNCTION TRIM(WS-MC) ",""totalShareCapital"":" FUNCTION TRIM(WS-CBU) ",""totalSavings"":" FUNCTION TRIM(WS-SAV) ",""activeLoans"":" FUNCTION TRIM(WS-LC) ",""outstandingLoans"":" FUNCTION TRIM(WS-BAL) "}"
+                  DELIMITED BY SIZE INTO WS-OUT
+           CALL "LYN-RPC-RETURN-JSON" USING WS-OUT
+           GOBACK.
+       END PROGRAM COOP-ADMIN-SUMMARY.
+
+*> @Admin(label="Member Directory", renderer="table", group="Members")
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. COOP-ADMIN-MEMBERS.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-ROWS            PIC X(16384) VALUE "[]".
+       PROCEDURE DIVISION.
+           CALL "LYN-DB-QUERY" USING "SELECT id,member_code,name,email,status,share_capital,regular_savings,time_deposit,reward_points FROM members ORDER BY id ASC" "[]" WS-ROWS
+           CALL "LYN-RPC-RETURN-JSON" USING WS-ROWS
+           GOBACK.
+       END PROGRAM COOP-ADMIN-MEMBERS.
+
+*> For pages: the signed-in member's row (without the password), their id as SQL parameters, and whether they are
+*> staff or on the board. Guests go to sign in and new members to the waiting page; then LK-MEM is empty.
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. PAGE-MEMBER.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-UJSON           PIC X(1024) VALUE SPACES.
+       01 WS-LOGGED          BINARY-LONG VALUE 0.
+       01 WS-ID              BINARY-DOUBLE VALUE 0.
+       01 WS-FLAG            BINARY-DOUBLE VALUE 0.
+       01 WS-STATUS          PIC X(16)  VALUE SPACES.
+       LINKAGE SECTION.
+       01 LK-MEM             PIC X(2048).
+       01 LK-PARAMS          PIC X(64).
+       01 LK-STAFF           BINARY-LONG.
+       PROCEDURE DIVISION USING LK-MEM LK-PARAMS LK-STAFF.
+           MOVE SPACES TO LK-MEM LK-PARAMS
+           MOVE 0 TO LK-STAFF
+           CALL "LYN-AUTH-USER" USING WS-UJSON WS-LOGGED
+           IF WS-LOGGED = 0
+               CALL "LYN-PAGE-REDIRECT" USING "/login"
+               GOBACK
+           END-IF
+           CALL "LYN-JSON-INT" USING WS-UJSON "id" WS-ID
+           CALL "LYN-JSON-ADD-INT" USING LK-PARAMS WS-ID
+           CALL "LYN-DB-ONE" USING "SELECT id, name, member_code, status, is_employee, is_director, share_capital, regular_savings, time_deposit, reward_points FROM members WHERE id = ?" LK-PARAMS LK-MEM
+           CALL "LYN-JSON-FIELD" USING LK-MEM "status" WS-STATUS
+           IF WS-STATUS NOT = "active"
+               MOVE SPACES TO LK-MEM
+               CALL "LYN-PAGE-REDIRECT" USING "/pending"
+               GOBACK
+           END-IF
+           CALL "LYN-JSON-INT" USING LK-MEM "is_employee" WS-FLAG
+           IF WS-FLAG = 1
+               MOVE 1 TO LK-STAFF
+           END-IF
+           CALL "LYN-JSON-INT" USING LK-MEM "is_director" WS-FLAG
+           IF WS-FLAG = 1
+               MOVE 1 TO LK-STAFF
+           END-IF
+           GOBACK.
+       END PROGRAM PAGE-MEMBER.
+
+*> For functions: the id of the signed-in member, and 1 when the co-op approved them
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. ACTIVE-MEMBER.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-UJSON           PIC X(1024) VALUE SPACES.
+       01 WS-LOGGED          BINARY-LONG VALUE 0.
+       01 WS-P               PIC X(64)  VALUE SPACES.
+       01 WS-N               BINARY-DOUBLE VALUE 0.
+       LINKAGE SECTION.
+       01 LK-UID             PIC X(16).
+       01 LK-ACTIVE          BINARY-LONG.
+       PROCEDURE DIVISION USING LK-UID LK-ACTIVE.
+           MOVE SPACES TO LK-UID
+           MOVE 0 TO LK-ACTIVE
+           CALL "LYN-AUTH-USER" USING WS-UJSON WS-LOGGED
+           IF WS-LOGGED = 1
+               CALL "LYN-JSON-FIELD" USING WS-UJSON "id" LK-UID
+               CALL "LYN-JSON-ARR1" USING LK-UID WS-P
+               CALL "LYN-DB-SCALAR-INT" USING "SELECT COUNT(*) FROM members WHERE id = ? AND status = 'active'" WS-P WS-N
+               MOVE WS-N TO LK-ACTIVE
+           END-IF
+           GOBACK.
+       END PROGRAM ACTIVE-MEMBER.

@@ -1,0 +1,5 @@
+{
+  "name": "My app",
+  "database": "data/app.sqlite",
+  "port": 8080
+}

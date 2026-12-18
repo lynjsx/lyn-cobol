@@ -1,0 +1,21 @@
+*> @Namespace("Kanban.Pages")
+*> SprintFlow 404 Page
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. NotFound.
+
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-PATH            PIC X(256) VALUE SPACES.
+
+       PROCEDURE DIVISION.
+       RENDER-COMPONENT.
+           CALL "LYN-PAGE-TITLE" USING "Not Found — SprintFlow"
+           CALL "LYN-PAGE-PATH" USING WS-PATH
+           RETURN (
+               <div class="page">
+                   <h1>404 — Page not found</h1>
+                   <p class="muted">No SprintFlow route matches {WS-PATH}.</p>
+                   <a href="/" class="btn btn-primary">Return to Board</a>
+               </div>
+           ).
+       END PROGRAM NotFound.

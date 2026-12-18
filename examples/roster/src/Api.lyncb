@@ -1,0 +1,117 @@
+*> @Namespace("Roster.Api")
+*> ShiftGrid REST API Endpoints — 100% Native GnuCOBOL
+*> @Endpoint(GET, "/api/health")
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. ROSTER-API-HEALTH.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-E               BINARY-DOUBLE VALUE 0.
+       01 WS-S               BINARY-DOUBLE VALUE 0.
+       01 WS-E-S             PIC Z(8)9 VALUE ZERO.
+       01 WS-S-S             PIC Z(8)9 VALUE ZERO.
+       01 WS-VER             PIC X(64) VALUE SPACES.
+       01 WS-JSON            PIC X(512) VALUE SPACES.
+       PROCEDURE DIVISION.
+           CALL "LYN-DB-SCALAR-INT" USING "SELECT COUNT(*) FROM employees" "[]" WS-E
+           CALL "LYN-DB-SCALAR-INT" USING "SELECT COUNT(*) FROM shifts" "[]" WS-S
+           CALL "LYN-COBOL-VERSION" USING WS-VER
+           MOVE WS-E TO WS-E-S
+           MOVE WS-S TO WS-S-S
+           STRING "{""ok"":true,""app"":""ShiftGrid"",""employees"":" FUNCTION TRIM(WS-E-S)
+                  ",""shifts"":" FUNCTION TRIM(WS-S-S)
+                  ",""cobolEngine"":""" FUNCTION TRIM(WS-VER) """}"
+                  DELIMITED BY SIZE INTO WS-JSON
+           CALL "LYN-RES-JSON" USING WS-JSON
+           GOBACK.
+       END PROGRAM ROSTER-API-HEALTH.
+
+*> @Endpoint(GET, "/api/holidays")
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. ROSTER-API-HOLIDAYS.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-COUNTRY         PIC X(8) VALUE "US".
+       01 WS-OUT             PIC X(2048) VALUE SPACES.
+       PROCEDURE DIVISION.
+           CALL "LYN-QUERY-GET" USING "country" WS-COUNTRY
+           MOVE FUNCTION UPPER-CASE(FUNCTION TRIM(WS-COUNTRY)) TO WS-COUNTRY
+           EVALUATE FUNCTION TRIM(WS-COUNTRY)
+               WHEN "PH"
+                   MOVE "[{""date"":""2026-01-01"",""name"":""New Year's Day""},{""date"":""2026-06-12"",""name"":""Independence Day""},{""date"":""2026-12-30"",""name"":""Rizal Day""}]" TO WS-OUT
+               WHEN "GB"
+                   MOVE "[{""date"":""2026-01-01"",""name"":""New Year's Day""},{""date"":""2026-12-25"",""name"":""Christmas Day""},{""date"":""2026-12-26"",""name"":""Boxing Day""}]" TO WS-OUT
+               WHEN OTHER
+                   MOVE "[{""date"":""2026-01-01"",""name"":""New Year's Day""},{""date"":""2026-07-04"",""name"":""Independence Day""},{""date"":""2026-11-26"",""name"":""Thanksgiving Day""},{""date"":""2026-12-25"",""name"":""Christmas Day""}]" TO WS-OUT
+           END-EVALUATE
+           CALL "LYN-RES-JSON" USING WS-OUT
+           GOBACK.
+       END PROGRAM ROSTER-API-HOLIDAYS.
+
+*> @Endpoint(GET, "/api/roster/forecast")
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. ROSTER-API-FORECAST.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-PR              PIC X(16384) VALUE SPACES.
+       01 WS-COST            PIC X(32) VALUE "0".
+       01 WS-OT              PIC X(32) VALUE "0".
+       01 WS-OPEN            BINARY-DOUBLE VALUE 0.
+       01 WS-OPEN-S          PIC Z(8)9 VALUE ZERO.
+       01 WS-MON             PIC X(16) VALUE SPACES.
+       01 WS-JSON            PIC X(512) VALUE SPACES.
+       PROCEDURE DIVISION.
+           CALL "LYN-ROSTER-PAYROLL" USING WS-PR
+           CALL "LYN-JSON-FIELD" USING WS-PR "totalCost" WS-COST
+           CALL "LYN-JSON-FIELD" USING WS-PR "overtimeHours" WS-OT
+           CALL "LYN-DB-SCALAR-INT" USING "SELECT COUNT(*) FROM shifts WHERE employee_id IS NULL" "[]" WS-OPEN
+           CALL "LYN-DATE-MONDAY" USING WS-MON
+           MOVE WS-OPEN TO WS-OPEN-S
+           STRING "{""week"":""" FUNCTION TRIM(WS-MON) """,""totalBudget"":22000,""projectedCost"":" FUNCTION TRIM(WS-COST)
+                  ",""overtimeHours"":" FUNCTION TRIM(WS-OT) ",""openCount"":" FUNCTION TRIM(WS-OPEN-S) "}"
+                  DELIMITED BY SIZE INTO WS-JSON
+           CALL "LYN-RES-JSON" USING WS-JSON
+           GOBACK.
+       END PROGRAM ROSTER-API-FORECAST.
+
+*> @Endpoint(GET, "/api/payroll/{jobId}/download")
+*> @Permission("payroll.export")
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. ROSTER-API-PAYROLL-DL.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-JID             PIC X(32) VALUE SPACES.
+       01 WS-PATH            PIC X(128) VALUE SPACES.
+       01 WS-FNAME           PIC X(128) VALUE SPACES.
+       01 WS-CSV             PIC X(16384) VALUE SPACES.
+       01 WS-FOUND           BINARY-LONG VALUE 0.
+       01 WS-JOB-ID          BINARY-LONG VALUE 0.
+       01 WS-JOB-D           BINARY-DOUBLE VALUE 0.
+       01 WS-JOB-S           PIC Z(8)9  VALUE ZERO.
+       01 WS-UJSON           PIC X(1024) VALUE SPACES.
+       01 WS-LOGGED          BINARY-LONG VALUE 0.
+       01 WS-UID             BINARY-DOUBLE VALUE 0.
+       01 WS-PARAMS          PIC X(64)  VALUE SPACES.
+       01 WS-MINE            BINARY-DOUBLE VALUE 0.
+       PROCEDURE DIVISION.
+           CALL "LYN-PARAM-INT" USING "jobId" WS-JOB-ID
+           MOVE WS-JOB-ID TO WS-JOB-D WS-JOB-S
+           MOVE FUNCTION TRIM(WS-JOB-S) TO WS-JID
+           CALL "LYN-AUTH-USER" USING WS-UJSON WS-LOGGED
+           CALL "LYN-JSON-INT" USING WS-UJSON "id" WS-UID
+           CALL "LYN-JSON-ADD-INT" USING WS-PARAMS WS-JOB-D
+           CALL "LYN-JSON-ADD-INT" USING WS-PARAMS WS-UID
+           CALL "LYN-DB-SCALAR-INT" USING "SELECT COUNT(*) FROM payroll_exports WHERE job_id=? AND employee_id=?" WS-PARAMS WS-MINE
+           IF WS-MINE = 0
+               CALL "LYN-RES-TEXT" USING 404 "Payroll export not found."
+               GOBACK
+           END-IF
+           STRING "exports/payroll-" FUNCTION TRIM(WS-JID) ".csv" DELIMITED BY SIZE INTO WS-PATH
+           STRING "shiftgrid-payroll-" FUNCTION TRIM(WS-JID) ".csv" DELIMITED BY SIZE INTO WS-FNAME
+           CALL "LYN-STORAGE-GET" USING WS-PATH WS-CSV WS-FOUND
+           IF WS-FOUND = 0
+               CALL "LYN-RES-TEXT" USING 404 "Payroll export not found."
+               GOBACK
+           END-IF
+           CALL "LYN-RES-CSV" USING WS-FNAME WS-CSV
+           GOBACK.
+       END PROGRAM ROSTER-API-PAYROLL-DL.

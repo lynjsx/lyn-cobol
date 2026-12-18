@@ -1,0 +1,81 @@
+*> @Namespace("Roster.Pages")
+*> @Use("Roster.Store")
+*> ShiftGrid Shared Shell Layout — 100% Valid COBOL + JSX
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. Layout.
+
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-PATH            PIC X(128) VALUE "/".
+       01 WS-LOGGED          BINARY-LONG VALUE 0.
+       01 WS-SIGNED-OUT      PIC X(8)   VALUE SPACES.
+       01 WS-USER            PIC X(1024) VALUE "{}" IS JSON.
+       01 WS-ACCOUNTS        PIC X(4096) VALUE "[]" IS JSON.
+       01 WS-PENDING         BINARY-DOUBLE VALUE 0.
+       01 WS-THEME           PIC 9(1) VALUE 0 IS STATE.
+       01 WS-SWITCHER        PIC 9(1) VALUE 0 IS STATE.
+
+       PROCEDURE DIVISION.
+       RENDER-COMPONENT.
+           CALL "LYN-PAGE-STYLESHEET" USING "/style.css"
+           CALL "LYN-PAGE-PATH" USING WS-PATH
+           CALL "LYN-AUTH-USER" USING WS-USER WS-LOGGED
+           IF WS-LOGGED = 0
+               CALL "LYN-SESSION-GET" USING "signed_out" WS-SIGNED-OUT
+               IF FUNCTION TRIM(WS-SIGNED-OUT) = SPACES
+                   CALL "LYN-DB-ONE" USING "SELECT id,name,email,role,title FROM employees WHERE role='manager' LIMIT 1" "[]" WS-USER
+                   MOVE 1 TO WS-LOGGED
+               END-IF
+           END-IF
+           CALL "LYN-DB-QUERY" USING "SELECT id,name,role,title FROM employees ORDER BY id ASC LIMIT 5" "[]" WS-ACCOUNTS
+           CALL "LYN-DB-SCALAR-INT" USING "SELECT (SELECT COUNT(*) FROM time_off WHERE status='pending')+(SELECT COUNT(*) FROM shift_swaps WHERE status='pending')" "[]" WS-PENDING
+           RETURN (
+               <div data-lyn-layout="1" class={WS-PATH = "/login" ? "app-shell auth-shell" : "app-shell"}>
+                   {WS-PATH != "/login" ? (
+                       <aside class="sidebar">
+                           <div class="brand">
+                               <span class="brand-mark">SG</span>
+                               <div><div class="brand-name">ShiftGrid</div><div class="brand-sub">Lyn COBOL Roster</div></div>
+                           </div>
+                           <nav class="nav-list">
+                               <a href="/" class={WS-PATH = "/" ? "nav-item active" : "nav-item"}><span class="nav-ic">▦</span><span>Weekly Roster</span></a>
+                               <a href="/requests" class={WS-PATH = "/requests" ? "nav-item active" : "nav-item"}><span class="nav-ic">⇄</span><span>Swaps &amp; Time Off</span>{WS-PENDING > 0 ? <span class="nav-badge">{WS-PENDING}</span> : null}</a>
+                               <a href="/staff" class={WS-PATH = "/staff" ? "nav-item active" : "nav-item"}><span class="nav-ic">◎</span><span>Staff &amp; Depts</span></a>
+                               <a href="/analytics" class={WS-PATH = "/analytics" ? "nav-item active" : "nav-item"}><span class="nav-ic">◩</span><span>Budget &amp; Payroll</span></a>
+                               <a href="/jobs" class={WS-PATH = "/jobs" ? "nav-item active" : "nav-item"}><span class="nav-ic">⚡</span><span>Queue Jobs</span></a>
+                           </nav>
+                           <div class="sidebar-spacer"></div>
+                           <div class="sidebar-tools">
+                               <button type="button" class="btn btn-ghost btn-block" onClick={TOGGLE WS-THEME}>{WS-THEME = 1 ? "☀ Switch to Light" : "☾ Switch to Dark"}</button>
+                               <a href="/_lyn/admin" class="btn btn-ghost btn-block">🛡 Admin Console</a>
+                               <a href="/_lyn/studio" class="btn btn-ghost btn-block">⚙ Lyn Studio</a>
+                           </div>
+                           <div class="persona-box">
+                               {WS-LOGGED = 1 ? (
+                                   <div>
+                                       <div class="persona-row">
+                                           <div class="avatar">{WS-USER.name.slice(0, 2).toUpperCase()}</div>
+                                           <div class="persona-meta"><div class="persona-name">{WS-USER.name}</div><div class="persona-role">{WS-USER.role.toUpperCase()} · {WS-USER.title}</div></div>
+                                       </div>
+                                       <div class="persona-actions">
+                                           <button type="button" class="btn btn-sm btn-ghost" onClick={TOGGLE WS-SWITCHER}>{WS-SWITCHER = 1 ? "Hide Switcher" : "Switch Role"}</button>
+                                           <button type="button" class="btn btn-sm btn-ghost" onClick={CALL "signOutEmployee"; NAVIGATE "/login"}>Sign Out</button>
+                                       </div>
+                                       {WS-SWITCHER = 1 ? (
+                                           <div class="persona-list">
+                                               {WS-ACCOUNTS.map((acc) => (
+                                                   <button type="button" class="persona-opt" onClick={CALL "switchPersona" USING acc.id; RELOAD}>
+                                                       <span>{acc.name}</span><span class="pill pill-subtle">{acc.role}</span>
+                                                   </button>
+                                               ))}
+                                           </div>
+                                       ) : null}
+                                   </div>
+                               ) : <a href="/login" class="btn btn-primary btn-block">Sign In</a>}
+                           </div>
+                       </aside>
+                   ) : null}
+                   <main class={WS-PATH = "/login" ? "main-area auth-main" : "main-area"}>{children}</main>
+               </div>
+           ).
+       END PROGRAM Layout.

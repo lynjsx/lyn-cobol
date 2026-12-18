@@ -1,0 +1,20 @@
+*> @Namespace("Site.Pages")
+*> 404 NotFound page
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. NotFound.
+
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-PATH            PIC X(256) VALUE SPACES.
+
+       PROCEDURE DIVISION.
+       RENDER-COMPONENT.
+           CALL "LYN-PAGE-TITLE" USING "Not found"
+           CALL "LYN-PAGE-PATH" USING WS-PATH
+           RETURN (
+               <section>
+                   <h1>Nothing here</h1>
+                   <p>There is no page at {WS-PATH}. <a href="/">Go home</a></p>
+               </section>
+           ).
+       END PROGRAM NotFound.

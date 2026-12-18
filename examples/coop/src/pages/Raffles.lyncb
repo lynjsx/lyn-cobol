@@ -1,0 +1,34 @@
+*> @Namespace("Coop.Pages")
+*> @Use("Coop.Store")
+*> BayaniCoop Raffle Draws (/raffles)
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. Raffles.
+
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-MEM             PIC X(2048) VALUE SPACES.
+       01 WS-P1              PIC X(64)   VALUE SPACES.
+       01 WS-STAFF-OK        BINARY-LONG VALUE 0.
+       01 WS-RAFFLES         PIC X(8192) VALUE "[]" IS JSON.
+
+       PROCEDURE DIVISION.
+       RENDER-COMPONENT.
+           CALL "LYN-PAGE-TITLE" USING "Raffle Draws — BayaniCoop"
+           CALL "PAGE-MEMBER" USING WS-MEM WS-P1 WS-STAFF-OK
+           IF WS-MEM = SPACES
+               GOBACK
+           END-IF
+           CALL "LYN-DB-QUERY" USING "SELECT * FROM raffles ORDER BY id ASC" "[]" WS-RAFFLES
+           RETURN (
+               <div class="card">
+                   <table class="table">
+                       <thead><tr><th>Event</th><th>Prize</th><th>Ticket</th><th>Draw Date</th><th>Status</th><th>Winner</th></tr></thead>
+                       <tbody>
+                           {WS-RAFFLES.map((r) => (
+                               <tr><td><strong>{r.title}</strong></td><td>{r.prize}</td><td>{Fmt.money(r.ticket_price, "₱")}</td><td>{r.draw_date}</td><td><span class="badge">{r.status}</span></td><td>{r.winner_name != "" ? r.winner_name : "—"}</td></tr>
+                           ))}
+                       </tbody>
+                   </table>
+               </div>
+           ).
+       END PROGRAM Raffles.

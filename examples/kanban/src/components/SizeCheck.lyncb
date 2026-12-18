@@ -1,0 +1,48 @@
+*> @Namespace("Kanban.Components")
+*> Asks the server with checkTaskSize and shows the answer: the IF follows the state in the browser.
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. SizeCheck.
+
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-POINTS          PIC 9(6)    VALUE 1 IS STATE.
+       01 WS-ANSWER          PIC X(64)   VALUE SPACES IS STATE.
+
+       PROCEDURE DIVISION.
+       RENDER-COMPONENT.
+           IF WS-ANSWER NOT = SPACES
+               RETURN (
+                   <div class="card" style="display:block;margin-top:16px;padding:16px">
+                       <strong>{WS-ANSWER}</strong>
+                       {" "}<button type="button" class="btn btn-sm" onClick={MOVE SPACES TO WS-ANSWER}>Change</button>
+                   </div>
+               ).
+           END-IF
+           RETURN (
+               <div class="card" style="display:block;margin-top:16px;padding:16px">
+                   <strong>Task size:</strong> {WS-POINTS} points
+                   {" "}<button type="button" class="btn btn-sm" disabled={WS-POINTS <= 1} onClick={SUBTRACT 1 FROM WS-POINTS}>Less</button>
+                   {" "}<button type="button" class="btn btn-sm" onClick={ADD 1 TO WS-POINTS}>More</button>
+                   {" "}<button type="button" class="btn btn-sm btn-primary" onClick={CALL "checkTaskSize" USING WS-POINTS GIVING WS-ANSWER}>Check the size</button>
+               </div>
+           ).
+       END PROGRAM SizeCheck.
+
+*> @Public
+*> @Params(points: int)
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. checkTaskSize.
+
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-POINTS          BINARY-LONG VALUE 0.
+
+       PROCEDURE DIVISION.
+           CALL "LYN-RPC-ARG-INT" USING 1 WS-POINTS
+           IF WS-POINTS >= 8
+               CALL "LYN-RPC-RETURN-TEXT" USING "Split this task"
+           ELSE
+               CALL "LYN-RPC-RETURN-TEXT" USING "Fits in one sprint"
+           END-IF
+           GOBACK.
+       END PROGRAM checkTaskSize.

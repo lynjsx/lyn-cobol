@@ -1,0 +1,69 @@
+*> @Namespace("Kanban.Api")
+*> SprintFlow REST API Endpoints — 100% Native GnuCOBOL
+*> @Endpoint(GET, "/api/health")
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. KANBAN-API-HEALTH.
+
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-P               BINARY-DOUBLE VALUE 0.
+       01 WS-T               BINARY-DOUBLE VALUE 0.
+       01 WS-U               BINARY-DOUBLE VALUE 0.
+       01 WS-P-S             PIC Z(8)9 VALUE ZERO.
+       01 WS-T-S             PIC Z(8)9 VALUE ZERO.
+       01 WS-U-S             PIC Z(8)9 VALUE ZERO.
+       01 WS-JSON            PIC X(512) VALUE SPACES.
+
+       PROCEDURE DIVISION.
+       HEALTH-PARA.
+           CALL "LYN-DB-SCALAR-INT" USING "SELECT COUNT(*) FROM projects" "[]" WS-P
+           CALL "LYN-DB-SCALAR-INT" USING "SELECT COUNT(*) FROM tasks" "[]" WS-T
+           CALL "LYN-DB-SCALAR-INT" USING "SELECT COUNT(*) FROM users" "[]" WS-U
+           MOVE WS-P TO WS-P-S
+           MOVE WS-T TO WS-T-S
+           MOVE WS-U TO WS-U-S
+           STRING "{""ok"":true,""app"":""SprintFlow"",""projects"":" FUNCTION TRIM(WS-P-S)
+                  ",""tasks"":" FUNCTION TRIM(WS-T-S)
+                  ",""users"":" FUNCTION TRIM(WS-U-S) "}"
+                  DELIMITED BY SIZE INTO WS-JSON
+           CALL "LYN-RES-JSON" USING WS-JSON
+           GOBACK.
+       END PROGRAM KANBAN-API-HEALTH.
+
+*> @Endpoint(GET, "/api/projects/metrics")
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. KANBAN-API-METRICS.
+
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-CODE            PIC X(16)  VALUE "SFL".
+       01 WS-PARAMS          PIC X(64)  VALUE SPACES.
+       01 WS-PROJ            PIC X(512) VALUE SPACES.
+       01 WS-PID             BINARY-DOUBLE VALUE 1.
+       01 WS-PID-S           PIC Z(8)9  VALUE ZERO.
+       01 WS-PID-P           PIC X(32)  VALUE SPACES.
+       01 WS-TOT             BINARY-DOUBLE VALUE 0.
+       01 WS-DONE            BINARY-DOUBLE VALUE 0.
+       01 WS-JSON            PIC X(512) VALUE SPACES.
+
+       PROCEDURE DIVISION.
+       METRICS-PARA.
+           CALL "LYN-QUERY-GET" USING "project" WS-CODE
+           MOVE FUNCTION UPPER-CASE(FUNCTION TRIM(WS-CODE)) TO WS-CODE
+           CALL "LYN-JSON-ARR1" USING WS-CODE WS-PARAMS
+           CALL "LYN-DB-ONE" USING "SELECT id,code,name FROM projects WHERE code=?" WS-PARAMS WS-PROJ
+           IF FUNCTION TRIM(WS-PROJ) = SPACES
+               CALL "LYN-DB-ONE" USING "SELECT id,code,name FROM projects ORDER BY id ASC LIMIT 1" "[]" WS-PROJ
+           END-IF
+           CALL "LYN-JSON-INT" USING WS-PROJ "id" WS-PID
+           MOVE WS-PID TO WS-PID-S
+           STRING "[" FUNCTION TRIM(WS-PID-S) "]" DELIMITED BY SIZE INTO WS-PID-P
+           CALL "LYN-DB-SCALAR-INT" USING "SELECT COUNT(*) FROM tasks WHERE project_id=?" WS-PID-P WS-TOT
+           CALL "LYN-DB-SCALAR-INT" USING "SELECT COUNT(*) FROM tasks t JOIN columns c ON t.column_id=c.id WHERE t.project_id=? AND c.is_done=1" WS-PID-P WS-DONE
+           CALL "LYN-JSON-FIELD" USING WS-PROJ "code" WS-CODE
+           CALL "LYN-JSON-SET-TEXT" USING WS-JSON "projectCode" WS-CODE
+           CALL "LYN-JSON-SET-INT" USING WS-JSON "totalTasks" WS-TOT
+           CALL "LYN-JSON-SET-INT" USING WS-JSON "doneTasks" WS-DONE
+           CALL "LYN-RES-JSON" USING WS-JSON
+           GOBACK.
+       END PROGRAM KANBAN-API-METRICS.

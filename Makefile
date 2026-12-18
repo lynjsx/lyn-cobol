@@ -1,0 +1,70 @@
+# Lyn COBOL (.lyncb) — Real GnuCOBOL 3.2 + Pure C11 Native Build
+COBC      ?= $(shell command -v cobc || echo /opt/homebrew/bin/cobc)
+CC        ?= cc
+SDK_INC   := $(shell xcrun --show-sdk-path 2>/dev/null)/usr/include
+BREW_INC  := $(shell brew --prefix gnucobol 2>/dev/null)/include
+BREW_LIB  := $(shell brew --prefix gnucobol 2>/dev/null)/lib
+CFLAGS    := -O2 -std=c11 -Wall -Wextra -Wno-unused-parameter -Isrc/c $(if $(wildcard $(SDK_INC)/sqlite3.h),-I$(SDK_INC),) $(if $(wildcard $(BREW_INC)/libcob.h),-I$(BREW_INC),)
+COBCFLAGS := -free -fstatic-call -I cobol/copybooks
+LDFLAGS   := -lsqlite3 -lm -lpthread
+
+C_SRCS    := $(wildcard src/c/*.c)
+C_OBJS    := $(patsubst src/c/%.c,build/obj/%.o,$(C_SRCS)) build/obj/lyn_runtime_files.o
+C_HDRS    := $(wildcard src/c/*.h)
+RUNTIME   := $(sort $(shell find runtime/dist runtime/kit runtime/new -type f ! -name .DS_Store))
+COB_LIBS  := cobol/lyn-core.cob cobol/lyn-finance.cob cobol/lyn-security.cob
+COB_OBJS  := $(patsubst cobol/%.cob,build/obj/cob_%.o,$(COB_LIBS))
+
+.PHONY: all clean test check-demos
+
+all: bin/lyncb
+
+build/obj:
+	@mkdir -p build/obj bin
+
+build/obj/%.o: src/c/%.c $(C_HDRS) | build/obj
+	$(CC) $(CFLAGS) -c $< -o $@
+
+# The browser runtime goes into the binary, so it is found from whatever folder the server is started in
+build/embed: tools/embed.c | build/obj
+	$(CC) -O2 -std=c11 -Wall -Wextra $< -o $@
+
+build/obj/lyn_runtime_files.c: build/embed $(RUNTIME)
+	./build/embed $(RUNTIME) > $@.tmp && mv $@.tmp $@
+
+build/obj/lyn_runtime_files.o: build/obj/lyn_runtime_files.c src/c/lyn_runtime_files.h
+	$(CC) $(CFLAGS) -c $< -o $@
+
+build/obj/cob_%.o: cobol/%.cob cobol/copybooks/LYN-API.cpy | build/obj
+	$(COBC) -c $(COBCFLAGS) $< -o $@
+
+build/liblyncob.a: $(C_OBJS) $(COB_OBJS)
+	ar rcs $@ $(C_OBJS) $(COB_OBJS)
+
+COMMA     := ,
+UNAME_S   := $(shell uname -s)
+FORCE_LIB := $(if $(filter Darwin,$(UNAME_S)),-Wl$(COMMA)-force_load$(COMMA)build/liblyncob.a,-Wl$(COMMA)--whole-archive build/liblyncob.a -Wl$(COMMA)--no-whole-archive)
+
+bin/lyncb: cobol/lyn-cli.cob build/liblyncob.a cobol/copybooks/LYN-API.cpy | build/obj
+	$(COBC) -x $(COBCFLAGS) cobol/lyn-cli.cob -Q "$(FORCE_LIB)" $(LDFLAGS) -o $@
+
+build/lyn_test: tests/run_all.c build/liblyncob.a
+	$(CC) $(CFLAGS) $< $(FORCE_LIB) -L$(BREW_LIB) -lcob $(LDFLAGS) -o $@
+
+build/lyn_batteries_test: tests/run_batteries.c build/liblyncob.a
+	$(CC) $(CFLAGS) $< $(FORCE_LIB) -L$(BREW_LIB) -lcob $(LDFLAGS) -o $@
+
+# The C tests, then every tests/test_*.mjs (Node 22 or later; those with a page also need Chrome)
+test: bin/lyncb build/lyn_test build/lyn_batteries_test
+	./build/lyn_test
+	./build/lyn_batteries_test
+	set -e; for t in tests/test_*.mjs; do node $$t; done
+
+check-demos: bin/lyncb
+	./bin/lyncb check examples/site
+	./bin/lyncb check examples/kanban
+	./bin/lyncb check examples/roster
+	./bin/lyncb check examples/coop
+
+clean:
+	rm -rf build bin/lyncb examples/*/.lyn-cache examples/*/data

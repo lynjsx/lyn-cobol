@@ -1,0 +1,17 @@
+*> @Namespace("App.Components")
+*> A box with a heading: <Card title="Orders">...</Card>
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. Card.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-TITLE           PIC X(128) VALUE SPACES.
+       PROCEDURE DIVISION.
+       RENDER-COMPONENT.
+           CALL "LYN-PROP-GET" USING "title" WS-TITLE
+           RETURN (
+               <section class="card">
+                   {WS-TITLE != "" ? <h3>{WS-TITLE}</h3> : null}
+                   {children}
+               </section>
+           ).
+       END PROGRAM Card.

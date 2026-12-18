@@ -1,0 +1,27 @@
+*> @Namespace("Site.Pages")
+*> Shared site layout with dark-mode toggle and shared cart context
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. Layout.
+
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-DARK            PIC 9(1) VALUE 0 IS STATE.
+       01 WS-CART            PIC X(1024) VALUE "{}" IS CONTEXT "cart".
+
+       PROCEDURE DIVISION.
+       RENDER-COMPONENT.
+           CALL "LYN-PAGE-STYLESHEET" USING "/site.css"
+           RETURN (
+               <div data-lyn-layout="1" class={WS-DARK = 1 ? "site dark" : "site"}>
+                   <nav>
+                       <a href="/">Home</a>
+                       <a href="/products">Products</a>
+                       <a href="/about">About</a>
+                       <span class="spacer"></span>
+                       <span class="cart">Cart: {Object.values(WS-CART).reduce((a, b) => a + b, 0)}</span>
+                       <button onClick={TOGGLE WS-DARK}>{WS-DARK = 1 ? "Light" : "Dark"}</button>
+                   </nav>
+                   <main>{children}</main>
+               </div>
+           ).
+       END PROGRAM Layout.

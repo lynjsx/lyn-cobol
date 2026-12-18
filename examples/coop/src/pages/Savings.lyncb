@@ -1,0 +1,47 @@
+*> @Namespace("Coop.Pages")
+*> @Use("Coop.Store")
+*> BayaniCoop Savings & CBU Manager (/savings)
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. Savings.
+
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-MEM             PIC X(2048) VALUE SPACES IS JSON.
+       01 WS-P1              PIC X(64)   VALUE SPACES.
+       01 WS-STAFF-OK        BINARY-LONG VALUE 0.
+       01 WS-ACCT-TYPE       PIC X(32)   VALUE "regularSavings" IS STATE.
+       01 WS-AMOUNT          PIC 9(8)    VALUE 2500 IS STATE.
+       01 WS-ERROR           PIC X(256)  VALUE SPACES IS STATE.
+
+       PROCEDURE DIVISION.
+       RENDER-COMPONENT.
+           CALL "LYN-PAGE-TITLE" USING "Savings & CBU — BayaniCoop"
+           CALL "PAGE-MEMBER" USING WS-MEM WS-P1 WS-STAFF-OK
+           IF WS-MEM = SPACES
+               GOBACK
+           END-IF
+           RETURN (
+               <div>
+                   <div class="stat-grid">
+                       <div class="stat-card"><div class="stat-label">Share Capital (CBU)</div><div class="stat-value">{Fmt.money(WS-MEM.share_capital, "₱")}</div></div>
+                       <div class="stat-card"><div class="stat-label">Regular Savings</div><div class="stat-value">{Fmt.money(WS-MEM.regular_savings, "₱")}</div></div>
+                       <div class="stat-card"><div class="stat-label">Time Deposit</div><div class="stat-value">{Fmt.money(WS-MEM.time_deposit, "₱")}</div></div>
+                   </div>
+                   <div class="card" style="margin-top:20px">
+                       <h3>Post Member Deposit</h3>
+                       <form class="stack" onSubmit={PREVENT-DEFAULT; CALL "depositSavings" USING WS-ACCT-TYPE WS-AMOUNT ON EXCEPTION MOVE EVENT-ERROR TO WS-ERROR NOT ON EXCEPTION RELOAD END-CALL}>
+                           <label class="form-field"><span>Account</span>
+                               <select value={WS-ACCT-TYPE} onChange={MOVE EVENT-VALUE TO WS-ACCT-TYPE}>
+                                   <option value="regularSavings">Regular Savings</option>
+                                   <option value="shareCapital">Share Capital (CBU)</option>
+                                   <option value="timeDeposit">Time Deposit</option>
+                               </select>
+                           </label>
+                           <label class="form-field"><span>Amount (₱)</span><input type="number" value={WS-AMOUNT} onInput={MOVE EVENT-VALUE TO WS-AMOUNT} /></label>
+                           <button type="submit" class="btn btn-primary">Record Deposit</button>
+                           {WS-ERROR != "" ? <div class="alert alert-danger">{WS-ERROR}</div> : null}
+                       </form>
+                   </div>
+               </div>
+           ).
+       END PROGRAM Savings.

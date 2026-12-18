@@ -1,0 +1,99 @@
+*> @Namespace("Kanban.Pages")
+*> @Use("Kanban.Store")
+*> SprintFlow Kanban Board Page (/) — 100% Valid COBOL + JSX
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. Index.
+
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-CODE            PIC X(16)   VALUE "SFL".
+       01 WS-PRIO            PIC X(16)   VALUE "ALL" IS STATE.
+       01 WS-SEARCH          PIC X(128)  VALUE SPACES IS STATE.
+       01 WS-NOTE            PIC X(128)  VALUE SPACES IS STATE.
+       01 WS-PARAMS          PIC X(64)   VALUE SPACES.
+       01 WS-PROJ            PIC X(1024) VALUE "{}" IS JSON.
+       01 WS-PID             BINARY-DOUBLE VALUE 1.
+       01 WS-PID-S           PIC Z(8)9   VALUE ZERO.
+       01 WS-PID-P           PIC X(32)   VALUE SPACES.
+       01 WS-COLS            PIC X(4096) VALUE "[]" IS JSON.
+       01 WS-TASKS           PIC X(32768) VALUE "[]" IS JSON.
+
+       PROCEDURE DIVISION.
+       RENDER-COMPONENT.
+           CALL "LYN-QUERY-GET" USING "project" WS-CODE
+           CALL "LYN-QUERY-GET" USING "priority" WS-PRIO
+           CALL "LYN-QUERY-GET" USING "q" WS-SEARCH
+           MOVE FUNCTION UPPER-CASE(FUNCTION TRIM(WS-CODE)) TO WS-CODE
+           CALL "LYN-JSON-ARR1" USING WS-CODE WS-PARAMS
+           CALL "LYN-DB-ONE" USING "SELECT * FROM projects WHERE code=?" WS-PARAMS WS-PROJ
+           IF FUNCTION TRIM(WS-PROJ) = SPACES
+               CALL "LYN-DB-ONE" USING "SELECT * FROM projects ORDER BY id ASC LIMIT 1" "[]" WS-PROJ
+           END-IF
+           CALL "LYN-JSON-INT" USING WS-PROJ "id" WS-PID
+           MOVE WS-PID TO WS-PID-S
+           STRING "[" FUNCTION TRIM(WS-PID-S) "]" DELIMITED BY SIZE INTO WS-PID-P
+           CALL "LYN-DB-QUERY" USING "SELECT * FROM columns WHERE project_id=? ORDER BY position ASC" WS-PID-P WS-COLS
+           CALL "LYN-DB-QUERY" USING "SELECT t.*, COALESCE(u.name,'Unassigned') AS assignee_name FROM tasks t LEFT JOIN users u ON t.assignee_id=u.id WHERE t.project_id=? ORDER BY t.position ASC, t.id ASC" WS-PID-P WS-TASKS
+           CALL "LYN-PAGE-TITLE" USING "Board — SprintFlow"
+           RETURN (
+               <div class="page">
+                   <div class="page-head">
+                       <div>
+                           <div class="kicker">{WS-PROJ.code} · KANBAN WORKSPACE</div>
+                           <h1>{WS-PROJ.name}</h1>
+                           <p class="muted">{WS-PROJ.description}</p>
+                       </div>
+                       <div class="head-actions">
+                           <button type="button" class="btn btn-primary" permission="board.manage_columns"
+                                   onClick={CALL "enqueueAutoBalance" USING WS-PROJ.id
+                                       ON EXCEPTION MOVE EVENT-ERROR TO WS-NOTE
+                                       NOT ON EXCEPTION MOVE "Balancing the sprint: follow it under Background Jobs." TO WS-NOTE
+                                   END-CALL}>
+                               Auto-Balance Sprint
+                           </button>
+                           <a href="/sprints" class="btn btn-ghost">Sprints</a>
+                       </div>
+                   </div>
+                   {WS-NOTE != "" ? <p class="muted" role="status">{WS-NOTE}</p> : null}
+                   <div class="filter-bar">
+                       <input class="search-input" value={WS-SEARCH} onInput={MOVE EVENT-VALUE TO WS-SEARCH} placeholder="Search tasks by code or title..." />
+                       <div class="chip-group">
+                           <a href={"/?project=" & WS-PROJ.code} class={WS-PRIO = "ALL" ? "chip active" : "chip"}>All ({WS-TASKS.length})</a>
+                           <a href={"/?project=" & WS-PROJ.code & "&priority=urgent"} class={WS-PRIO = "urgent" ? "chip active" : "chip"}>Urgent</a>
+                           <a href={"/?project=" & WS-PROJ.code & "&priority=high"} class={WS-PRIO = "high" ? "chip active" : "chip"}>High</a>
+                           <a href={"/?project=" & WS-PROJ.code & "&priority=medium"} class={WS-PRIO = "medium" ? "chip active" : "chip"}>Medium</a>
+                           <a href={"/?project=" & WS-PROJ.code & "&priority=low"} class={WS-PRIO = "low" ? "chip active" : "chip"}>Low</a>
+                       </div>
+                   </div>
+                   <div class="board-grid">
+                       {WS-COLS.map((col) => (
+                           <div class="kanban-col">
+                               <div class="col-head">
+                                   <div class="col-title">
+                                       <span class="dot" style={"background:" & col.color}></span>
+                                       <strong>{col.name}</strong>
+                                       <span class="col-count">{WS-TASKS.filter((t) => t.column_id = col.id).length}</span>
+                                   </div>
+                                   {col.wip_limit > 0 ? <span class="pill pill-subtle">WIP {col.wip_limit}</span> : null}
+                               </div>
+                               <div class="col-cards">
+                                   {WS-TASKS.filter((t) => t.column_id = col.id AND (WS-PRIO = "ALL" OR t.priority = WS-PRIO) AND (WS-SEARCH = "" OR (t.code & " " & t.title).toLowerCase().includes(WS-SEARCH.toLowerCase()))).map((t) => (
+                                       <div class="task-card" draggable="true">
+                                           <div class="card-top">
+                                               <span class="task-code">{t.code}</span>
+                                               <span class={"pill prio-" & t.priority}>{t.priority}</span>
+                                           </div>
+                                           <div class="card-title">{t.title}</div>
+                                           <div class="card-meta">
+                                               <span class="pill pill-subtle">{t.story_points} pts</span>
+                                               <span class="small muted">{t.assignee_name}</span>
+                                           </div>
+                                       </div>
+                                   ))}
+                               </div>
+                           </div>
+                       ))}
+                   </div>
+               </div>
+           ).
+       END PROGRAM Index.

@@ -1,0 +1,355 @@
+*> @Namespace("Kanban.Store")
+*> SprintFlow — Native GnuCOBOL Store, Seed, Auth, RBAC, RPC, Admin & Scheduled Programs
+*> @Init
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. KANBAN-INIT.
+
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-COUNT           BINARY-DOUBLE VALUE 0.
+       01 WS-PW-HASH         PIC X(256) VALUE SPACES.
+       01 WS-TODAY           PIC X(16)  VALUE SPACES.
+       01 WS-PARAMS          PIC X(512) VALUE SPACES.
+       01 WS-SQL             PIC X(2048) VALUE SPACES.
+
+       PROCEDURE DIVISION.
+       INIT-MAIN.
+           CALL "LYN-DB-EXEC-SCRIPT" USING
+               "CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, email TEXT UNIQUE NOT NULL, password_hash TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'member', title TEXT DEFAULT '', avatar_color TEXT DEFAULT '#6366f1', capacity_pts INTEGER DEFAULT 20);"
+           CALL "LYN-DB-EXEC-SCRIPT" USING
+               "CREATE TABLE IF NOT EXISTS projects (id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT UNIQUE NOT NULL, name TEXT NOT NULL, description TEXT DEFAULT '', color TEXT DEFAULT '#6366f1', lead_id INTEGER, next_seq INTEGER DEFAULT 101);"
+           CALL "LYN-DB-EXEC-SCRIPT" USING
+               "CREATE TABLE IF NOT EXISTS columns (id INTEGER PRIMARY KEY AUTOINCREMENT, project_id INTEGER NOT NULL, slug TEXT NOT NULL, name TEXT NOT NULL, color TEXT DEFAULT '#64748b', wip_limit INTEGER DEFAULT 0, position INTEGER DEFAULT 10, is_done INTEGER DEFAULT 0);"
+           CALL "LYN-DB-EXEC-SCRIPT" USING
+               "CREATE TABLE IF NOT EXISTS sprints (id INTEGER PRIMARY KEY AUTOINCREMENT, project_id INTEGER NOT NULL, name TEXT NOT NULL, goal TEXT DEFAULT '', start_date TEXT DEFAULT '', end_date TEXT DEFAULT '', status TEXT DEFAULT 'planned');"
+           CALL "LYN-DB-EXEC-SCRIPT" USING
+               "CREATE TABLE IF NOT EXISTS tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, project_id INTEGER NOT NULL, column_id INTEGER NOT NULL, sprint_id INTEGER, code TEXT NOT NULL, title TEXT NOT NULL, description TEXT DEFAULT '', priority TEXT DEFAULT 'medium', type TEXT DEFAULT 'feature', story_points INTEGER DEFAULT 3, assignee_id INTEGER, reporter_id INTEGER, due_date TEXT DEFAULT '', labels TEXT DEFAULT '', position INTEGER DEFAULT 10);"
+           CALL "LYN-DB-EXEC-SCRIPT" USING
+               "CREATE TABLE IF NOT EXISTS task_attachments (id INTEGER PRIMARY KEY AUTOINCREMENT, task_id INTEGER NOT NULL, user_id INTEGER NOT NULL, file_name TEXT NOT NULL, storage_path TEXT NOT NULL, mime_type TEXT NOT NULL, size_bytes INTEGER DEFAULT 0);"
+           CALL "LYN-DB-EXEC-SCRIPT" USING
+               "CREATE TABLE IF NOT EXISTS activities (id INTEGER PRIMARY KEY AUTOINCREMENT, project_id INTEGER NOT NULL, task_id INTEGER, actor_name TEXT NOT NULL, action TEXT NOT NULL, summary TEXT NOT NULL);"
+
+           CALL "LYN-LIVE-ALLOW" USING "projects" "auth"
+           CALL "LYN-LIVE-ALLOW" USING "columns" "auth"
+           CALL "LYN-LIVE-ALLOW" USING "tasks" "auth"
+           CALL "LYN-LIVE-ALLOW" USING "job:*" "owner"
+
+           CALL "LYN-PERM-DEFINE-ROLE" USING "admin" "Full unrestricted workspace access"
+           CALL "LYN-PERM-DEFINE-ROLE" USING "lead" "Manage board columns, tasks, exports, and cron"
+           CALL "LYN-PERM-DEFINE-ROLE" USING "member" "Create and edit tasks, view insights"
+           CALL "LYN-PERM-DEFINE-ROLE" USING "viewer" "Read-only workspace access"
+           CALL "LYN-PERM-GRANT-ROLE" USING "admin" "*"
+           CALL "LYN-PERM-GRANT-ROLE" USING "lead" "tasks.*"
+           CALL "LYN-PERM-GRANT-ROLE" USING "lead" "board.manage_columns"
+           CALL "LYN-PERM-GRANT-ROLE" USING "lead" "insights.*"
+           CALL "LYN-PERM-GRANT-ROLE" USING "member" "tasks.create"
+           CALL "LYN-PERM-GRANT-ROLE" USING "member" "tasks.edit"
+           CALL "LYN-PERM-GRANT-ROLE" USING "member" "insights.view"
+
+           CALL "LYN-DB-SCALAR-INT" USING "SELECT COUNT(*) FROM users" "[]" WS-COUNT
+           IF WS-COUNT > 0
+               GOBACK
+           END-IF
+
+           CALL "LYN-AUTH-HASH" USING "demo1234" WS-PW-HASH
+           CALL "LYN-JSON-ARR1" USING WS-PW-HASH WS-PARAMS
+
+           CALL "LYN-DB-EXEC" USING "INSERT INTO users (name,email,password_hash,role,title,avatar_color,capacity_pts) VALUES ('Maya Lin','maya@sprintflow.io',?,'admin','VP of Engineering','#6366f1',18)" WS-PARAMS
+           CALL "LYN-DB-EXEC" USING "INSERT INTO users (name,email,password_hash,role,title,avatar_color,capacity_pts) VALUES ('Jordan Cruz','jordan@sprintflow.io',?,'lead','Staff Backend Eng','#0ea5e9',24)" WS-PARAMS
+           CALL "LYN-DB-EXEC" USING "INSERT INTO users (name,email,password_hash,role,title,avatar_color,capacity_pts) VALUES ('Aisha Patel','aisha@sprintflow.io',?,'lead','Design Systems Lead','#ec4899',20)" WS-PARAMS
+           CALL "LYN-DB-EXEC" USING "INSERT INTO users (name,email,password_hash,role,title,avatar_color,capacity_pts) VALUES ('Lucas Meyer','lucas@sprintflow.io',?,'member','Full-Stack Engineer','#10b981',22)" WS-PARAMS
+           CALL "LYN-DB-EXEC" USING "INSERT INTO users (name,email,password_hash,role,title,avatar_color,capacity_pts) VALUES ('Nadia Kim','nadia@sprintflow.io',?,'member','Platform & SRE','#f59e0b',20)" WS-PARAMS
+           CALL "LYN-DB-EXEC" USING "INSERT INTO users (name,email,password_hash,role,title,avatar_color,capacity_pts) VALUES ('Rafael Silva','rafael@sprintflow.io',?,'member','QA & Automation','#8b5cf6',16)" WS-PARAMS
+
+           CALL "LYN-PERM-ASSIGN" USING "1" "admin"
+           CALL "LYN-PERM-ASSIGN" USING "2" "lead"
+           CALL "LYN-PERM-ASSIGN" USING "3" "lead"
+           CALL "LYN-PERM-ASSIGN" USING "4" "member"
+           CALL "LYN-PERM-ASSIGN" USING "5" "member"
+           CALL "LYN-PERM-ASSIGN" USING "6" "member"
+
+           CALL "LYN-DB-EXEC-SCRIPT" USING "INSERT INTO projects (code,name,description,color,lead_id,next_seq) VALUES ('SFL','SprintFlow Core','Core web platform, Kanban board, realtime sync, and billing.','#6366f1',1,117);"
+           CALL "LYN-DB-EXEC-SCRIPT" USING "INSERT INTO projects (code,name,description,color,lead_id,next_seq) VALUES ('API','Realtime API & Edge','High-throughput pub-sub gateway, OAuth PKCE, and webhooks.','#0ea5e9',2,209);"
+           CALL "LYN-DB-EXEC-SCRIPT" USING "INSERT INTO projects (code,name,description,color,lead_id,next_seq) VALUES ('MOB','Mobile Companion','Offline-first PWA, push notifications, and quick sprint triage.','#10b981',3,305);"
+
+           CALL "LYN-DB-EXEC-SCRIPT" USING "INSERT INTO columns (project_id,slug,name,color,wip_limit,position,is_done) VALUES (1,'backlog','Backlog','#64748b',0,10,0),(1,'todo','Ready','#3b82f6',5,20,0),(1,'in_progress','In Progress','#f59e0b',3,30,0);"
+           CALL "LYN-DB-EXEC-SCRIPT" USING "INSERT INTO columns (project_id,slug,name,color,wip_limit,position,is_done) VALUES (1,'review','In Review','#8b5cf6',3,40,0),(1,'done','Done','#10b981',0,50,1),(2,'backlog','Backlog','#64748b',0,10,0);"
+           CALL "LYN-DB-EXEC-SCRIPT" USING "INSERT INTO columns (project_id,slug,name,color,wip_limit,position,is_done) VALUES (2,'todo','Ready','#3b82f6',5,20,0),(2,'in_progress','In Progress','#f59e0b',3,30,0),(2,'review','In Review','#8b5cf6',3,40,0);"
+           CALL "LYN-DB-EXEC-SCRIPT" USING "INSERT INTO columns (project_id,slug,name,color,wip_limit,position,is_done) VALUES (2,'done','Done','#10b981',0,50,1),(3,'backlog','Backlog','#64748b',0,10,0),(3,'todo','Ready','#3b82f6',5,20,0);"
+           CALL "LYN-DB-EXEC-SCRIPT" USING "INSERT INTO columns (project_id,slug,name,color,wip_limit,position,is_done) VALUES (3,'in_progress','In Progress','#f59e0b',3,30,0),(3,'review','In Review','#8b5cf6',3,40,0),(3,'done','Done','#10b981',0,50,1);"
+
+           CALL "LYN-DB-EXEC-SCRIPT" USING "INSERT INTO sprints (project_id,name,goal,start_date,end_date,status) VALUES (1,'Sprint 13 · Foundations','Ship auth, migrations, and dark theme','2026-11-20','2026-12-03','completed');"
+           CALL "LYN-DB-EXEC-SCRIPT" USING "INSERT INTO sprints (project_id,name,goal,start_date,end_date,status) VALUES (1,'Sprint 14 · Drag-and-Drop v1','Kanban DnD, live WIP limits & uploads','2026-12-04','2026-12-24','active');"
+           CALL "LYN-DB-EXEC-SCRIPT" USING "INSERT INTO sprints (project_id,name,goal,start_date,end_date,status) VALUES (1,'Sprint 15 · Enterprise Scale','S3 presigned uploads & OAuth SSO','2026-12-25','2027-01-08','planned');"
+           CALL "LYN-DB-EXEC-SCRIPT" USING "INSERT INTO sprints (project_id,name,goal,start_date,end_date,status) VALUES (2,'Edge Sprint 4 · Mercure Push','Sub-50ms realtime fan-out','2026-12-10','2026-12-24','active');"
+           CALL "LYN-DB-EXEC-SCRIPT" USING "INSERT INTO sprints (project_id,name,goal,start_date,end_date,status) VALUES (3,'Mobile Sprint 2 · Triage UI','Quick swipe actions & push digest','2026-12-12','2026-12-26','active');"
+
+           CALL "LYN-DB-EXEC-SCRIPT" USING "INSERT INTO tasks (project_id,column_id,sprint_id,code,title,priority,type,story_points,assignee_id,due_date,position) VALUES (1,1,NULL,'SFL-101','Custom column color & WIP thresholds','medium','feature',5,NULL,'2026-12-28',10);"
+           CALL "LYN-DB-EXEC-SCRIPT" USING "INSERT INTO tasks (project_id,column_id,sprint_id,code,title,priority,type,story_points,assignee_id,due_date,position) VALUES (1,1,3,'SFL-102','SAML / OIDC workspace SSO provisioning','high','feature',8,NULL,'2027-01-02',20);"
+           CALL "LYN-DB-EXEC-SCRIPT" USING "INSERT INTO tasks (project_id,column_id,sprint_id,code,title,priority,type,story_points,assignee_id,due_date,position) VALUES (1,1,NULL,'SFL-103','Keyboard shortcuts cheat sheet modal','low','chore',2,NULL,'2026-12-30',30);"
+           CALL "LYN-DB-EXEC-SCRIPT" USING "INSERT INTO tasks (project_id,column_id,sprint_id,code,title,priority,type,story_points,assignee_id,due_date,position) VALUES (1,2,2,'SFL-104','Live attachment progress bar in drawer','high','feature',5,4,'2026-12-20',10);"
+           CALL "LYN-DB-EXEC-SCRIPT" USING "INSERT INTO tasks (project_id,column_id,sprint_id,code,title,priority,type,story_points,assignee_id,due_date,position) VALUES (1,2,2,'SFL-105','Fix duplicate history step on filter','urgent','bug',3,3,'2026-12-19',20);"
+           CALL "LYN-DB-EXEC-SCRIPT" USING "INSERT INTO tasks (project_id,column_id,sprint_id,code,title,priority,type,story_points,assignee_id,due_date,position) VALUES (1,2,2,'SFL-106','Scheduled overdue task digest mail','medium','chore',3,NULL,'2026-12-22',30);"
+           CALL "LYN-DB-EXEC-SCRIPT" USING "INSERT INTO tasks (project_id,column_id,sprint_id,code,title,priority,type,story_points,assignee_id,due_date,position) VALUES (1,2,2,'SFL-107','Audit trail filter by actor and action','low','feature',3,6,'2026-12-23',40);"
+           CALL "LYN-DB-EXEC-SCRIPT" USING "INSERT INTO tasks (project_id,column_id,sprint_id,code,title,priority,type,story_points,assignee_id,due_date,position) VALUES (1,3,2,'SFL-108','Cross-column & vertical drag-and-drop','urgent','feature',8,4,'2026-12-19',10);"
+           CALL "LYN-DB-EXEC-SCRIPT" USING "INSERT INTO tasks (project_id,column_id,sprint_id,code,title,priority,type,story_points,assignee_id,due_date,position) VALUES (1,3,2,'SFL-109','Prevent SQLite lock under concurrent drags','high','bug',5,2,'2026-12-17',20);"
+           CALL "LYN-DB-EXEC-SCRIPT" USING "INSERT INTO tasks (project_id,column_id,sprint_id,code,title,priority,type,story_points,assignee_id,due_date,position) VALUES (1,3,2,'SFL-110','Dark mode token contrast audit (WCAG AA)','medium','chore',3,3,'2026-12-21',30);"
+           CALL "LYN-DB-EXEC-SCRIPT" USING "INSERT INTO tasks (project_id,column_id,sprint_id,code,title,priority,type,story_points,assignee_id,due_date,position) VALUES (1,4,2,'SFL-111','Sprint capacity auto-balancer job','high','feature',5,2,'2026-12-20',10);"
+           CALL "LYN-DB-EXEC-SCRIPT" USING "INSERT INTO tasks (project_id,column_id,sprint_id,code,title,priority,type,story_points,assignee_id,due_date,position) VALUES (1,4,2,'SFL-112','CSV export job with signed download','medium','feature',3,5,'2026-12-21',20);"
+           CALL "LYN-DB-EXEC-SCRIPT" USING "INSERT INTO tasks (project_id,column_id,sprint_id,code,title,priority,type,story_points,assignee_id,due_date,position) VALUES (1,5,2,'SFL-113','Reactive Page title & dark Page head','medium','feature',3,3,'2026-12-16',10);"
+           CALL "LYN-DB-EXEC-SCRIPT" USING "INSERT INTO tasks (project_id,column_id,sprint_id,code,title,priority,type,story_points,assignee_id,due_date,position) VALUES (1,5,2,'SFL-114','Native GnuCOBOL reactive compiler','high','spike',5,2,'2026-12-15',20);"
+           CALL "LYN-DB-EXEC-SCRIPT" USING "INSERT INTO tasks (project_id,column_id,sprint_id,code,title,priority,type,story_points,assignee_id,due_date,position) VALUES (1,5,1,'SFL-115','Subtask checklist & threaded comments','medium','feature',5,4,'2026-12-09',30);"
+           CALL "LYN-DB-EXEC-SCRIPT" USING "INSERT INTO tasks (project_id,column_id,sprint_id,code,title,priority,type,story_points,assignee_id,due_date,position) VALUES (1,5,1,'SFL-116','End-to-end BrowserSession test suite','high','chore',5,6,'2026-12-10',40);"
+           CALL "LYN-DB-EXEC-SCRIPT" USING "INSERT INTO tasks (project_id,column_id,sprint_id,code,title,priority,type,story_points,assignee_id,due_date,position) VALUES (2,6,NULL,'API-201','Rate-limit burst headers','medium','feature',3,NULL,'2026-12-26',10);"
+           CALL "LYN-DB-EXEC-SCRIPT" USING "INSERT INTO tasks (project_id,column_id,sprint_id,code,title,priority,type,story_points,assignee_id,due_date,position) VALUES (2,7,4,'API-202','Redis Pub/Sub transport soak test','high','spike',5,5,'2026-12-21',10);"
+           CALL "LYN-DB-EXEC-SCRIPT" USING "INSERT INTO tasks (project_id,column_id,sprint_id,code,title,priority,type,story_points,assignee_id,due_date,position) VALUES (2,8,4,'API-203','Mercure private topic JWT key rotation','urgent','feature',5,2,'2026-12-19',10);"
+           CALL "LYN-DB-EXEC-SCRIPT" USING "INSERT INTO tasks (project_id,column_id,sprint_id,code,title,priority,type,story_points,assignee_id,due_date,position) VALUES (2,9,4,'API-204','AWS SigV4 presigned PUT verification','high','feature',5,5,'2026-12-20',10);"
+           CALL "LYN-DB-EXEC-SCRIPT" USING "INSERT INTO tasks (project_id,column_id,sprint_id,code,title,priority,type,story_points,assignee_id,due_date,position) VALUES (2,10,4,'API-205','Native SSE stream on /_lyn/live?stream=1','medium','feature',3,2,'2026-12-17',10);"
+           CALL "LYN-DB-EXEC-SCRIPT" USING "INSERT INTO tasks (project_id,column_id,sprint_id,code,title,priority,type,story_points,assignee_id,due_date,position) VALUES (2,10,4,'API-206','OAuth 2.0 PKCE S256 for GitHub & Google','high','feature',5,4,'2026-12-16',20);"
+           CALL "LYN-DB-EXEC-SCRIPT" USING "INSERT INTO tasks (project_id,column_id,sprint_id,code,title,priority,type,story_points,assignee_id,due_date,position) VALUES (3,12,5,'MOB-301','Touch-friendly quick move buttons','high','feature',3,3,'2026-12-22',10);"
+           CALL "LYN-DB-EXEC-SCRIPT" USING "INSERT INTO tasks (project_id,column_id,sprint_id,code,title,priority,type,story_points,assignee_id,due_date,position) VALUES (3,13,5,'MOB-302','Compact sprint burn widget','medium','feature',3,3,'2026-12-20',10);"
+           CALL "LYN-DB-EXEC-SCRIPT" USING "INSERT INTO tasks (project_id,column_id,sprint_id,code,title,priority,type,story_points,assignee_id,due_date,position) VALUES (3,14,5,'MOB-303','PWA manifest & theme-color sync','low','chore',2,4,'2026-12-23',10);"
+           CALL "LYN-DB-EXEC-SCRIPT" USING "INSERT INTO tasks (project_id,column_id,sprint_id,code,title,priority,type,story_points,assignee_id,due_date,position) VALUES (3,15,5,'MOB-304','Offline empty-state banner','medium','bug',2,6,'2026-12-17',10);"
+
+           CALL "LYN-DB-EXEC-SCRIPT" USING "INSERT INTO activities (project_id,task_id,actor_name,action,summary) VALUES (1,8,'Lucas Meyer','moved_task','Moved SFL-108 in In Progress');"
+           CALL "LYN-DB-EXEC-SCRIPT" USING "INSERT INTO activities (project_id,task_id,actor_name,action,summary) VALUES (1,11,'Jordan Cruz','moved_task','Moved SFL-111 in In Review');"
+           CALL "LYN-DB-EXEC-SCRIPT" USING "INSERT INTO activities (project_id,task_id,actor_name,action,summary) VALUES (1,14,'Jordan Cruz','moved_task','Completed SFL-114 (Native GnuCOBOL reactive compiler)');"
+           CALL "LYN-DB-EXEC-SCRIPT" USING "INSERT INTO activities (project_id,task_id,actor_name,action,summary) VALUES (2,19,'Jordan Cruz','created_task','Created API-203 (Mercure JWT key rotation)');"
+           GOBACK.
+       END PROGRAM KANBAN-INIT.
+
+*> @Public
+*> @RateLimit(30, 60)
+*> @Params(email: string, password: string)
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. signInUser.
+
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-EMAIL           PIC X(128) VALUE SPACES.
+       01 WS-PASS            PIC X(128) VALUE SPACES.
+       01 WS-PARAMS          PIC X(256) VALUE SPACES.
+       01 WS-ROW             PIC X(1024) VALUE SPACES.
+       01 WS-HASH            PIC X(256) VALUE SPACES.
+       01 WS-OK              BINARY-LONG VALUE 0.
+
+       PROCEDURE DIVISION.
+       SIGN-IN-PARA.
+           CALL "LYN-RPC-ARG-STR" USING 1 WS-EMAIL
+           CALL "LYN-RPC-ARG-STR" USING 2 WS-PASS
+           CALL "LYN-JSON-ARR1" USING WS-EMAIL WS-PARAMS
+           CALL "LYN-DB-ONE" USING "SELECT id,name,email,password_hash,role,title,avatar_color FROM users WHERE lower(email)=lower(?)" WS-PARAMS WS-ROW
+           IF FUNCTION TRIM(WS-ROW) = SPACES
+               CALL "LYN-AUTH-DUMMY-VERIFY" USING WS-PASS
+               CALL "LYN-RPC-THROW" USING "Invalid email or password."
+               GOBACK
+           END-IF
+           CALL "LYN-JSON-FIELD" USING WS-ROW "password_hash" WS-HASH
+           CALL "LYN-AUTH-VERIFY" USING WS-PASS WS-HASH WS-OK
+           IF WS-OK = 0
+               CALL "LYN-RPC-THROW" USING "Invalid email or password."
+               GOBACK
+           END-IF
+           CALL "LYN-DB-ONE" USING "SELECT id,name,email,role,title,avatar_color FROM users WHERE lower(email)=lower(?)" WS-PARAMS WS-ROW
+           CALL "LYN-SESSION-DEL" USING "signed_out"
+           CALL "LYN-AUTH-LOGIN" USING WS-ROW
+           CALL "LYN-RPC-RETURN-JSON" USING WS-ROW
+           GOBACK.
+       END PROGRAM signInUser.
+
+*> The demo lets a visitor try every role without a password; leave this out of a real app
+*> @Public
+*> @RateLimit(60, 60)
+*> @Params(userId: int)
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. switchUser.
+
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-UID             BINARY-LONG VALUE 1.
+       01 WS-UID-STR         PIC Z(8)9 VALUE ZERO.
+       01 WS-PARAMS          PIC X(64) VALUE SPACES.
+       01 WS-ROW             PIC X(512) VALUE SPACES.
+
+       PROCEDURE DIVISION.
+       SWITCH-PARA.
+           CALL "LYN-RPC-ARG-INT" USING 1 WS-UID
+           MOVE WS-UID TO WS-UID-STR
+           STRING "[" FUNCTION TRIM(WS-UID-STR) "]" DELIMITED BY SIZE INTO WS-PARAMS
+           CALL "LYN-DB-ONE" USING "SELECT id,name,email,role,title,avatar_color FROM users WHERE id=?" WS-PARAMS WS-ROW
+           IF FUNCTION TRIM(WS-ROW) = SPACES
+               CALL "LYN-RPC-THROW" USING "User not found."
+               GOBACK
+           END-IF
+           CALL "LYN-SESSION-DEL" USING "signed_out"
+           CALL "LYN-AUTH-LOGIN" USING WS-ROW
+           CALL "LYN-RPC-RETURN-JSON" USING WS-ROW
+           GOBACK.
+       END PROGRAM switchUser.
+
+*> @Public
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. signOutUser.
+
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+
+       PROCEDURE DIVISION.
+       SIGN-OUT-PARA.
+           CALL "LYN-AUTH-LOGOUT"
+           CALL "LYN-SESSION-SET" USING "signed_out" "1"
+           CALL "LYN-RPC-RETURN-JSON" USING "{""ok"":true}"
+           GOBACK.
+       END PROGRAM signOutUser.
+
+*> @Permission("board.manage_columns")
+*> @Params(projectId: int)
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. enqueueAutoBalance.
+
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-PID             BINARY-LONG VALUE 0.
+       01 WS-PID-D           BINARY-DOUBLE VALUE 0.
+       01 WS-PARAMS          PIC X(64)  VALUE SPACES.
+       01 WS-COUNT           BINARY-DOUBLE VALUE 0.
+       01 WS-JOB-ID          BINARY-DOUBLE VALUE 0.
+       01 WS-OUT             PIC X(256) VALUE SPACES.
+
+       PROCEDURE DIVISION.
+       ENQ-PARA.
+           CALL "LYN-RPC-ARG-INT" USING 1 WS-PID
+           MOVE WS-PID TO WS-PID-D
+           CALL "LYN-JSON-ADD-INT" USING WS-PARAMS WS-PID-D
+           CALL "LYN-DB-SCALAR-INT" USING "SELECT COUNT(*) FROM projects WHERE id=?" WS-PARAMS WS-COUNT
+           IF WS-COUNT = 0
+               CALL "LYN-RPC-THROW" USING "Project not found."
+               GOBACK
+           END-IF
+           CALL "LYN-QUEUE-PUSH" USING "auto_balance_sprint" WS-PARAMS WS-JOB-ID
+           CALL "LYN-JSON-SET-INT" USING WS-OUT "jobId" WS-JOB-ID
+           CALL "LYN-JSON-SET-TEXT" USING WS-OUT "status" "pending"
+           CALL "LYN-RPC-RETURN-JSON" USING WS-OUT
+           GOBACK.
+       END PROGRAM enqueueAutoBalance.
+
+*> Gives every unassigned task of the active sprint to the person with the most room left
+*> @Job("auto_balance_sprint")
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. AUTO-BALANCE-SPRINT.
+
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-PID             BINARY-LONG VALUE 0.
+       01 WS-PID-D           BINARY-DOUBLE VALUE 0.
+       01 WS-PARAMS          PIC X(64)  VALUE SPACES.
+       01 WS-TASK            PIC X(512) VALUE SPACES.
+       01 WS-USER            PIC X(512) VALUE SPACES.
+       01 WS-TASK-ID         BINARY-DOUBLE VALUE 0.
+       01 WS-USER-ID         BINARY-DOUBLE VALUE 0.
+       01 WS-TASK-CODE       PIC X(32)  VALUE SPACES.
+       01 WS-USER-NAME       PIC X(64)  VALUE SPACES.
+       01 WS-ROW             PIC X(512) VALUE SPACES.
+       01 WS-SUMMARY         PIC X(160) VALUE SPACES.
+       01 WS-ASSIGNED        BINARY-DOUBLE VALUE 0.
+       01 WS-LIMIT           BINARY-LONG VALUE 0.
+       01 WS-DONE            PIC 9(1)   VALUE 0.
+       01 WS-OUT             PIC X(256) VALUE SPACES.
+
+       PROCEDURE DIVISION.
+       BALANCE-PARA.
+           CALL "LYN-RPC-ARG-INT" USING 1 WS-PID
+           MOVE WS-PID TO WS-PID-D
+           CALL "LYN-JSON-ADD-INT" USING WS-PARAMS WS-PID-D
+           PERFORM ASSIGN-ONE VARYING WS-LIMIT FROM 1 BY 1 UNTIL WS-DONE = 1 OR WS-LIMIT > 100
+           CALL "LYN-JSON-SET-INT" USING WS-OUT "assigned" WS-ASSIGNED
+           CALL "LYN-RPC-RETURN-JSON" USING WS-OUT
+           GOBACK.
+       ASSIGN-ONE.
+           MOVE SPACES TO WS-TASK
+           CALL "LYN-DB-ONE" USING "SELECT t.id, t.code FROM tasks t JOIN sprints s ON t.sprint_id=s.id WHERE t.project_id=? AND s.status='active' AND t.assignee_id IS NULL ORDER BY t.id ASC LIMIT 1" WS-PARAMS WS-TASK
+           IF WS-TASK = SPACES
+               MOVE 1 TO WS-DONE
+           ELSE
+               CALL "LYN-DB-ONE" USING "SELECT u.id, u.name FROM users u ORDER BY u.capacity_pts - (SELECT COALESCE(SUM(t.story_points),0) FROM tasks t JOIN columns c ON t.column_id=c.id WHERE t.assignee_id=u.id AND c.is_done=0) DESC, u.id ASC LIMIT 1" "[]" WS-USER
+               CALL "LYN-JSON-INT" USING WS-TASK "id" WS-TASK-ID
+               CALL "LYN-JSON-FIELD" USING WS-TASK "code" WS-TASK-CODE
+               CALL "LYN-JSON-INT" USING WS-USER "id" WS-USER-ID
+               CALL "LYN-JSON-FIELD" USING WS-USER "name" WS-USER-NAME
+               MOVE SPACES TO WS-ROW
+               CALL "LYN-JSON-ADD-INT" USING WS-ROW WS-USER-ID
+               CALL "LYN-JSON-ADD-INT" USING WS-ROW WS-TASK-ID
+               CALL "LYN-DB-EXEC" USING "UPDATE tasks SET assignee_id=? WHERE id=? AND assignee_id IS NULL" WS-ROW
+               MOVE SPACES TO WS-SUMMARY
+               STRING "Assigned " FUNCTION TRIM(WS-TASK-CODE) " to " FUNCTION TRIM(WS-USER-NAME) DELIMITED BY SIZE INTO WS-SUMMARY
+               MOVE SPACES TO WS-ROW
+               CALL "LYN-JSON-ADD-INT" USING WS-ROW WS-PID-D
+               CALL "LYN-JSON-ADD-INT" USING WS-ROW WS-TASK-ID
+               CALL "LYN-JSON-ADD" USING WS-ROW WS-SUMMARY
+               CALL "LYN-DB-EXEC" USING "INSERT INTO activities (project_id,task_id,actor_name,action,summary) VALUES (?,?,'Auto-balance','assigned_task',?)" WS-ROW
+               ADD 1 TO WS-ASSIGNED
+           END-IF.
+       END PROGRAM AUTO-BALANCE-SPRINT.
+
+*> @Admin(label="Workspace Health", renderer="stats", group="Dashboard")
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. adminWorkspaceHealth.
+
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-OUT             PIC X(512) VALUE SPACES.
+
+       PROCEDURE DIVISION.
+       ADMIN-H.
+           CALL "LYN-DB-ONE" USING "SELECT (SELECT COUNT(*) FROM projects) AS projects,(SELECT COUNT(*) FROM tasks) AS tasks,(SELECT COUNT(*) FROM users) AS users" "[]" WS-OUT
+           CALL "LYN-RPC-RETURN-JSON" USING WS-OUT
+           GOBACK.
+       END PROGRAM adminWorkspaceHealth.
+
+*> @Admin(label="Team Directory", renderer="table", group="Users & Team")
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. adminTeamDirectory.
+
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-OUT             PIC X(4096) VALUE SPACES.
+
+       PROCEDURE DIVISION.
+       ADMIN-T.
+           CALL "LYN-DB-QUERY" USING "SELECT id,name,email,role,title,capacity_pts FROM users ORDER BY id ASC" "[]" WS-OUT
+           CALL "LYN-RPC-RETURN-JSON" USING WS-OUT
+           GOBACK.
+       END PROGRAM adminTeamDirectory.
+
+*> @Admin(label="Recent Audit Log", renderer="timeline", group="Tasks & Audit")
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. adminAuditLog.
+
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-OUT             PIC X(8192) VALUE SPACES.
+
+       PROCEDURE DIVISION.
+       ADMIN-A.
+           CALL "LYN-DB-QUERY" USING "SELECT * FROM activities ORDER BY id DESC LIMIT 50" "[]" WS-OUT
+           CALL "LYN-RPC-RETURN-JSON" USING WS-OUT
+           GOBACK.
+       END PROGRAM adminAuditLog.
+
+*> Every hour: the board's activity list keeps its newest 500 lines
+*> @Scheduled("0 * * * *")
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. pruneActivities.
+       PROCEDURE DIVISION.
+           CALL "LYN-DB-EXEC" USING "DELETE FROM activities WHERE id <= (SELECT MAX(id) FROM activities) - 500" "[]"
+           GOBACK.
+       END PROGRAM pruneActivities.
+
+*> Weekdays at 8:30: writes down how many tasks are past their date
+*> @Scheduled("30 8 * * 1-5")
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. overdueTaskAudit.
+       PROCEDURE DIVISION.
+           CALL "LYN-DB-EXEC" USING "INSERT INTO activities (project_id,actor_name,action,summary) SELECT t.project_id,'Overdue check','overdue_tasks',COUNT(*)||' tasks past their date' FROM tasks t JOIN columns c ON t.column_id=c.id WHERE c.is_done=0 AND t.due_date<>'' AND t.due_date<date('now','localtime') GROUP BY t.project_id" "[]"
+           GOBACK.
+       END PROGRAM overdueTaskAudit.

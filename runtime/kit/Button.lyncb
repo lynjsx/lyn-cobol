@@ -1,0 +1,18 @@
+*> @Namespace("App.Components")
+*> A link that looks like a button: <Button label="New order" href="/orders/new" variant="primary" />
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. Button.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-LABEL           PIC X(64)  VALUE "Open".
+       01 WS-HREF            PIC X(256) VALUE "/".
+       01 WS-VARIANT         PIC X(16)  VALUE "primary".
+       PROCEDURE DIVISION.
+       RENDER-COMPONENT.
+           CALL "LYN-PROP-GET" USING "label" WS-LABEL
+           CALL "LYN-PROP-GET" USING "href" WS-HREF
+           CALL "LYN-PROP-GET" USING "variant" WS-VARIANT
+           RETURN (
+               <a class={"btn btn-" & WS-VARIANT} href={WS-HREF}>{WS-LABEL}</a>
+           ).
+       END PROGRAM Button.

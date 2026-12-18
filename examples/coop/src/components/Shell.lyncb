@@ -1,0 +1,19 @@
+*> @Namespace("Coop.Components")
+*> BayaniCoop Reusable Shell Component — 100% Valid COBOL + JSX
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. Shell.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-TITLE           PIC X(128) VALUE "Dashboard".
+       01 WS-SUBTITLE        PIC X(256) VALUE SPACES.
+       01 WS-FULL-TITLE      PIC X(160) VALUE SPACES.
+       PROCEDURE DIVISION.
+       RENDER-COMPONENT.
+           CALL "LYN-PROP-GET" USING "title" WS-TITLE
+           CALL "LYN-PROP-GET" USING "subtitle" WS-SUBTITLE
+           STRING FUNCTION TRIM(WS-TITLE) " — BayaniCoop" DELIMITED BY SIZE INTO WS-FULL-TITLE
+           CALL "LYN-PAGE-TITLE" USING WS-FULL-TITLE
+           RETURN (
+               <div class="shell-section">{children}</div>
+           ).
+       END PROGRAM Shell.

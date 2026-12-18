@@ -1,0 +1,78 @@
+*> @Namespace("Roster.Pages")
+*> @Use("Roster.Store")
+*> ShiftGrid Weekly Roster Page (/) — 100% Valid COBOL + JSX
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. Index.
+
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-MON             PIC X(16)   VALUE SPACES.
+       01 WS-DEPT            PIC X(16)   VALUE "ALL" IS STATE.
+       01 WS-EXPORT          PIC X(512)  VALUE "{}" IS STATE IS JSON.
+       01 WS-NOTE            PIC X(128)  VALUE SPACES IS STATE.
+       01 WS-DEPTS           PIC X(2048) VALUE "[]" IS JSON.
+       01 WS-OPEN            PIC X(4096) VALUE "[]" IS JSON.
+       01 WS-ASSIGNED        PIC X(16384) VALUE "[]" IS JSON.
+       01 WS-PAYROLL         PIC X(16384) VALUE "{}" IS JSON.
+
+       PROCEDURE DIVISION.
+       RENDER-COMPONENT.
+           CALL "LYN-PAGE-TITLE" USING "Weekly Roster — ShiftGrid"
+           CALL "LYN-QUERY-GET" USING "dept" WS-DEPT
+           CALL "LYN-DATE-MONDAY" USING WS-MON
+           CALL "LYN-DB-QUERY" USING "SELECT * FROM departments ORDER BY id ASC" "[]" WS-DEPTS
+           CALL "LYN-DB-QUERY" USING "SELECT s.*, d.code AS dept_code, d.color AS dept_color FROM shifts s JOIN departments d ON s.department_id=d.id WHERE s.employee_id IS NULL ORDER BY s.work_date ASC" "[]" WS-OPEN
+           CALL "LYN-DB-QUERY" USING "SELECT s.*, e.name AS emp_name, d.code AS dept_code, d.color AS dept_color FROM shifts s JOIN employees e ON s.employee_id=e.id JOIN departments d ON s.department_id=d.id ORDER BY s.work_date ASC LIMIT 20" "[]" WS-ASSIGNED
+           CALL "LYN-ROSTER-PAYROLL" USING WS-PAYROLL
+           RETURN (
+               <div class="page">
+                   <div class="page-head">
+                       <div><div class="kicker">WEEK OF {WS-MON} · GNUCOBOL COMP-3 PAYROLL</div><h1>Weekly Roster</h1></div>
+                       <div class="head-actions">
+                           <button type="button" class="btn btn-primary" permission="payroll.export"
+                                   onClick={CALL "runPayrollExport" GIVING WS-EXPORT
+                                       ON EXCEPTION MOVE EVENT-ERROR TO WS-NOTE
+                                       NOT ON EXCEPTION MOVE "The export runs in the background." TO WS-NOTE
+                                   END-CALL}>Export Payroll CSV</button>
+                           <a href="/analytics" class="btn btn-ghost">Budget &amp; Payroll</a>
+                       </div>
+                   </div>
+                   {WS-NOTE != "" ? <p class="muted" role="status">{WS-NOTE} {WS-EXPORT.downloadUrl ? <a href={WS-EXPORT.downloadUrl} data-reload>Download the CSV</a> : null}</p> : null}
+                   <div class="kpi-grid">
+                       <div class="kpi-card"><div class="kpi-label">Projected Weekly Payroll</div><div class="kpi-value">${WS-PAYROLL.totalCost}</div></div>
+                       <div class="kpi-card"><div class="kpi-label">Overtime Hours (1.5×)</div><div class="kpi-value">{WS-PAYROLL.overtimeHours}h</div></div>
+                       <div class="kpi-card"><div class="kpi-label">Open Shifts</div><div class="kpi-value">{WS-OPEN.length}</div></div>
+                       <div class="kpi-card"><div class="kpi-label">Active Staff</div><div class="kpi-value">{WS-PAYROLL.rows.length}</div></div>
+                   </div>
+                   <div class="chip-row" style="margin:16px 0">
+                       <a href="/" class={WS-DEPT = "ALL" ? "chip active" : "chip"}>All Departments</a>
+                       {WS-DEPTS.map((d) => (<a href={"/?dept=" & d.code} class={WS-DEPT = d.code ? "chip active" : "chip"}>{d.name}</a>))}
+                   </div>
+                   <div class="panel">
+                       <div class="panel-head"><strong>Open Shifts Ready to Claim ({WS-OPEN.length})</strong></div>
+                       <div class="stack">
+                           {WS-OPEN.map((s) => (
+                               <div class="row-item">
+                                   <span class="pill" style={"background:" & s.dept_color & ";color:#fff"}>{s.dept_code}</span>
+                                   <strong>{s.work_date} · {s.start_time}–{s.end_time}</strong>
+                                   <span class="muted">{s.notes}</span>
+                               </div>
+                           ))}
+                       </div>
+                   </div>
+                   <div class="panel" style="margin-top:16px">
+                       <div class="panel-head"><strong>Scheduled Shifts ({WS-ASSIGNED.length})</strong></div>
+                       <div class="stack">
+                           {WS-ASSIGNED.filter((s) => WS-DEPT = "ALL" OR s.dept_code = WS-DEPT).map((s) => (
+                               <div class="row-item">
+                                   <span class="pill" style={"background:" & s.dept_color & ";color:#fff"}>{s.dept_code}</span>
+                                   <strong>{s.emp_name}</strong>
+                                   <span>{s.work_date} {s.start_time}–{s.end_time}</span>
+                                   <span class="pill pill-subtle">{s.status}</span>
+                               </div>
+                           ))}
+                       </div>
+                   </div>
+               </div>
+           ).
+       END PROGRAM Index.

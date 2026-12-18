@@ -1,0 +1,41 @@
+*> @Namespace("Coop.Pages")
+*> @Use("Coop.Store")
+*> BayaniCoop Employees & Config (/employees)
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. Employees.
+
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-MEM             PIC X(2048) VALUE SPACES.
+       01 WS-P1              PIC X(64)   VALUE SPACES.
+       01 WS-STAFF-OK        BINARY-LONG VALUE 0.
+       01 WS-SEES            PIC X(16)   VALUE "[""0""]".
+       01 WS-STAFF           PIC X(8192) VALUE "[]" IS JSON.
+
+       PROCEDURE DIVISION.
+       RENDER-COMPONENT.
+           CALL "LYN-PAGE-TITLE" USING "Employees & Config — BayaniCoop"
+           CALL "PAGE-MEMBER" USING WS-MEM WS-P1 WS-STAFF-OK
+           IF WS-MEM = SPACES
+               GOBACK
+           END-IF
+           IF WS-STAFF-OK = 1
+               MOVE "[""1""]" TO WS-SEES
+           END-IF
+           CALL "LYN-DB-QUERY" USING 
+               "SELECT member_code, name, department, staff_role, CASE WHEN ? = '1' THEN monthly_salary END AS monthly_salary FROM members WHERE is_employee=1 ORDER BY id ASC"
+               WS-SEES WS-STAFF
+           RETURN (
+               <div class="card">
+                   <h3>Cooperative Staff ({WS-STAFF.length})</h3>
+                   <table class="table">
+                       <thead><tr><th>Code</th><th>Name</th><th>Department</th><th>Role</th>{WS-STAFF-OK = 1 ? <th>Monthly Salary</th> : null}</tr></thead>
+                       <tbody>
+                           {WS-STAFF.map((s) => (
+                               <tr><td>{s.member_code}</td><td><strong>{s.name}</strong></td><td>{s.department}</td><td><span class="badge">{s.staff_role}</span></td>{WS-STAFF-OK = 1 ? <td>{Fmt.money(s.monthly_salary, "₱")}</td> : null}</tr>
+                           ))}
+                       </tbody>
+                   </table>
+               </div>
+           ).
+       END PROGRAM Employees.

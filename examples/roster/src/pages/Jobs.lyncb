@@ -1,0 +1,23 @@
+*> @Namespace("Roster.Pages")
+*> ShiftGrid Background Queue Jobs (/jobs)
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. Jobs.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-STATS           PIC X(512)  VALUE "{}" IS JSON.
+       01 WS-JOBS            PIC X(8192) VALUE "[]" IS JSON.
+       PROCEDURE DIVISION.
+           CALL "LYN-PAGE-TITLE" USING "Queue Jobs — ShiftGrid"
+           CALL "LYN-QUEUE-STATS" USING WS-STATS
+           CALL "LYN-QUEUE-LIST" USING WS-JOBS
+           RETURN (
+               <div class="page">
+                   <div class="page-head"><h1>Background Queue Jobs</h1></div>
+                   <div class="kpi-grid">
+                       <div class="kpi-card"><div class="kpi-label">Pending</div><div class="kpi-value">{WS-STATS.pending}</div></div>
+                       <div class="kpi-card"><div class="kpi-label">Completed</div><div class="kpi-value">{WS-STATS.completed}</div></div>
+                   </div>
+                   <div class="panel" style="margin-top:16px"><div class="stack">{WS-JOBS.map((j) => (<div class="row-item"><strong>#{j.id} {j.type}</strong><span class="pill">{j.status}</span><span>{j.progress}%</span></div>))}</div></div>
+               </div>
+           ).
+       END PROGRAM Jobs.

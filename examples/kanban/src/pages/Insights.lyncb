@@ -1,0 +1,31 @@
+*> @Namespace("Kanban.Pages")
+*> @Use("Kanban.Components")
+*> SprintFlow Insights & Cron Page (/insights)
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. Insights.
+
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-TOTAL           BINARY-DOUBLE VALUE 0.
+       01 WS-ACTS            PIC X(8192) VALUE "[]" IS JSON.
+
+       PROCEDURE DIVISION.
+       RENDER-COMPONENT.
+           CALL "LYN-PAGE-TITLE" USING "Insights & Cron — SprintFlow"
+           CALL "LYN-DB-SCALAR-INT" USING "SELECT COUNT(*) FROM tasks" "[]" WS-TOTAL
+           CALL "LYN-DB-QUERY" USING "SELECT * FROM activities ORDER BY id DESC LIMIT 25" "[]" WS-ACTS
+           RETURN (
+               <div class="page">
+                   <div class="page-head"><div><div class="kicker">ANALYTICS &amp; AUDIT TRAIL</div><h1>Insights &amp; Cron</h1></div></div>
+                   <div class="panel">
+                       <div class="panel-head"><strong>Recent Workspace Activity ({WS-TOTAL} Total Tasks)</strong></div>
+                       <div class="stack">
+                           {WS-ACTS.map((a) => (
+                               <div class="row-item"><strong>{a.actor_name}</strong><span>{a.summary}</span><span class="pill pill-subtle">{a.action}</span></div>
+                           ))}
+                       </div>
+                   </div>
+                   <SizeCheck />
+               </div>
+           ).
+       END PROGRAM Insights.

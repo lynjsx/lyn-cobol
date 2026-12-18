@@ -1,0 +1,72 @@
+#ifndef LYN_HTTP_H
+#define LYN_HTTP_H
+
+#include "lyn_eval.h"
+#include <stdbool.h>
+#include <stddef.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct {
+    int     status;
+    char   *ctype;
+    LynVal *headers;     /* key -> val */
+    LynVal *set_cookies; /* array of Set-Cookie strings */
+    char   *body;
+    size_t  body_len;
+    int     stream;          /* LYN_STREAM_*: an event stream instead of a body */
+    char   *stream_channels; /* comma separated, already authorized */
+    int64_t stream_since;
+} LynHttpResponse;
+
+enum { LYN_STREAM_NONE = 0, LYN_STREAM_LIVE, LYN_STREAM_HMR };
+
+void lyn_http_resp_init(LynHttpResponse *r);
+void lyn_http_resp_free(LynHttpResponse *r);
+void lyn_http_resp_set_body(LynHttpResponse *r, int status, const char *ctype, const void *body, size_t len);
+void lyn_http_resp_set_json(LynHttpResponse *r, int status, const LynVal *val);
+
+/* In-process full HTTP dispatcher (used by TCP server AND direct tests) */
+void lyn_http_handle(LynApp *app, LynVal *req, LynHttpResponse *resp);
+
+/* Route pattern matcher: supports /a/:id and /a/[slug] */
+bool lyn_route_match(const char *pattern, const char *path, LynVal *params_out);
+
+/* Multipart parser (H-06: max 50 MB / 1000 parts) */
+LynVal *lyn_parse_multipart(const char *content_type, const char *body, size_t body_len,
+                            char *err_buf, size_t err_cap);
+
+/* Request header by name, any case; NULL when it isn't there */
+const char *lyn_http_header(const LynVal *headers, const char *name);
+
+/* Was this sent on behalf of another site? (Sec-Fetch-Site, Origin against Host) */
+bool lyn_http_is_cross_site(const LynVal *req);
+
+/* May this request use the development tools? *why says why not */
+bool lyn_http_dev_allowed(const LynApp *app, const LynVal *req, const char **why);
+
+/* Event streams: what is new since *since, as "data: ..." lines; false ends the stream */
+bool lyn_http_stream_next(LynApp *app, const LynHttpResponse *resp, int64_t *since, LynBuf *out);
+bool lyn_http_stream_allowed(LynApp *app, LynVal *req, const char *channels);
+
+/* HTTP/1.1 server (lyn_server.c) */
+typedef struct LynServer LynServer;
+
+/* A listening socket, or -1 with the reason in err */
+int        lyn_server_listen(const char *host, int port, int *actual_port_out, char *err, size_t err_cap);
+LynServer *lyn_server_start_fd(LynApp *app, int listen_fd);
+LynServer *lyn_server_start(LynApp *app, const char *host, int port, int *actual_port_out);
+void       lyn_server_wait(LynServer *srv);
+void       lyn_server_stop(LynServer *srv);
+
+/* Forward hooks implemented in lyn_admin.c and lyn_studio.c */
+bool lyn_admin_handle(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp);
+bool lyn_studio_handle(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* LYN_HTTP_H */

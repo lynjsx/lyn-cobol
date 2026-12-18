@@ -1,0 +1,8 @@
+*> @Namespace("Roster.Pages")
+*> ShiftGrid 404 Page
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. NotFound.
+       PROCEDURE DIVISION.
+           CALL "LYN-PAGE-TITLE" USING "Not Found — ShiftGrid"
+           RETURN (<div class="page"><h1>404 — Not Found</h1><a href="/" class="btn btn-primary">Back to Roster</a></div>).
+       END PROGRAM NotFound.

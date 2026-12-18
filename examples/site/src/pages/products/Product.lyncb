@@ -1,0 +1,49 @@
+*> @Namespace("Site.Pages.Products")
+*> @Use("Site.Catalog")
+*> @Route("/products/{sku}")
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. Product.
+
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-SKU             PIC X(64)  VALUE SPACES.
+       01 WS-NAME            PIC X(64)  VALUE SPACES.
+       01 WS-ABOUT           PIC X(128) VALUE SPACES.
+       01 WS-PRICE-CENTS     BINARY-DOUBLE VALUE 0.
+       01 WS-PRICE-FMT       PIC X(32)  VALUE SPACES.
+       01 WS-PRICE-DISP      PIC X(36)  VALUE SPACES.
+       01 WS-FOUND           BINARY-LONG VALUE 0.
+       01 WS-QTY             PIC 9(4)   VALUE 1 IS STATE.
+       01 WS-CART            PIC X(1024) VALUE "{}" IS CONTEXT "cart".
+
+       PROCEDURE DIVISION.
+       RENDER-COMPONENT.
+           CALL "LYN-PROP-GET" USING "sku" WS-SKU
+           IF FUNCTION TRIM(WS-SKU) = "tea"
+               CALL "LYN-PAGE-REDIRECT" USING "/products/green-tea"
+               GOBACK
+           END-IF
+           CALL "CATALOG-FIND" USING WS-SKU WS-NAME WS-ABOUT WS-PRICE-CENTS WS-FOUND
+           IF WS-FOUND = 0
+               CALL "LYN-PAGE-NOT-FOUND"
+               GOBACK
+           END-IF
+           CALL "LYN-FMT-MONEY" USING WS-PRICE-CENTS WS-PRICE-FMT
+           STRING "$" FUNCTION TRIM(WS-PRICE-FMT) DELIMITED BY SIZE INTO WS-PRICE-DISP
+           CALL "LYN-PAGE-TITLE" USING WS-NAME
+           RETURN (
+               <article>
+                   <h1>{WS-NAME}</h1>
+                   <p>{WS-ABOUT}</p>
+                   <p>
+                       <button onClick={IF WS-QTY > 1 SUBTRACT 1 FROM WS-QTY END-IF}>-</button>
+                       {WS-QTY}
+                       <button onClick={ADD 1 TO WS-QTY}>+</button>
+                       {" "}{WS-PRICE-DISP} each{" "}
+                       <button class="add" onClick={COMPUTE WS-CART[WS-SKU] = (WS-CART[WS-SKU] ?? 0) + WS-QTY}>Add to cart</button>
+                   </p>
+                   <p class="in-cart">{(WS-CART[WS-SKU] ?? 0) > 0 ? (WS-CART[WS-SKU] & " in your cart") : ""}</p>
+                   <p><a href="/products">Back to products</a></p>
+               </article>
+           ).
+       END PROGRAM Product.

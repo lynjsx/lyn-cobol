@@ -1,0 +1,48 @@
+*> @Namespace("App.Components")
+*> The buttons and the total work in the browser; the order goes to the server program ORDER-TICKETS.
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. Tickets.
+
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-QTY             PIC 9(4)   VALUE 2 IS STATE.
+       01 WS-PRICE           PIC 9(4)   VALUE 25.
+       01 WS-ANSWER          PIC X(80)  VALUE SPACES IS STATE.
+
+       PROCEDURE DIVISION.
+       RENDER-COMPONENT.
+           RETURN (
+               <div>
+                   <button type="button" disabled={WS-QTY = 0} onClick={SUBTRACT 1 FROM WS-QTY}>-</button>
+                   {" "}{WS-QTY} tickets{" "}
+                   <button type="button" onClick={ADD 1 TO WS-QTY}>+</button>
+                   <p>Total: ${WS-QTY * WS-PRICE}</p>
+                   <button type="button" onClick={CALL "ORDER-TICKETS" USING WS-QTY GIVING WS-ANSWER}>Order</button>
+                   {WS-ANSWER != "" ? <p>{WS-ANSWER}</p> : null}
+               </div>
+           ).
+       END PROGRAM Tickets.
+
+*> Everybody may call this function. Auth instead of Public is for signed-in users, Permission for some of them.
+*> @Public
+*> @Params(quantity: int)
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. ORDER-TICKETS.
+
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-QTY             BINARY-LONG VALUE 0.
+       01 WS-QTY-TEXT        PIC Z(8)9.
+       01 WS-ANSWER          PIC X(80)  VALUE SPACES.
+
+       PROCEDURE DIVISION.
+           CALL "LYN-RPC-ARG-INT" USING 1 WS-QTY
+           IF WS-QTY < 1 OR WS-QTY > 20
+               MOVE "Order between 1 and 20 tickets." TO WS-ANSWER
+           ELSE
+               MOVE WS-QTY TO WS-QTY-TEXT
+               STRING "Ordered: " FUNCTION TRIM(WS-QTY-TEXT) " tickets" DELIMITED BY SIZE INTO WS-ANSWER
+           END-IF
+           CALL "LYN-RPC-RETURN-TEXT" USING WS-ANSWER
+           GOBACK.
+       END PROGRAM ORDER-TICKETS.

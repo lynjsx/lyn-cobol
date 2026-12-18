@@ -1,0 +1,170 @@
+# Lyn COBOL (.lyncb)
+
+> Free-format GnuCOBOL 3.2 with JSX in RETURN ( ... )., compiled to machine code on the server and, for state and
+> events, to JavaScript in the browser.
+
+Check every change with `lyncb check <dir>`: it reports unknown fields, calls, components and annotations.
+
+## A component and a server function
+
+```cobol
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. Tickets.
+
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-QTY             PIC 9(4)   VALUE 2 IS STATE.
+       01 WS-PRICE           PIC 9(4)   VALUE 25.
+       01 WS-ANSWER          PIC X(80)  VALUE SPACES IS STATE.
+
+       PROCEDURE DIVISION.
+           RETURN (
+               <section>
+                   <button disabled={WS-QTY = 0} onClick={SUBTRACT 1 FROM WS-QTY}>-</button>
+                   {" "}{WS-QTY}{" "}
+                   <button onClick={ADD 1 TO WS-QTY}>+</button>
+                   <p>Total: ${WS-QTY * WS-PRICE}</p>
+                   <button onClick={CALL "orderTickets" USING WS-QTY GIVING WS-ANSWER}>Order</button>
+                   <p>{WS-ANSWER}</p>
+               </section>
+           ).
+       END PROGRAM Tickets.
+
+*> @Public
+*> @Params(quantity: int)
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. orderTickets.
+
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-QTY             BINARY-LONG VALUE 0.
+
+       PROCEDURE DIVISION.
+           CALL "LYN-RPC-ARG-INT" USING 1 WS-QTY
+           IF WS-QTY < 1 OR WS-QTY > 20
+               CALL "LYN-RPC-THROW" USING "Order between 1 and 20 tickets"
+           ELSE
+               CALL "LYN-RPC-RETURN-TEXT" USING "Ordered"
+           END-IF
+           GOBACK.
+       END PROGRAM orderTickets.
+```
+
+## Files
+
+src/pages/Index.lyncb is /, src/pages/About.lyncb is /about, Layout.lyncb goes around pages ({children}),
+NotFound.lyncb is the 404 page. Other .lyncb files in src/ hold components and programs. Compile errors follow from
+anything outside this list; there is no other configuration than lyn.json and .env.
+
+## Annotations: in a *> comment of their own, above the program
+
+- File, above the first program: @Namespace("Shop.Pages") @Use("Shop.Components.Tickets")
+- Pages: @Route("/products/{sku}") @NoLayout
+- Guards: @Public @Auth @Auth("admin") @Permission("loans.approve") @RateLimit(10, 60)
+- Functions: @Rpc(name) @Params(id: int, name: string) with int, float, string, bool, array, object
+- Other programs: @Endpoint(GET, "/api/x") @Init @Job("type") @Scheduled("30 8 * * 1-5") @Service
+  @Admin(label="Members", renderer="table", group="People")
+
+## Fields
+
+IS STATE, IS CONTEXT "cart", IS LIVE "channel", IS JSON, at the end of the field's line.
+
+## Events
+
+onClick={ADD 1 TO WS-N}. Also MOVE, SUBTRACT, COMPUTE, IF ... END-IF, EVALUATE, PERFORM paragraph, TOGGLE WS-X,
+EVENT-VALUE, EVENT-ERROR, PREVENT-DEFAULT, NAVIGATE "/x", RELOAD,
+CALL "fn" USING a b GIVING WS-X ON EXCEPTION ... NOT ON EXCEPTION ... END-CALL.
+
+## Calls
+
+CALL "NAME" USING values in this order. text: a string or PIC X field. text-out: a PIC X field. int: a number or
+BINARY-LONG. long: BINARY-DOUBLE. int-out: BINARY-LONG. long-out: BINARY-DOUBLE. json-inout: a PIC X field with JSON.
+DEC calls give hundredths. SQL takes ? and a JSON list of values.
+
+- `LYN-PROP-GET` text text-out
+- `LYN-PROP-INT` text int-out
+- `LYN-QUERY-GET` text text-out
+- `LYN-QUERY-INT` text int-out
+- `LYN-QUERY-DEC` text long-out
+- `LYN-PARAM-GET` text text-out
+- `LYN-PARAM-INT` text int-out
+- `LYN-BODY-GET` text text-out
+- `LYN-RPC-ARG-STR` int text-out
+- `LYN-RPC-ARG-INT` int int-out
+- `LYN-RPC-ARG-DEC` int long-out
+- `LYN-RPC-RETURN-JSON` text
+- `LYN-RPC-RETURN-TEXT` text
+- `LYN-RPC-THROW` text
+- `LYN-PAGE-TITLE` text
+- `LYN-PAGE-STYLESHEET` text
+- `LYN-PAGE-HEAD` text
+- `LYN-PAGE-PATH` text-out
+- `LYN-PAGE-REDIRECT` text
+- `LYN-PAGE-NOT-FOUND`
+- `LYN-RES-JSON` text
+- `LYN-RES-JSON-STATUS` int text
+- `LYN-RES-CSV` text text
+- `LYN-RES-TEXT` int text
+- `LYN-DB-EXEC-SCRIPT` text
+- `LYN-DB-EXEC` text text
+- `LYN-DB-QUERY` text text text-out
+- `LYN-DB-ONE` text text text-out
+- `LYN-DB-SCALAR-INT` text text long-out
+- `LYN-DB-LAST-ID` long-out
+- `LYN-AUTH-USER` text-out int-out
+- `LYN-AUTH-LOGIN` text
+- `LYN-AUTH-LOGOUT`
+- `LYN-AUTH-END-SESSIONS` text
+- `LYN-AUTH-CAN` text int-out
+- `LYN-AUTH-NEEDS-REHASH` text int-out
+- `LYN-AUTH-HASH` text text-out
+- `LYN-AUTH-VERIFY` text text int-out
+- `LYN-AUTH-DUMMY-VERIFY` text
+- `LYN-SESSION-GET` text text-out
+- `LYN-SESSION-SET` text text
+- `LYN-SESSION-DEL` text
+- `LYN-PERM-DEFINE-ROLE` text text
+- `LYN-PERM-GRANT-ROLE` text text
+- `LYN-PERM-ASSIGN` text text
+- `LYN-LIVE-ALLOW` text text
+- `LYN-LIVE-EMIT` text text
+- `LYN-QUEUE-PUSH` text text long-out
+- `LYN-QUEUE-STATS` text-out
+- `LYN-QUEUE-LIST` text-out
+- `LYN-JOB-PROGRESS` int text
+- `LYN-JOB-ID` long-out
+- `LYN-STORAGE-PUT` text text
+- `LYN-STORAGE-GET` text text-out int-out
+- `LYN-STORAGE-URL` text int text-out
+- `LYN-MAIL-SEND` text text text int-out
+- `LYN-CACHE-GET` text text-out
+- `LYN-CACHE-SET` text text int
+- `LYN-VALIDATE` text text text-out
+- `LYN-DATE-TODAY` text-out
+- `LYN-DATE-MONDAY` text-out
+- `LYN-DATE-ADD-DAYS` text int text-out
+- `LYN-DATE-NOW` long-out
+- `LYN-JSON-FIELD` text text text-out
+- `LYN-JSON-INT` text text long-out
+- `LYN-JSON-ARR1` text text-out
+- `LYN-JSON-ARR2` text text text-out
+- `LYN-JSON-ADD` json-inout text
+- `LYN-JSON-ADD-JSON` json-inout text
+- `LYN-JSON-ADD-INT` json-inout long
+- `LYN-JSON-SET` json-inout text text
+- `LYN-JSON-SET-TEXT` json-inout text text
+- `LYN-JSON-SET-INT` json-inout text long
+- `LYN-CSV-FROM-QUERY` text text text-out
+- `LYN-AMORT-JSON` int long int int int int text-out
+- `LYN-ROSTER-PAYROLL` text-out
+- `LYN-COBOL-VERSION` text64-out
+- `LYN-FMT-MONEY` long text32-out
+
+Lower-level programs, see cobol/: LYN-HTML-ESCAPE-CHK, LYN-AMORT-CALC, LYN-PAYROLL-CALC, LYN-CHECK-CRLF, LYN-CHECK-REDIRECT, LYN-CHECK-DOTFILE
+
+## Rules
+
+- Values go into SQL through ? and LYN-JSON-ADD, never through STRING.
+- Every function checks whether this person may touch this row; permission="..." on a tag only hides it.
+- Not inside markup: FUNCTION LENGTH, MAX, MOD, INTEGER, REVERSE. Use .length, Math.max, % or a paragraph.
+- COBOL source lines stay under 512 characters.

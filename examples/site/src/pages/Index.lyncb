@@ -1,0 +1,23 @@
+*> @Namespace("Site.Pages")
+*> Home page: /
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. Index.
+
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-QUERY           PIC X(128) VALUE SPACES IS STATE.
+
+       PROCEDURE DIVISION.
+       RENDER-COMPONENT.
+           CALL "LYN-PAGE-TITLE" USING "Tea shop"
+           RETURN (
+               <section>
+                   <h1>Welcome</h1>
+                   <p>Tea, and things to make it in.</p>
+                   <input value={WS-QUERY}
+                          onInput={MOVE EVENT-VALUE TO WS-QUERY}
+                          placeholder="Search products" />
+                   <button onClick={NAVIGATE "/products?q=" & encodeURIComponent(WS-QUERY)}>Search</button>
+               </section>
+           ).
+       END PROGRAM Index.

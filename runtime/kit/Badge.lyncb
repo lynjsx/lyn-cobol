@@ -1,0 +1,16 @@
+*> @Namespace("App.Components")
+*> A small label for a status: <Badge text="Paid" tone="success" /> (tone: success, warning, danger or info)
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. Badge.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-TEXT            PIC X(64)  VALUE SPACES.
+       01 WS-TONE            PIC X(16)  VALUE "info".
+       PROCEDURE DIVISION.
+       RENDER-COMPONENT.
+           CALL "LYN-PROP-GET" USING "text" WS-TEXT
+           CALL "LYN-PROP-GET" USING "tone" WS-TONE
+           RETURN (
+               <span class={"badge badge-" & WS-TONE}>{WS-TEXT}</span>
+           ).
+       END PROGRAM Badge.

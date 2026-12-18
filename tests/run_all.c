@@ -1,0 +1,785 @@
+#define _POSIX_C_SOURCE 200809L
+#include "lyn_val.h"
+#include "lyn_cobol_abi.h"
+#include "lyn_crypto.h"
+#include "lyn_html.h"
+#include "lyn_db.h"
+#include "lyn_auth.h"
+#include "lyn_batteries.h"
+#include "lyn_compiler.h"
+#include "lyn_eval.h"
+#include "lyn_http.h"
+#include "lyn_lsp.h"
+#include "lyn_project.h"
+#include "lyn_worker.h"
+
+#include <libcob.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+/* The demos run in a copy, so a server that uses examples/ meanwhile keeps its database */
+#define DEMOS "build/tmp/demos"
+
+static int g_pass = 0;
+static int g_fail = 0;
+
+#define CHECK(cond, msg) do { \
+    if (cond) { g_pass++; } \
+    else { g_fail++; fprintf(stderr, "  [FAIL] %s:%d: %s\n", __FILE__, __LINE__, msg); } \
+} while (0)
+
+static LynVal *mk_req(const char *method, const char *path, const char *qs, const char *body,
+                      const char *ctype, const char *cookie_hdr, const char *ip) {
+    LynVal *req = lyn_obj();
+    lyn_obj_set_str(req, "method", method);
+    lyn_obj_set_str(req, "path", path);
+    lyn_obj_set(req, "query", lyn_parse_query(qs ? qs : ""));
+    lyn_obj_set(req, "params", lyn_obj());
+    LynVal *hdrs = lyn_obj();
+    lyn_obj_set_str(hdrs, "Host", "127.0.0.1:8080");
+    if (ctype) lyn_obj_set_str(hdrs, "Content-Type", ctype);
+    lyn_obj_set(req, "headers", hdrs);
+    lyn_obj_set(req, "cookies", lyn_parse_cookies(cookie_hdr ? cookie_hdr : ""));
+    lyn_obj_set_str(req, "raw_body", body ? body : "");
+    lyn_obj_set_str(req, "ip", ip ? ip : "127.0.0.1");
+    if (ctype && strstr(ctype, "application/json") && body && *body) {
+        LynVal *jb = lyn_json_parse(body, NULL, 0);
+        lyn_obj_set(req, "body", jb ? jb : lyn_obj());
+    } else {
+        lyn_obj_set(req, "body", lyn_obj());
+    }
+    return req;
+}
+
+static LynVal *mk_rpc(const char *fn, const char *args, const char *cookie) {
+    char body[1024];
+    snprintf(body, sizeof(body), "{\"fn\":\"%s\",\"args\":%s}", fn, args);
+    LynVal *q = mk_req("POST", "/_lyn/rpc", NULL, body, "application/json", cookie, "127.0.0.1");
+    lyn_obj_set_str(lyn_obj_get(q, "headers"), "X-Lyn-Rpc", "1");
+    return q;
+}
+
+static char *extract_session_cookie(const LynHttpResponse *resp) {
+    for (size_t i = 0; i < lyn_arr_len(resp->set_cookies); i++) {
+        const char *sc = lyn_as_str(lyn_arr_get(resp->set_cookies, i), "");
+        const char *semi = strchr(sc, ';');
+        if (semi) return lyn_strndup(sc, (size_t)(semi - sc));
+        return lyn_strdup(sc);
+    }
+    return lyn_strdup("");
+}
+
+static char *sign_in(LynApp *app, const char *fn, const char *email, const char *password) {
+    char args[256];
+    snprintf(args, sizeof(args), "[\"%s\",\"%s\"]", email, password);
+    LynVal *q = mk_rpc(fn, args, NULL);
+    LynHttpResponse r;
+    lyn_http_handle(app, q, &r);
+    char *cookie = extract_session_cookie(&r);
+    lyn_http_resp_free(&r);
+    lyn_free(q);
+    return cookie;
+}
+
+/* =========================================================================
+ * 1. Real GnuCOBOL 3.2 Subprograms
+ * ========================================================================= */
+static void test_cobol_subprograms(void) {
+    printf("[1] Real GnuCOBOL 3.2 Subprograms (COMP-3 Finance & Security)...\n");
+    char ver[80];
+    lyn_cob_version(ver, sizeof(ver));
+    CHECK(strstr(ver, "lyn-cobol") != NULL && strstr(ver, "GnuCOBOL") != NULL, "LYN-COBOL-VERSION");
+
+    char m1[40], m2[40];
+    lyn_cob_fmt_money(1200, m1, sizeof(m1));
+    lyn_cob_fmt_money(3000000, m2, sizeof(m2));
+    CHECK(strcmp(m1, "12.00") == 0, "LYN-FMT-MONEY 1200 -> 12.00");
+    CHECK(strcmp(m2, "30,000.00") == 0, "LYN-FMT-MONEY 3000000 -> 30,000.00");
+
+    CHECK(lyn_cob_html_needs_escape("hello world", 11) == 0, "HTML escape fast-path clean");
+    CHECK(lyn_cob_html_needs_escape("<script>", 8) == 1, "HTML escape fast-path detects <");
+
+    /* Real COBOL COMP-3 Flat Loan Amortization: 15,000 @ 6% flat, 6 mos, 1% fee */
+    LynAmortResult af;
+    lyn_cob_amort_calc(15000.0, 6.0, 6, 1.0, 1, &af);
+    CHECK(fabs(af.processing_fee - 150.0) < 0.01, "COBOL COMP-3 flat fee = 150.00");
+    CHECK(fabs(af.net_proceeds - 14850.0) < 0.01, "COBOL COMP-3 flat net = 14850.00");
+    CHECK(fabs(af.total_interest - 450.0) < 0.01, "COBOL COMP-3 flat interest = 450.00");
+    CHECK(fabs(af.monthly_payment - 2575.0) < 0.01, "COBOL COMP-3 flat monthly = 2575.00");
+    CHECK(fabs(af.total_payable - 15450.0) < 0.01, "COBOL COMP-3 flat total = 15450.00");
+
+    /* Real COBOL COMP-3 Diminishing Loan Amortization: 30,000 @ 12% p.a., 6 mos, 2% fee */
+    LynAmortResult ad;
+    lyn_cob_amort_calc(30000.0, 12.0, 6, 2.0, 0, &ad);
+    CHECK(fabs(ad.processing_fee - 600.0) < 0.01, "COBOL COMP-3 dim fee = 600.00");
+    CHECK(fabs(ad.net_proceeds - 29400.0) < 0.01, "COBOL COMP-3 dim net = 29400.00");
+    CHECK(fabs(ad.monthly_payment - 5176.45) < 0.05, "COBOL COMP-3 dim monthly ~ 5176.45");
+
+    /* Real COBOL COMP-3 Payroll (44h @ $42/h, cap 40h -> 40*42=1680, 4*42*1.5=252, total=1932) */
+    LynPayrollResult pr;
+    lyn_cob_payroll_calc(44.0, 40.0, 42.0, &pr);
+    CHECK(fabs(pr.regular_pay - 1680.0) < 0.01, "COBOL COMP-3 payroll reg = 1680.00");
+    CHECK(fabs(pr.overtime_pay - 252.0) < 0.01, "COBOL COMP-3 payroll 1.5x OT = 252.00");
+    CHECK(fabs(pr.total_pay - 1932.0) < 0.01, "COBOL COMP-3 payroll total = 1932.00");
+
+    /* COBOL Security Validators (H-08, H-09, H-10) */
+    CHECK(lyn_cob_check_crlf("ok-header", 9) == 0, "LYN-CHECK-CRLF allows clean");
+    CHECK(lyn_cob_check_crlf("bad\r\nX-Inject: 1", 16) == 1, "LYN-CHECK-CRLF blocks CRLF");
+    CHECK(lyn_cob_check_redirect("/dashboard", 10, 0) == 1, "LYN-CHECK-REDIRECT allows local");
+    CHECK(lyn_cob_check_redirect("//evil.com", 10, 0) == 0, "LYN-CHECK-REDIRECT blocks //evil.com");
+    CHECK(lyn_cob_check_redirect("/\\evil.com", 10, 0) == 0, "LYN-CHECK-REDIRECT blocks /\\evil.com");
+    CHECK(lyn_cob_check_redirect("https://ok.com", 14, 0) == 0, "LYN-CHECK-REDIRECT blocks external by default");
+    CHECK(lyn_cob_check_redirect("https://ok.com", 14, 1) == 1, "LYN-CHECK-REDIRECT allows external when opted in");
+    CHECK(lyn_cob_check_dotfile(".env", 4) == 1, "LYN-CHECK-DOTFILE blocks .env");
+    CHECK(lyn_cob_check_dotfile("/.git/config", 12) == 1, "LYN-CHECK-DOTFILE blocks /.git/config");
+    CHECK(lyn_cob_check_dotfile("/.well-known/acme-challenge/tok", 30) == 0, "LYN-CHECK-DOTFILE allows /.well-known/");
+}
+
+/* =========================================================================
+ * 2. JSON Depth/Size (H-06) & Pure C11 Crypto (PBKDF2-600k + RFC 8032 Ed25519)
+ * ========================================================================= */
+static void test_json_and_crypto(void) {
+    printf("[2] JSON Depth-64 (H-06) & Pure C11 Crypto (PBKDF2-600k + RFC 8032 Ed25519)...\n");
+    /* Depth > 64 rejection */
+    char deep[200];
+    for (int i = 0; i < 70; i++) deep[i] = '[';
+    for (int i = 0; i < 70; i++) deep[70 + i] = ']';
+    deep[140] = '\0';
+    char jerr[128];
+    LynVal *dv = lyn_json_parse(deep, jerr, sizeof(jerr));
+    CHECK(dv == NULL && strstr(jerr, "depth") != NULL, "H-06 JSON rejects depth > 64");
+
+    /* HTML-safe JSON serialization */
+    LynVal *sv = lyn_str("</script><img&>");
+    char *sjs = lyn_json_stringify_safe(sv);
+    CHECK(strstr(sjs, "\\u003c") != NULL && strstr(sjs, "</script>") == NULL, "HTML-safe JSON escapes < > &");
+    free(sjs); lyn_free(sv);
+
+    /* SHA-256 NIST vector */
+    char sha[65];
+    lyn_sha256_hex((const uint8_t *)"abc", 3, sha);
+    CHECK(strcmp(sha, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") == 0, "SHA-256 NIST vector");
+
+    /* PBKDF2-HMAC-SHA256 600,000 iterations (H-15) */
+    char *ph = lyn_password_hash_iters("super-secret-pass", LYN_PBKDF2_DEFAULT_ITERS);
+    CHECK(strstr(ph, "$lyn-pbkdf2-sha256$600000$") == ph, "H-15 PBKDF2 defaults to 600,000 iterations");
+    CHECK(lyn_password_verify("super-secret-pass", ph), "PBKDF2-600k verifies correct password");
+    CHECK(!lyn_password_verify("wrong-password", ph), "PBKDF2-600k rejects wrong password");
+    free(ph);
+
+    /* RFC 8032 Ed25519 Test Vector #1 (empty message) */
+    uint8_t seed[32], pk[32], sk[64], sig[64];
+    size_t sl = 0;
+    lyn_hex_decode("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60", seed, 32, &sl);
+    lyn_ed25519_keypair_from_seed(seed, pk, sk);
+    char *pk_hex = lyn_hex_encode(pk, 32);
+    CHECK(strcmp(pk_hex, "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a") == 0,
+          "RFC 8032 Ed25519 Test Vector #1 public key");
+    free(pk_hex);
+
+    lyn_ed25519_sign((const uint8_t *)"", 0, sk, sig);
+    char *sig_hex = lyn_hex_encode(sig, 64);
+    CHECK(strcmp(sig_hex,
+        "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155"
+        "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b") == 0,
+        "RFC 8032 Ed25519 Test Vector #1 signature");
+    free(sig_hex);
+    CHECK(lyn_ed25519_verify((const uint8_t *)"", 0, pk, sig), "Ed25519 verifies valid signature");
+    sig[0] ^= 0x01;
+    CHECK(!lyn_ed25519_verify((const uint8_t *)"", 0, pk, sig), "Ed25519 rejects tampered signature");
+}
+
+/* =========================================================================
+ * 3. HTML, DB, Migrations, Model (H-27), Auth (H-05/H-17/H-18) & RBAC (H-13)
+ * ========================================================================= */
+static void test_db_auth_rbac(void) {
+    printf("[3] HTML (H-02), SQLite3/Model (H-27), Auth/PKCE (H-05/17/18) & RBAC (H-13)...\n");
+    CHECK(!lyn_url_is_safe("javascript:alert(1)"), "H-02 blocks javascript:");
+    CHECK(!lyn_url_is_safe("  JaVa\tScRiPt:alert(1)"), "H-02 blocks obfuscated javascript:");
+    CHECK(!lyn_url_is_safe("data:text/html,<script>alert(1)</script>"), "H-02 blocks data:text/html");
+    CHECK(lyn_url_is_safe("data:image/png;base64,iVBOR"), "H-02 allows safe data:image/png");
+
+    /* H-22 Context policy */
+    LynContext ctx; lyn_ctx_init(&ctx);
+    lyn_ctx_set(&ctx, "theme", lyn_str("dark"), LYN_CTX_SAFE);
+    lyn_ctx_set(&ctx, "role", lyn_str("admin"), LYN_CTX_SESSION);
+    CHECK(lyn_ctx_client_writable(&ctx, "theme"), "H-22 SAFE context writable");
+    CHECK(!lyn_ctx_client_writable(&ctx, "role"), "H-22 SESSION context non-writable by client");
+    lyn_ctx_free(&ctx);
+
+    /* SQLite3 + Migrator + Fail-Closed Model (H-27) */
+    LynDb *db = lyn_db_open(":memory:");
+    CHECK(db != NULL, "SQLite3 :memory: opens");
+    const LynMigration migs[] = {
+        {"001_items", "CREATE TABLE items (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, is_admin INTEGER DEFAULT 0);", "DROP TABLE items;"}
+    };
+    CHECK(lyn_migrator_run(db, migs, 1) == 1, "Migrator applies 001_items");
+    CHECK(lyn_migrator_run(db, migs, 1) == 0, "Migrator idempotent on second run");
+
+    LynModelSchema closed_schema = { "items", "id", NULL, NULL };
+    LynVal *a1 = lyn_obj(); lyn_obj_set_str(a1, "name", "x"); lyn_obj_set_int(a1, "is_admin", 1);
+    CHECK(lyn_model_create(db, &closed_schema, a1) == -1, "H-27 fail-closed model rejects mass assignment by default");
+
+    const char *fill[] = { "name", NULL };
+    LynModelSchema safe_schema = { "items", "id", fill, NULL };
+    int64_t mid = lyn_model_create(db, &safe_schema, a1);
+    CHECK(mid > 0, "Model with fillable creates row");
+    LynVal *fetched = lyn_model_find(db, &safe_schema, mid);
+    CHECK(lyn_obj_get_int(fetched, "is_admin", -1) == 0, "H-27 strips non-fillable is_admin");
+    lyn_free(fetched); lyn_free(a1);
+
+    /* H-05 Production APP_KEY enforcement */
+    setenv("APP_ENV", "production", 1);
+    setenv("APP_KEY", "short", 1);
+    LynEnv penv; lyn_env_init(&penv, "build/tmp");
+    char kerr[128];
+    CHECK(!lyn_env_validate_app_key(&penv, kerr, sizeof(kerr)), "H-05 rejects <32B APP_KEY in prod");
+    lyn_env_free(&penv);
+    unsetenv("APP_ENV"); unsetenv("APP_KEY");
+
+    /* H-17 Signed tokens with typ/aud + FileTokenRevocations */
+    LynVal *cl = lyn_obj(); lyn_obj_set_str(cl, "sub", "u42");
+    char *tok = lyn_token_sign("secret-key-at-least-32-bytes-long!!", "access", "api.lyn", cl, 600);
+    char terr[128];
+    LynVal *okc = lyn_token_verify("secret-key-at-least-32-bytes-long!!", tok, "access", "api.lyn", NULL, terr, sizeof(terr));
+    CHECK(okc != NULL && strcmp(lyn_obj_get_str(okc, "sub", ""), "u42") == 0, "Token verifies with matching typ/aud");
+    CHECK(lyn_token_verify("secret-key-at-least-32-bytes-long!!", tok, "refresh", "api.lyn", NULL, terr, sizeof(terr)) == NULL, "H-17 rejects wrong typ");
+    CHECK(lyn_token_verify("secret-key-at-least-32-bytes-long!!", tok, "access", "other", NULL, terr, sizeof(terr)) == NULL, "H-17 rejects wrong aud");
+    const char *rev_file = "build/tmp/test_rev.json";
+    unlink(rev_file);
+    lyn_token_revoke(rev_file, lyn_obj_get_str(okc, "jti", ""), 0);
+    CHECK(lyn_token_verify("secret-key-at-least-32-bytes-long!!", tok, "access", "api.lyn", rev_file, terr, sizeof(terr)) == NULL, "H-17 rejects revoked token");
+    unlink(rev_file);
+    lyn_free(okc); lyn_free(cl); free(tok);
+
+    /* H-18 OAuth 2.0 PKCE S256 */
+    LynPkce pkce; lyn_pkce_generate(&pkce);
+    CHECK(lyn_pkce_verify_s256(pkce.verifier, pkce.challenge), "H-18 PKCE S256 verifies valid pair");
+    CHECK(!lyn_pkce_verify_s256("wrong-verifier-value-that-is-over-43-characters-long", pkce.challenge), "H-18 PKCE S256 rejects wrong verifier");
+    lyn_pkce_free(&pkce);
+
+    /* H-13 Granular RBAC (7-table SQLite, wildcards, OR, deny precedence, Inspector) */
+    LynPermissions *perms = lyn_perms_create(db);
+    lyn_perms_define_role(perms, "editor", "Can manage tasks");
+    lyn_perms_grant_role(perms, "editor", "tasks.*");
+    lyn_perms_assign_user_role(perms, "u1", "editor");
+    lyn_perms_deny_user(perms, "u1", "tasks.delete");
+    CHECK(lyn_perms_can(perms, "u1", "tasks.edit"), "RBAC wildcard tasks.* grants tasks.edit");
+    CHECK(!lyn_perms_can(perms, "u1", "tasks.delete"), "RBAC explicit deny overrides wildcard allow");
+    CHECK(lyn_perms_can(perms, "u1", "tasks.delete|tasks.create"), "RBAC OR syntax matches tasks.create");
+    LynVal *insp = lyn_perms_inspect(perms, "u1", "tasks.delete");
+    CHECK(!lyn_obj_get_bool(insp, "allowed", true) && strstr(lyn_obj_get_str(insp, "reason", ""), "DENY") != NULL,
+          "RBAC Effective Access Inspector reports DENY trace");
+    lyn_free(insp);
+    lyn_perms_free(perms);
+    lyn_db_close(db);
+}
+
+/* =========================================================================
+ * 4. Batteries (RateLimit H-07, Storage H-10/11, Mailer H-31, Queue/Live H-19, Mesh/SSRF H-32)
+ * ========================================================================= */
+static void test_batteries(void) {
+    printf("[4] Batteries (H-07/10/11/19/31/32: RL, Cache, Disk, Mailer, Live, Queue, Cron, Mesh)...\n");
+    /* H-07 Trusted Proxies */
+    char *ip1 = lyn_resolve_client_ip("203.0.113.5", "1.2.3.4", "10.0.0.1");
+    CHECK(strcmp(ip1, "203.0.113.5") == 0, "H-07 ignores XFF from untrusted peer");
+    char *ip2 = lyn_resolve_client_ip("10.0.0.1", "198.51.100.9, 10.0.0.1", "10.0.0.1");
+    CHECK(strcmp(ip2, "198.51.100.9") == 0, "H-07 honors XFF from trusted proxy");
+    free(ip1); free(ip2);
+
+    /* H-10 Storage symlink containment + H-11 Magic-byte MIME sniffing */
+    const char *droot = "build/tmp/disk_test";
+    LynDisk disk; lyn_disk_init(&disk, droot, "disk-sec");
+    CHECK(lyn_disk_put(&disk, "notes/hello.txt", "hi", 2), "LocalDisk put works");
+    CHECK(!lyn_disk_put(&disk, "../escape.txt", "x", 1), "H-10 blocks ../ traversal");
+    char sym[256]; snprintf(sym, sizeof(sym), "%s/evil_link", droot);
+    unlink(sym);
+    if (symlink("/etc", sym) == 0) {
+        CHECK(!lyn_disk_exists(&disk, "evil_link/hosts"), "H-10 blocks symlink escape out of disk root");
+        unlink(sym);
+    }
+    const char *svg_xss = "<svg onload=alert(1)>";
+    const char *m_svg = lyn_sniff_mime((const uint8_t *)svg_xss, strlen(svg_xss), "avatar.png");
+    CHECK(strcmp(m_svg, "image/svg+xml") == 0 && !lyn_mime_is_safe_upload(m_svg), "H-11 sniffs & blocks SVG disguised as .png");
+    const uint8_t png_hdr[8] = {0x89,'P','N','G','\r','\n',0x1a,'\n'};
+    CHECK(strcmp(lyn_sniff_mime(png_hdr, 8, "x.bin"), "image/png") == 0, "H-11 sniffs PNG magic bytes");
+    lyn_disk_delete(&disk, "notes/hello.txt");
+    lyn_disk_free(&disk);
+
+    /* H-31 Mailer CR/LF injection & RFC 5321 dot-stuffing */
+    char merr[128];
+    CHECK(lyn_smtp_format_message("a@b.com", "c@d.com\r\nBcc: evil@x.com", "hi", "body", false, merr, sizeof(merr)) == NULL,
+          "H-31 Mailer rejects CR/LF header injection");
+    char *msg = lyn_smtp_format_message("a@b.com", "c@d.com", "hi", "line1\n.hidden\nline3", false, merr, sizeof(merr));
+    CHECK(msg != NULL && strstr(msg, "\r\n..hidden\r\n") != NULL, "H-31 Mailer RFC 5321 dot-stuffs leading '.'");
+    free(msg);
+
+    /* H-19 Live deny-by-default & Queue owner jobGuard */
+    LynLive live; lyn_live_init(&live);
+    CHECK(!lyn_live_authorize(&live, "secret", "u1", "member"), "H-19 Live denies undeclared channel by default");
+    lyn_live_allow_channel(&live, "board:*", "auth");
+    CHECK(!lyn_live_authorize(&live, "board:1", "", ""), "H-19 auth channel denies anonymous");
+    CHECK(lyn_live_authorize(&live, "board:1", "u1", "member"), "H-19 auth channel allows authenticated user");
+
+    LynQueue q; lyn_queue_init(&q, NULL, &live);
+    int64_t jid = lyn_queue_push(&q, "export", NULL, 5, 0, "uniq-1", "owner-1", 2);
+    int64_t jid_dup = lyn_queue_push(&q, "export", NULL, 5, 0, "uniq-1", "owner-1", 2);
+    CHECK(jid == jid_dup, "Queue uniqueKey deduplicates");
+    CHECK(lyn_queue_get_job(&q, jid, "other-user", false) == NULL, "H-19 Queue owner jobGuard blocks other user");
+    LynVal *owned = lyn_queue_get_job(&q, jid, "owner-1", false);
+    CHECK(owned != NULL, "Queue owner jobGuard allows owner");
+    lyn_free(owned);
+    lyn_queue_free(&q);
+    lyn_live_free(&live);
+
+    /* Cron 5-field matcher */
+    struct tm t = {0}; t.tm_min = 30; t.tm_hour = 8; t.tm_mday = 15; t.tm_mon = 0; t.tm_wday = 3;
+    CHECK(lyn_cron_matches("30 8 * * 1-5", &t), "Cron matches weekday 08:30");
+    CHECK(!lyn_cron_matches("0 9 * * 1-5", &t), "Cron rejects non-matching hour");
+
+    /* ServiceAuth Ed25519 + Replay Cache + H-32 Outbound SSRF Blocker */
+    uint8_t pk[32], sk[64]; lyn_ed25519_keygen(pk, sk);
+    LynReplayCache rc; lyn_replay_init(&rc);
+    int64_t now = (int64_t)time(NULL);
+    char *esig = lyn_service_sign_ed25519(sk, "orders", "POST", "/rpc", "{}", now, "nonce-abc");
+    CHECK(lyn_service_verify_ed25519(pk, "orders", "POST", "/rpc", "{}", now, "nonce-abc", esig, &rc), "ServiceAuth Ed25519 verifies");
+    CHECK(!lyn_service_verify_ed25519(pk, "orders", "POST", "/rpc", "{}", now, "nonce-abc", esig, &rc), "ServiceAuth ReplayCache blocks replay");
+    free(esig); lyn_replay_free(&rc);
+
+    char serr[128];
+    CHECK(!lyn_outbound_url_allowed("http://169.254.169.254/latest/meta-data/", false, serr, sizeof(serr)), "H-32 blocks cloud metadata SSRF");
+    CHECK(!lyn_outbound_url_allowed("http://127.0.0.1:8080/admin", false, serr, sizeof(serr)), "H-32 blocks loopback SSRF");
+    CHECK(!lyn_outbound_url_allowed("file:///etc/passwd", false, serr, sizeof(serr)), "H-32 blocks file:// scheme");
+    CHECK(lyn_outbound_url_allowed("https://api.github.com/repos", false, serr, sizeof(serr)), "H-32 allows public https://");
+}
+
+/* =========================================================================
+ * 5. .lyncb Compiler (H-03, H-14 sendOnly, 0-byte static JS, GnuCOBOL syntax) & LSP
+ * ========================================================================= */
+static void test_compiler_and_lsp(void) {
+    printf("[5] .lyncb Compiler (Valid COBOL + JSX, H-03, H-14 sendOnly, 0-byte static JS, cobc) & LSP 3.17...\n");
+    LynCompileResult *r1 = lyn_compile_source(
+        "       IDENTIFICATION DIVISION.\n"
+        "       PROGRAM-ID. BAD1.\n"
+        "       PROCEDURE DIVISION.\n"
+        "           RETURN (<button onclick={ADD 1 TO WS-X}>x</button>).\n"
+        "       END PROGRAM BAD1.\n", "bad.lyncb");
+    CHECK(!r1->ok && strcmp(lyn_obj_get_str(lyn_arr_get(r1->errors, 0), "code", ""), "H-03") == 0, "H-03 rejects lowercase onclick");
+    lyn_compile_free(r1);
+
+    LynCompileResult *r2 = lyn_compile_source(
+        "       IDENTIFICATION DIVISION.\n"
+        "       PROGRAM-ID. BAD2.\n"
+        "       PROCEDURE DIVISION.\n"
+        "           RETURN (<iframe srcdoc=\"<b>x</b>\" />).\n"
+        "       END PROGRAM BAD2.\n", "bad2.lyncb");
+    CHECK(!r2->ok && strcmp(lyn_obj_get_str(lyn_arr_get(r2->errors, 0), "code", ""), "H-03") == 0, "H-03 rejects srcdoc");
+    lyn_compile_free(r2);
+
+    LynCompileResult *r3 = lyn_compile_source(
+        "       IDENTIFICATION DIVISION.\n"
+        "       PROGRAM-ID. BAD3.\n"
+        "       PROCEDURE DIVISION.\n"
+        "           RETURN (<div html={\"<b>x</b>\"}>child</div>).\n"
+        "       END PROGRAM BAD3.\n", "bad3.lyncb");
+    CHECK(!r3->ok && strcmp(lyn_obj_get_str(lyn_arr_get(r3->errors, 0), "code", ""), "H-03") == 0, "H-03 rejects html={} with children");
+    lyn_compile_free(r3);
+
+    /* User's exact approved COBOL + JSX TICKETS component */
+    LynCompileResult *rt = lyn_compile_source(
+        "       IDENTIFICATION DIVISION.\n"
+        "       PROGRAM-ID. TICKETS.\n"
+        "       DATA DIVISION.\n"
+        "       WORKING-STORAGE SECTION.\n"
+        "       01 WS-QTY        PIC 9(4) VALUE 2 IS STATE.\n"
+        "       01 WS-PRICE      PIC 9(4) VALUE 25.\n"
+        "       PROCEDURE DIVISION.\n"
+        "       RENDER-COMPONENT.\n"
+        "           RETURN (\n"
+        "               <section>\n"
+        "                   <button disabled={WS-QTY = 0}\n"
+        "                           onClick={SUBTRACT 1 FROM WS-QTY}>-</button>\n"
+        "                   <span>{WS-QTY}</span>\n"
+        "                   <button onClick={ADD 1 TO WS-QTY}>+</button>\n"
+        "                   <p>Total: ${WS-QTY * WS-PRICE}</p>\n"
+        "               </section>\n"
+        "           ).\n"
+        "       END PROGRAM TICKETS.\n", "Tickets.lyncb");
+    char cerr[512];
+    CHECK(rt->ok, "Approved COBOL + JSX TICKETS component compiles cleanly");
+    CHECK(rt->ok && strstr(rt->js_src, "$s.WS_QTY") != NULL && strstr(rt->js_src, "$p.WS_PRICE") != NULL,
+          "TICKETS emits fine-grained reactive JS with WS_QTY state & WS_PRICE prop");
+    CHECK(rt->ok && lyn_verify_cobol_syntax(rt->cobol_src, "build/tmp/lyncb_test", cerr, sizeof(cerr)),
+          "TICKETS transpiled .cob passes real GnuCOBOL cobc -fsyntax-only -free");
+    lyn_compile_free(rt);
+
+    /* Static COBOL component = 0 bytes JS! */
+    LynCompileResult *rs = lyn_compile_source(
+        "       IDENTIFICATION DIVISION.\n"
+        "       PROGRAM-ID. STATIC-PAGE.\n"
+        "       PROCEDURE DIVISION.\n"
+        "           RETURN (<p>Pure static COBOL SSR</p>).\n"
+        "       END PROGRAM STATIC-PAGE.\n", "Static.lyncb");
+    CHECK(rs->ok && strlen(rs->js_src) == 0, "Static COBOL component emits 0 bytes JS");
+    CHECK(rs->ok && lyn_verify_cobol_syntax(rs->cobol_src, "build/tmp/lyncb_test", cerr, sizeof(cerr)),
+          "Static .cob passes real GnuCOBOL cobc syntax check");
+    lyn_compile_free(rs);
+
+    /* H-14 Minimal state projection (sendOnly) */
+    LynCompileResult *rp = lyn_compile_source(
+        "       IDENTIFICATION DIVISION.\n"
+        "       PROGRAM-ID. PROJ.\n"
+        "       DATA DIVISION.\n"
+        "       WORKING-STORAGE SECTION.\n"
+        "       01 WS-PUB-PROP   PIC 9(4) VALUE 1.\n"
+        "       01 WS-SECRET     PIC X(32) VALUE \"sk_live_never_sent\".\n"
+        "       01 WS-COUNT      PIC 9(4) VALUE 0 IS STATE.\n"
+        "       01 WS-SRV-ONLY   PIC X(32) VALUE \"never_sent\" IS STATE.\n"
+        "       PROCEDURE DIVISION.\n"
+        "           RETURN (<button onClick={ADD 1 TO WS-COUNT}>{WS-COUNT} {WS-PUB-PROP}</button>).\n"
+        "       END PROGRAM PROJ.\n", "Proj.lyncb");
+    CHECK(rp->ok, "Reactive COBOL component compiles");
+    LynVal *comp = lyn_arr_get(lyn_obj_get(rp->ast, "components"), 0);
+    LynVal *ss = lyn_obj_get(comp, "send_state");
+    LynVal *sp = lyn_obj_get(comp, "send_props");
+    CHECK(lyn_arr_len(ss) == 1 && strcmp(lyn_as_str(lyn_arr_get(ss, 0), ""), "WS-COUNT") == 0, "H-14 projects ONLY used state WS-COUNT");
+    CHECK(lyn_arr_len(sp) == 1 && strcmp(lyn_as_str(lyn_arr_get(sp, 0), ""), "WS-PUB-PROP") == 0, "H-14 projects ONLY used prop WS-PUB-PROP");
+    lyn_compile_free(rp);
+
+    /* LSP 3.17 */
+    LynVal *init_req = lyn_json_parse("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}", NULL, 0);
+    LynVal *init_res = lyn_lsp_handle_message(init_req, NULL);
+    CHECK(init_res != NULL && strcmp(lyn_obj_get_str(lyn_obj_get(lyn_obj_get(init_res, "result"), "serverInfo"), "name", ""), "lyn-cobol-lsp") == 0, "LSP 3.17 initialize");
+    lyn_free(init_req); lyn_free(init_res);
+
+    LynVal *open_msg = lyn_json_parse("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///x.lyncb\",\"text\":\"IDENTIFICATION DIVISION.\\nPROGRAM-ID. A.\\nPROCEDURE DIVISION.\\nRETURN (<div onclick={ADD 1 TO WS-X}/>).\\nEND PROGRAM A.\"}}} ", NULL, 0);
+    LynVal *notif = NULL;
+    lyn_lsp_handle_message(open_msg, &notif);
+    CHECK(notif != NULL && lyn_arr_len(lyn_obj_get(lyn_obj_get(notif, "params"), "diagnostics")) >= 1, "LSP 3.17 publishes H-03 diagnostics");
+    lyn_free(open_msg); lyn_free(notif);
+}
+
+/* =========================================================================
+ * 6. All 4 Flagship phpeir Demo Apps Parity + Security + Studio + Admin
+ * ========================================================================= */
+static void test_demo_site(void) {
+    printf("[6] Demo 1: examples/site (Tea shop) 1:1 parity...\n");
+    LynVal *errs = NULL;
+    LynApp *app = lyn_app_load(DEMOS "/site", &errs);
+    CHECK(app != NULL, "examples/site loads cleanly");
+    lyn_free(errs);
+    if (!app) return;
+
+    LynHttpResponse r;
+    /* Versionless /_lyn/health + H-01 SecurityHeaders */
+    LynVal *q = mk_req("GET", "/_lyn/health", NULL, NULL, NULL, NULL, "127.0.0.1");
+    lyn_http_handle(app, q, &r);
+    CHECK(r.status == 200 && strcmp(r.body, "{\"ok\":true}") == 0, "H-04 versionless /_lyn/health");
+    CHECK(strcmp(lyn_obj_get_str(r.headers, "Cross-Origin-Opener-Policy", ""), "same-origin") == 0, "H-01 COOP security header");
+    lyn_http_resp_free(&r); lyn_free(q);
+
+    /* Home page */
+    q = mk_req("GET", "/", NULL, NULL, NULL, NULL, "127.0.0.1");
+    lyn_http_handle(app, q, &r);
+    CHECK(r.status == 200 && strstr(r.body, "<h1>Welcome</h1>") != NULL && strstr(r.body, "/site.css") != NULL, "site / renders Welcome & site.css");
+    lyn_http_resp_free(&r); lyn_free(q);
+
+    /* Static /about (About component emits 0 bytes JS!) */
+    CHECK(lyn_obj_has(app->components, "Site.Pages.About") && !lyn_obj_has(app->comp_js, "Site.Pages.About"), "site About component emits 0 bytes JS");
+    q = mk_req("GET", "/about", NULL, NULL, NULL, NULL, "127.0.0.1");
+    lyn_http_handle(app, q, &r);
+    CHECK(r.status == 200 && strstr(r.body, "About us") != NULL, "site /about renders");
+    lyn_http_resp_free(&r); lyn_free(q);
+
+    /* /products + COBOL money formatting + filter/sort */
+    q = mk_req("GET", "/products", "sort=price&q=tea", NULL, NULL, NULL, "127.0.0.1");
+    lyn_http_handle(app, q, &r);
+    CHECK(r.status == 200 && strstr(r.body, "Black tea") != NULL && strstr(r.body, "$3.90") != NULL && strstr(r.body, "$4.50") != NULL,
+          "site /products formats prices with COBOL LYN-FMT-MONEY");
+    CHECK(strstr(r.body, "Black tea") < strstr(r.body, "Green tea"), "site /products?sort=price orders $3.90 before $4.50");
+    lyn_http_resp_free(&r); lyn_free(q);
+
+    /* /products/tea redirects 302 -> /products/green-tea */
+    q = mk_req("GET", "/products/tea", NULL, NULL, NULL, NULL, "127.0.0.1");
+    lyn_http_handle(app, q, &r);
+    CHECK(r.status == 302 && strcmp(lyn_obj_get_str(r.headers, "Location", ""), "/products/green-tea") == 0, "site /products/tea redirects to green-tea");
+    lyn_http_resp_free(&r); lyn_free(q);
+
+    /* /products/mug renders product detail with COBOL formatted price & CartControls */
+    q = mk_req("GET", "/products/mug", NULL, NULL, NULL, NULL, "127.0.0.1");
+    lyn_http_handle(app, q, &r);
+    CHECK(r.status == 200 && strstr(r.body, "Stoneware, 350 ml.") != NULL && strstr(r.body, "$12.00") != NULL,
+          "site /products/mug renders Mug (Stoneware, 350 ml.) & $12.00 via native COBOL");
+    lyn_http_resp_free(&r); lyn_free(q);
+
+    /* /nowhere -> 404 NotFound */
+    q = mk_req("GET", "/nowhere", NULL, NULL, NULL, NULL, "127.0.0.1");
+    lyn_http_handle(app, q, &r);
+    CHECK(r.status == 404 && strstr(r.body, "Nothing here") != NULL, "site /nowhere returns 404 NotFound");
+    lyn_http_resp_free(&r); lyn_free(q);
+
+    /* /site.css is served as it is on disk, and is still the stylesheet of the other ports (its SHA-256) */
+    q = mk_req("GET", "/site.css", NULL, NULL, NULL, NULL, "127.0.0.1");
+    lyn_http_handle(app, q, &r);
+    char css_sha[65]; lyn_sha256_hex((const uint8_t *)r.body, r.body_len, css_sha);
+    CHECK(r.status == 200 && strcmp(css_sha, "f6de5e24e1f0a12cf6753df91725299dd83c49c1c56cebae41f20df6451029d2") == 0, "site /site.css byte-for-byte identical to the other ports");
+    lyn_http_resp_free(&r); lyn_free(q);
+
+    /* H-20 Studio DNS rebinding & cross-site protection */
+    q = mk_req("GET", "/_lyn/studio/api/overview", NULL, NULL, NULL, NULL, "127.0.0.1");
+    lyn_http_handle(app, q, &r);
+    CHECK(r.status == 200 && strstr(r.body, "GnuCOBOL") != NULL, "Studio overview works on loopback");
+    lyn_http_resp_free(&r); lyn_free(q);
+
+    q = mk_req("GET", "/_lyn/studio/api/overview", NULL, NULL, NULL, NULL, "127.0.0.1");
+    lyn_obj_set_str(lyn_obj_get(q, "headers"), "Host", "evil-rebind.com");
+    lyn_http_handle(app, q, &r);
+    CHECK(r.status == 403, "H-20 Studio blocks DNS rebinding Host");
+    lyn_http_resp_free(&r); lyn_free(q);
+
+    q = mk_req("GET", "/_lyn/studio/api/overview", NULL, NULL, NULL, NULL, "203.0.113.9");
+    lyn_http_handle(app, q, &r);
+    CHECK(r.status == 403, "H-20 Studio blocks non-loopback IP");
+    lyn_http_resp_free(&r); lyn_free(q);
+
+    lyn_app_free(app);
+}
+
+static void test_demo_kanban(void) {
+    printf("[7] Demo 2: examples/kanban (SprintFlow) 1:1 parity + RPC + RBAC + Admin...\n");
+    LynVal *errs = NULL;
+    LynApp *app = lyn_app_load(DEMOS "/kanban", &errs);
+    CHECK(app != NULL, "examples/kanban loads & seeds cleanly");
+    lyn_free(errs);
+    if (!app) return;
+
+    LynHttpResponse r;
+    /* /api/health verifies 3 projects, 26 tasks, 6 users */
+    LynVal *q = mk_req("GET", "/api/health", NULL, NULL, NULL, NULL, "127.0.0.1");
+    lyn_http_handle(app, q, &r);
+    LynVal *h = lyn_json_parse(r.body, NULL, 0);
+    CHECK(r.status == 200 && lyn_obj_get_int(h, "projects", 0) == 3 && lyn_obj_get_int(h, "tasks", 0) == 26 && lyn_obj_get_int(h, "users", 0) == 6,
+          "kanban /api/health reports 3 projects, 26 tasks, 6 users");
+    lyn_free(h); lyn_http_resp_free(&r); lyn_free(q);
+
+    /* /api/projects/metrics */
+    q = mk_req("GET", "/api/projects/metrics", "project=SFL", NULL, NULL, NULL, "127.0.0.1");
+    lyn_http_handle(app, q, &r);
+    CHECK(r.status == 200 && strstr(r.body, "\"projectCode\":\"SFL\"") != NULL && strstr(r.body, "\"totalTasks\":16") != NULL,
+          "kanban SFL metrics reports 16 tasks");
+    lyn_http_resp_free(&r); lyn_free(q);
+
+    /* RPC hardening: missing X-Lyn-Rpc header blocked */
+    q = mk_req("POST", "/_lyn/rpc", NULL, "{\"fn\":\"signInUser\",\"args\":[\"maya@sprintflow.io\",\"demo1234\"]}", "application/json", NULL, "127.0.0.1");
+    lyn_http_handle(app, q, &r);
+    CHECK(r.status == 403, "RPC blocks missing X-Lyn-Rpc: 1 header");
+    lyn_http_resp_free(&r); lyn_free(q);
+
+    /* RPC signInUser as admin Maya Lin */
+    q = mk_req("POST", "/_lyn/rpc", NULL, "{\"fn\":\"signInUser\",\"args\":[\"maya@sprintflow.io\",\"demo1234\"]}", "application/json", NULL, "127.0.0.1");
+    lyn_obj_set_str(lyn_obj_get(q, "headers"), "X-Lyn-Rpc", "1");
+    lyn_http_handle(app, q, &r);
+    CHECK(r.status == 200 && strstr(r.body, "Maya Lin") != NULL, "kanban RPC signInUser succeeds for Maya Lin");
+    char *admin_cookie = extract_session_cookie(&r);
+    lyn_http_resp_free(&r); lyn_free(q);
+
+    /* Board SSR as admin shows permission-gated Auto-Balance button */
+    q = mk_req("GET", "/", NULL, NULL, NULL, admin_cookie, "127.0.0.1");
+    lyn_http_handle(app, q, &r);
+    CHECK(r.status == 200 && strstr(r.body, "SprintFlow Core") != NULL && strstr(r.body, "SFL-108") != NULL && strstr(r.body, "Auto-Balance Sprint") != NULL,
+          "kanban / renders SprintFlow Core, SFL-108 & admin Auto-Balance button");
+    lyn_http_resp_free(&r); lyn_free(q);
+
+    /* Switch to member Lucas Meyer (id 4) -> RBAC DOM stripping removes Auto-Balance Sprint button! */
+    q = mk_req("POST", "/_lyn/rpc", NULL, "{\"fn\":\"switchUser\",\"args\":[4]}", "application/json", admin_cookie, "127.0.0.1");
+    lyn_obj_set_str(lyn_obj_get(q, "headers"), "X-Lyn-Rpc", "1");
+    lyn_http_handle(app, q, &r);
+    char *member_cookie = extract_session_cookie(&r);
+    lyn_http_resp_free(&r); lyn_free(q);
+
+    q = mk_req("GET", "/", NULL, NULL, NULL, member_cookie, "127.0.0.1");
+    lyn_http_handle(app, q, &r);
+    CHECK(r.status == 200 && strstr(r.body, "Auto-Balance Sprint") == NULL,
+          "H-13 RBAC strips permission=\"board.manage_columns\" button from DOM for member role!");
+    lyn_http_resp_free(&r); lyn_free(q);
+
+    /* All kanban pages & Admin API */
+    const char *kpages[] = {"/sprints", "/team", "/insights", "/jobs", "/login", "/_lyn/admin", "/_lyn/admin/api/schema", NULL};
+    for (int i = 0; kpages[i]; i++) {
+        q = mk_req("GET", kpages[i], NULL, NULL, NULL, admin_cookie, "127.0.0.1");
+        lyn_http_handle(app, q, &r);
+        CHECK(r.status == 200, kpages[i]);
+        lyn_http_resp_free(&r); lyn_free(q);
+    }
+
+    free(admin_cookie); free(member_cookie);
+    lyn_app_free(app);
+}
+
+static void test_demo_roster(void) {
+    printf("[8] Demo 3: examples/roster (ShiftGrid) 1:1 parity + GnuCOBOL COMP-3 Payroll...\n");
+    LynVal *errs = NULL;
+    LynApp *app = lyn_app_load(DEMOS "/roster", &errs);
+    CHECK(app != NULL, "examples/roster loads & seeds cleanly");
+    lyn_free(errs);
+    if (!app) return;
+
+    LynHttpResponse r;
+    LynVal *q = mk_req("GET", "/api/health", NULL, NULL, NULL, NULL, "127.0.0.1");
+    lyn_http_handle(app, q, &r);
+    LynVal *h = lyn_json_parse(r.body, NULL, 0);
+    CHECK(r.status == 200 && lyn_obj_get_int(h, "employees", 0) == 12 && lyn_obj_get_int(h, "shifts", 0) == 46,
+          "roster /api/health reports 12 employees & 46 shifts");
+    lyn_free(h); lyn_http_resp_free(&r); lyn_free(q);
+
+    /* Forecast calculated via real GnuCOBOL COMP-3 LYN-PAYROLL-CALC */
+    q = mk_req("GET", "/api/roster/forecast", NULL, NULL, NULL, NULL, "127.0.0.1");
+    lyn_http_handle(app, q, &r);
+    LynVal *fc = lyn_json_parse(r.body, NULL, 0);
+    CHECK(r.status == 200 && lyn_obj_get_double(fc, "projectedCost", 0) > 10000.0 &&
+          lyn_obj_get_double(fc, "overtimeHours", 0) > 0.0 && lyn_obj_get_int(fc, "openCount", 0) == 5,
+          "roster /api/roster/forecast computes COBOL COMP-3 payroll + overtime + 5 open shifts");
+    lyn_free(fc); lyn_http_resp_free(&r); lyn_free(q);
+
+    /* Holidays PH */
+    q = mk_req("GET", "/api/holidays", "country=PH&year=2026", NULL, NULL, NULL, "127.0.0.1");
+    lyn_http_handle(app, q, &r);
+    CHECK(r.status == 200 && strstr(r.body, "Rizal Day") != NULL, "roster /api/holidays?country=PH returns Rizal Day");
+    lyn_http_resp_free(&r); lyn_free(q);
+
+    /* Export Payroll CSV via RPC + job + download: for a manager or lead, and only for who asked */
+    q = mk_rpc("runPayrollExport", "[]", NULL);
+    lyn_http_handle(app, q, &r);
+    CHECK(r.status == 401, "roster runPayrollExport refuses a guest");
+    lyn_http_resp_free(&r); lyn_free(q);
+    char *manager = sign_in(app, "signInEmployee", "elena@shiftgrid.io", "demo1234");
+    char *lead = sign_in(app, "signInEmployee", "marcus@shiftgrid.io", "demo1234");
+    char *staff = sign_in(app, "signInEmployee", "priya@shiftgrid.io", "demo1234");
+    q = mk_rpc("runPayrollExport", "[]", staff);
+    lyn_http_handle(app, q, &r);
+    CHECK(r.status == 403, "roster runPayrollExport refuses staff");
+    lyn_http_resp_free(&r); lyn_free(q);
+    q = mk_rpc("runPayrollExport", "[]", manager);
+    lyn_http_handle(app, q, &r);
+    CHECK(r.status == 200 && strstr(r.body, "/api/payroll/") != NULL, "roster RPC runPayrollExport succeeds");
+    LynVal *pr = lyn_json_parse(r.body, NULL, 0);
+    char *dl_copy = lyn_strdup(lyn_obj_get_str(lyn_obj_get(pr, "result"), "downloadUrl", ""));
+    lyn_free(pr); lyn_http_resp_free(&r); lyn_free(q);
+    CHECK(lyn_work_one_job(app), "the worker runs the export");
+
+    q = mk_req("GET", dl_copy, NULL, NULL, NULL, manager, "127.0.0.1");
+    lyn_http_handle(app, q, &r);
+    CHECK(r.status == 200 && strstr(r.body, "Elena Vance") != NULL && strstr(r.body, "Marcus Reyes") != NULL,
+          "roster payroll CSV downloads with COBOL-computed rows");
+    lyn_http_resp_free(&r); lyn_free(q);
+    const struct { const char *cookie; int status; const char *msg; } others[] = {
+        {NULL, 302, "roster payroll CSV: a guest goes to sign in"}, {staff, 403, "roster payroll CSV refuses staff"}, {lead, 404, "roster payroll CSV of somebody else isn't found"}};
+    for (int i = 0; i < 3; i++) {
+        q = mk_req("GET", dl_copy, NULL, NULL, NULL, others[i].cookie, "127.0.0.1");
+        lyn_http_handle(app, q, &r);
+        CHECK(r.status == others[i].status || (i == 0 && r.status == 401), others[i].msg);
+        CHECK(!r.body || strstr(r.body, "Elena Vance") == NULL, "roster payroll CSV: no rows for others");
+        lyn_http_resp_free(&r); lyn_free(q);
+    }
+    free(dl_copy); free(manager); free(lead); free(staff);
+
+    const char *rpages[] = {"/", "/requests", "/staff", "/analytics", "/jobs", "/login", NULL};
+    for (int i = 0; rpages[i]; i++) {
+        q = mk_req("GET", rpages[i], NULL, NULL, NULL, NULL, "127.0.0.1");
+        lyn_http_handle(app, q, &r);
+        CHECK(r.status == 200, rpages[i]);
+        lyn_http_resp_free(&r); lyn_free(q);
+    }
+
+    lyn_app_free(app);
+}
+
+static void test_demo_coop(void) {
+    printf("[9] Demo 4: examples/coop (BayaniCoop) 1:1 parity + GnuCOBOL COMP-3 Loans...\n");
+    LynVal *errs = NULL;
+    LynApp *app = lyn_app_load(DEMOS "/coop", &errs);
+    CHECK(app != NULL, "examples/coop loads & seeds cleanly");
+    lyn_free(errs);
+    if (!app) return;
+
+    LynHttpResponse r;
+    /* Unauthenticated / redirects 302 -> /login */
+    LynVal *q = mk_req("GET", "/", NULL, NULL, NULL, NULL, "127.0.0.1");
+    lyn_http_handle(app, q, &r);
+    CHECK(r.status == 302 && strcmp(lyn_obj_get_str(r.headers, "Location", ""), "/login") == 0, "coop unauth / redirects to /login");
+    lyn_http_resp_free(&r); lyn_free(q);
+
+    /* Public /api/v1 endpoints */
+    q = mk_req("GET", "/api/v1/summary", NULL, NULL, NULL, NULL, "127.0.0.1");
+    lyn_http_handle(app, q, &r);
+    LynVal *sum = lyn_json_parse(r.body, NULL, 0);
+    CHECK(r.status == 200 && lyn_obj_get_int(sum, "totalMembers", 0) == 7 &&
+          lyn_obj_get_int(sum, "activeMembers", 0) == 6 && lyn_obj_get_int(sum, "storeProducts", 0) == 8,
+          "coop /api/v1/summary reports 7 members (6 active) & 8 store products");
+    lyn_free(sum); lyn_http_resp_free(&r); lyn_free(q);
+
+    /* Real GnuCOBOL COMP-3 loan quote API */
+    q = mk_req("GET", "/api/v1/loan-quote", "configId=2&principal=15000&termMonths=6", NULL, NULL, NULL, "127.0.0.1");
+    lyn_http_handle(app, q, &r);
+    LynVal *lq = lyn_json_parse(r.body, NULL, 0);
+    CHECK(r.status == 200 && fabs(lyn_obj_get_double(lq, "monthlyPayment", 0) - 2575.0) < 0.01 &&
+          strstr(lyn_obj_get_str(lq, "engine", ""), "GnuCOBOL") != NULL,
+          "coop /api/v1/loan-quote computes exact 2575.00 via GnuCOBOL COMP-3");
+    lyn_free(lq); lyn_http_resp_free(&r); lyn_free(q);
+
+    /* CSV ledger export: one's own, so not for a guest */
+    q = mk_req("GET", "/export/ledger.csv", NULL, NULL, NULL, NULL, "127.0.0.1");
+    lyn_http_handle(app, q, &r);
+    CHECK((r.status == 401 || r.status == 302) && (!r.body || strstr(r.body, "COOP-2026-") == NULL), "coop /export/ledger.csv isn't for a guest");
+    lyn_http_resp_free(&r); lyn_free(q);
+
+    /* Sign in as Chair Elena Santos (elena@coop.local / coop1234) */
+    q = mk_req("POST", "/_lyn/rpc", NULL, "{\"fn\":\"signInMember\",\"args\":[\"elena@coop.local\",\"coop1234\"]}", "application/json", NULL, "127.0.0.1");
+    lyn_obj_set_str(lyn_obj_get(q, "headers"), "X-Lyn-Rpc", "1");
+    lyn_http_handle(app, q, &r);
+    CHECK(r.status == 200 && strstr(r.body, "Elena Santos") != NULL, "coop RPC signInMember succeeds for Elena Santos");
+    char *cookie = extract_session_cookie(&r);
+    lyn_http_resp_free(&r); lyn_free(q);
+
+    /* Every authenticated BayaniCoop page returns 200 with BayaniCoop Shell! */
+    const char *cpages[] = {"/", "/balances", "/savings", "/loans", "/appliances", "/store", "/raffles", "/approvals", "/employees", "/board", "/petty-cash", NULL};
+    for (int i = 0; cpages[i]; i++) {
+        q = mk_req("GET", cpages[i], NULL, NULL, NULL, cookie, "127.0.0.1");
+        lyn_http_handle(app, q, &r);
+        CHECK(r.status == 200 && strstr(r.body, "BayaniCoop") != NULL && strstr(r.body, "Elena Santos") != NULL, cpages[i]);
+        lyn_http_resp_free(&r); lyn_free(q);
+    }
+
+    q = mk_req("GET", "/export/ledger.csv", NULL, NULL, NULL, cookie, "127.0.0.1");
+    lyn_http_handle(app, q, &r);
+    CHECK(r.status == 200 && strstr(r.body, "COOP-2026-001") != NULL && strstr(r.body, "COOP-2026-002") == NULL, "coop /export/ledger.csv exports the member's own ledger");
+    lyn_http_resp_free(&r); lyn_free(q);
+
+    free(cookie);
+    lyn_app_free(app);
+}
+
+int main(void) {
+    cob_init(0, NULL);
+    lyn_mkdir_p("build/tmp");
+    if (system("rm -rf " DEMOS " && cp -R examples " DEMOS " && rm -rf " DEMOS "/*/data " DEMOS "/*/.lyn-cache") != 0) { fprintf(stderr, "can't copy the demos\n"); return 1; }
+
+    test_cobol_subprograms();
+    test_json_and_crypto();
+    test_db_auth_rbac();
+    test_batteries();
+    test_compiler_and_lsp();
+    test_demo_site();
+    test_demo_kanban();
+    test_demo_roster();
+    test_demo_coop();
+
+    printf("\n========================================\n");
+    printf("Lyn COBOL Test Suite: %d passed, %d failed\n", g_pass, g_fail);
+    printf("========================================\n");
+    return g_fail == 0 ? 0 : 1;
+}

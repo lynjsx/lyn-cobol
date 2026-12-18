@@ -1,0 +1,164 @@
+*> @Namespace("Coop.Api")
+*> @Use("Coop.Store")
+*> BayaniCoop Public JSON API (/api/v1/*) & CSV Ledger Export (/export/ledger.csv)
+*> 100% Native GnuCOBOL Endpoints
+
+*> @Endpoint(GET, "/api/v1/health")
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. COOP-API-HEALTH.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-VER             PIC X(64)  VALUE SPACES.
+       01 WS-JSON            PIC X(256) VALUE SPACES.
+       PROCEDURE DIVISION.
+           CALL "LYN-COBOL-VERSION" USING WS-VER
+           STRING "{""ok"":true,""service"":""bayanicoop-api"",""cobolEngine"":""" FUNCTION TRIM(WS-VER) """}"
+                  DELIMITED BY SIZE INTO WS-JSON
+           CALL "LYN-RES-JSON" USING WS-JSON
+           GOBACK.
+       END PROGRAM COOP-API-HEALTH.
+
+*> @Endpoint(GET, "/api/v1/summary")
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. COOP-API-SUMMARY.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-M               PIC X(512) VALUE SPACES.
+       01 WS-L               PIC X(512) VALUE SPACES.
+       01 WS-PCNT            BINARY-DOUBLE VALUE 0.
+       01 WS-PCNT-S          PIC Z(8)9  VALUE ZERO.
+       01 WS-TOT             PIC X(32)  VALUE "0".
+       01 WS-ACT             PIC X(32)  VALUE "0".
+       01 WS-CBU             PIC X(32)  VALUE "0".
+       01 WS-SAV             PIC X(32)  VALUE "0".
+       01 WS-TD              PIC X(32)  VALUE "0".
+       01 WS-LTOT            PIC X(32)  VALUE "0".
+       01 WS-PORT            PIC X(32)  VALUE "0".
+       01 WS-JSON            PIC X(1024) VALUE SPACES.
+       PROCEDURE DIVISION.
+           CALL "LYN-DB-ONE" USING "SELECT COUNT(*) AS total, SUM(CASE WHEN status='active' THEN 1 ELSE 0 END) AS active, COALESCE(SUM(share_capital),0) AS cbu, COALESCE(SUM(regular_savings),0) AS savings, COALESCE(SUM(time_deposit),0) AS td FROM members" "[]" WS-M
+           CALL "LYN-DB-ONE" USING "SELECT COUNT(*) AS total, COALESCE(SUM(outstanding_balance),0) AS portfolio FROM loans WHERE status='active'" "[]" WS-L
+           CALL "LYN-DB-SCALAR-INT" USING "SELECT COUNT(*) FROM store_products" "[]" WS-PCNT
+           CALL "LYN-JSON-FIELD" USING WS-M "total" WS-TOT
+           CALL "LYN-JSON-FIELD" USING WS-M "active" WS-ACT
+           CALL "LYN-JSON-FIELD" USING WS-M "cbu" WS-CBU
+           CALL "LYN-JSON-FIELD" USING WS-M "savings" WS-SAV
+           CALL "LYN-JSON-FIELD" USING WS-M "td" WS-TD
+           CALL "LYN-JSON-FIELD" USING WS-L "total" WS-LTOT
+           CALL "LYN-JSON-FIELD" USING WS-L "portfolio" WS-PORT
+           MOVE WS-PCNT TO WS-PCNT-S
+           STRING "{""cooperative"":""BayaniCoop"",""totalMembers"":" FUNCTION TRIM(WS-TOT)
+                  ",""activeMembers"":" FUNCTION TRIM(WS-ACT)
+                  ",""totalShareCapital"":" FUNCTION TRIM(WS-CBU)
+                  ",""totalRegularSavings"":" FUNCTION TRIM(WS-SAV)
+                  ",""totalTimeDeposit"":" FUNCTION TRIM(WS-TD)
+                  ",""activeLoans"":" FUNCTION TRIM(WS-LTOT)
+                  ",""loanPortfolio"":" FUNCTION TRIM(WS-PORT)
+                  ",""storeProducts"":" FUNCTION TRIM(WS-PCNT-S) "}"
+                  DELIMITED BY SIZE INTO WS-JSON
+           CALL "LYN-RES-JSON" USING WS-JSON
+           GOBACK.
+       END PROGRAM COOP-API-SUMMARY.
+
+*> @Endpoint(GET, "/api/v1/loan-configs")
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. COOP-API-LOAN-CONFIGS.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-ROWS            PIC X(16384) VALUE "[]".
+       PROCEDURE DIVISION.
+           CALL "LYN-DB-QUERY" USING "SELECT * FROM loan_configs WHERE active=1 ORDER BY id ASC" "[]" WS-ROWS
+           CALL "LYN-RES-JSON" USING WS-ROWS
+           GOBACK.
+       END PROGRAM COOP-API-LOAN-CONFIGS.
+
+*> @Endpoint(GET, "/api/v1/loan-quote")
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. COOP-API-LOAN-QUOTE.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-CID             BINARY-LONG   VALUE 1.
+       01 WS-PRINC-CENTS     BINARY-DOUBLE VALUE 3000000.
+       01 WS-TERM            BINARY-LONG   VALUE 6.
+       01 WS-CID-S           PIC Z(8)9     VALUE ZERO.
+       01 WS-P1              PIC X(64)     VALUE SPACES.
+       01 WS-CFG             PIC X(1024)   VALUE SPACES.
+       01 WS-RATE-S          PIC X(32)     VALUE "12".
+       01 WS-FEE-S           PIC X(32)     VALUE "2".
+       01 WS-METHOD          PIC X(32)     VALUE SPACES.
+       01 WS-RATE-BPS        BINARY-LONG   VALUE 1200.
+       01 WS-FEE-BPS         BINARY-LONG   VALUE 200.
+       01 WS-FLAT            BINARY-LONG   VALUE 0.
+       01 WS-QJSON           PIC X(1024)   VALUE SPACES.
+       PROCEDURE DIVISION.
+           CALL "LYN-QUERY-INT" USING "configId" WS-CID
+           CALL "LYN-QUERY-DEC" USING "principal" WS-PRINC-CENTS
+           CALL "LYN-QUERY-INT" USING "termMonths" WS-TERM
+           MOVE WS-CID TO WS-CID-S
+           STRING "[" FUNCTION TRIM(WS-CID-S) "]" DELIMITED BY SIZE INTO WS-P1
+           CALL "LYN-DB-ONE" USING "SELECT * FROM loan_configs WHERE id = ?" WS-P1 WS-CFG
+           IF FUNCTION TRIM(WS-CFG) = SPACES
+               CALL "LYN-RES-JSON-STATUS" USING 404 "{""error"":""Loan config not found""}"
+               GOBACK
+           END-IF
+           CALL "LYN-JSON-FIELD" USING WS-CFG "interest_rate_annual" WS-RATE-S
+           CALL "LYN-JSON-FIELD" USING WS-CFG "processing_fee_pct" WS-FEE-S
+           CALL "LYN-JSON-FIELD" USING WS-CFG "interest_method" WS-METHOD
+           COMPUTE WS-RATE-BPS = FUNCTION NUMVAL(WS-RATE-S) * 100
+           COMPUTE WS-FEE-BPS  = FUNCTION NUMVAL(WS-FEE-S) * 100
+           IF FUNCTION TRIM(WS-METHOD) = "flat"
+               MOVE 1 TO WS-FLAT
+           ELSE
+               MOVE 0 TO WS-FLAT
+           END-IF
+           CALL "LYN-AMORT-JSON" USING WS-CID WS-PRINC-CENTS WS-RATE-BPS WS-TERM WS-FEE-BPS WS-FLAT WS-QJSON
+           CALL "LYN-RES-JSON" USING WS-QJSON
+           GOBACK.
+       END PROGRAM COOP-API-LOAN-QUOTE.
+
+*> @Endpoint(GET, "/api/v1/store/products")
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. COOP-API-PRODUCTS.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-ROWS            PIC X(16384) VALUE "[]".
+       PROCEDURE DIVISION.
+           CALL "LYN-DB-QUERY" USING "SELECT * FROM store_products ORDER BY id ASC" "[]" WS-ROWS
+           CALL "LYN-RES-JSON" USING WS-ROWS
+           GOBACK.
+       END PROGRAM COOP-API-PRODUCTS.
+
+*> @Endpoint(GET, "/api/v1/raffles")
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. COOP-API-RAFFLES.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-ROWS            PIC X(8192) VALUE "[]".
+       PROCEDURE DIVISION.
+           CALL "LYN-DB-QUERY" USING "SELECT * FROM raffles ORDER BY id ASC" "[]" WS-ROWS
+           CALL "LYN-RES-JSON" USING WS-ROWS
+           GOBACK.
+       END PROGRAM COOP-API-RAFFLES.
+
+*> The signed-in member's own ledger
+*> @Endpoint(GET, "/export/ledger.csv")
+*> @Auth
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. COOP-EXPORT-LEDGER.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-UJSON           PIC X(1024) VALUE SPACES.
+       01 WS-LOGGED          BINARY-LONG VALUE 0.
+       01 WS-UID             BINARY-DOUBLE VALUE 0.
+       01 WS-P               PIC X(64)  VALUE SPACES.
+       01 WS-CSV             PIC X(32768) VALUE SPACES.
+       PROCEDURE DIVISION.
+           CALL "LYN-AUTH-USER" USING WS-UJSON WS-LOGGED
+           CALL "LYN-JSON-INT" USING WS-UJSON "id" WS-UID
+           CALL "LYN-JSON-ADD-INT" USING WS-P WS-UID
+           CALL "LYN-CSV-FROM-QUERY" USING
+               "SELECT l.id AS ID, m.member_code AS MemberCode, m.name AS MemberName, l.type AS Type, l.amount AS Amount, l.balance_after AS BalanceAfter, l.note AS Note, l.created_at AS Date FROM ledger l JOIN members m ON l.member_id=m.id WHERE l.member_id=? ORDER BY l.id DESC"
+               WS-P WS-CSV
+           CALL "LYN-RES-CSV" USING "bayanicoop-ledger.csv" WS-CSV
+           GOBACK.
+       END PROGRAM COOP-EXPORT-LEDGER.

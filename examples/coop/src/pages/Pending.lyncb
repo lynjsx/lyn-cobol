@@ -1,0 +1,39 @@
+*> @Namespace("Coop.Pages")
+*> BayaniCoop Pending Approval Page (/pending)
+*> @NoLayout
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. Pending.
+
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-LOGGED          BINARY-LONG VALUE 0.
+       01 WS-UJSON           PIC X(1024) VALUE SPACES.
+       01 WS-UID             PIC X(16)   VALUE "0".
+       01 WS-P1              PIC X(64)   VALUE SPACES.
+       01 WS-MEMBER          PIC X(2048) VALUE "{}" IS JSON.
+       01 WS-HAS-MEMBER      BINARY-LONG VALUE 0.
+
+       PROCEDURE DIVISION.
+       RENDER-COMPONENT.
+           CALL "LYN-PAGE-TITLE" USING "Pending Approval — BayaniCoop"
+           CALL "LYN-PAGE-STYLESHEET" USING "/style.css"
+           CALL "LYN-AUTH-USER" USING WS-UJSON WS-LOGGED
+           IF WS-LOGGED = 1
+               CALL "LYN-JSON-FIELD" USING WS-UJSON "id" WS-UID
+               STRING "[" FUNCTION TRIM(WS-UID) "]" DELIMITED BY SIZE INTO WS-P1
+               CALL "LYN-DB-ONE" USING "SELECT name, member_code, pledged_cbu FROM members WHERE id = ?" WS-P1 WS-MEMBER
+               IF FUNCTION TRIM(WS-MEMBER) NOT = SPACES
+                   MOVE 1 TO WS-HAS-MEMBER
+               END-IF
+           END-IF
+           RETURN (
+               <div class="auth-page">
+                   <div class="auth-card">
+                       <h2>Membership Pending Approval</h2>
+                       <p>Your application is awaiting review by a BayaniCoop officer or board member.</p>
+                       {WS-HAS-MEMBER = 1 ? <p><strong>{WS-MEMBER.name}</strong> · {WS-MEMBER.member_code} · Pledged CBU: {Fmt.money(WS-MEMBER.pledged_cbu, "₱")}</p> : null}
+                       <a href="/login" class="btn btn-primary">Return to Sign In</a>
+                   </div>
+               </div>
+           ).
+       END PROGRAM Pending.

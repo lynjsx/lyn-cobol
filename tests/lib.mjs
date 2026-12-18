@@ -1,0 +1,139 @@
+// What the tests in this folder share: a server on a free port, requests, and a headless Chrome.
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+export const LYNCB = process.env.LYNCB || path.join(ROOT, 'bin/lyncb');
+export const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+/** Writes an app into build/tmp/<name>: { 'src/pages/Index.lyncb': '...' } */
+export function app(name, files, config = {}) {
+  const dir = path.join(ROOT, 'build/tmp', name);
+  fs.rmSync(dir, { recursive: true, force: true });
+  for (const [file, text] of Object.entries({ 'lyn.json': JSON.stringify({ name, database: 'data/app.sqlite', ...config }), ...files })) {
+    fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
+    fs.writeFileSync(path.join(dir, file), text);
+  }
+  return dir;
+}
+
+export function run(args, options = {}) {
+  return new Promise(done => {
+    const p = spawn(options.bin || LYNCB, args, { cwd: options.cwd || ROOT, env: { ...process.env, ...options.env } });
+    let out = '';
+    p.stdout.on('data', d => out += d);
+    p.stderr.on('data', d => out += d);
+    p.on('close', code => done({ code, out }));
+  });
+}
+
+/** A program: fields, statements and markup in the order a .lyncb file has them */
+export const program = (name, fields, body, above = '') => `${above}       IDENTIFICATION DIVISION.
+       PROGRAM-ID. ${name}.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+${fields}
+       PROCEDURE DIVISION.
+${body}
+       END PROGRAM ${name}.
+`;
+
+export async function serve(dir, port, options = {}) {
+  const p = spawn(options.bin || LYNCB, ['serve', dir, '--port', String(port)], { cwd: options.cwd || ROOT, env: { ...process.env, ...options.env } });
+  const s = { port, base: `http://127.0.0.1:${port}`, log: '', process: p, ended: null };
+  p.stdout.on('data', d => s.log += d);
+  p.stderr.on('data', d => s.log += d);
+  const closed = new Promise(r => p.on('close', code => { s.ended = code; r(); }));
+  s.stop = async () => { if (s.ended === null) p.kill('SIGTERM'); await closed; };
+  for (let i = 0; i < 400; i++) {
+    if (s.ended !== null) throw new Error(`the server of ${dir} ended with ${s.ended}:\n${s.log}`);
+    try { await ask(s, '/_lyn/health'); return s; } catch { await sleep(50); }
+  }
+  await s.stop();
+  throw new Error(`the server of ${dir} doesn't answer:\n${s.log}`);
+}
+
+/** A request with any header, also Host, which fetch() doesn't let through */
+export function ask(s, url, { method = 'GET', headers = {}, body } = {}) {
+  return new Promise((done, fail) => {
+    const r = http.request({ host: '127.0.0.1', port: s.port, path: url, method, headers, agent: false, timeout: 30000 }, res => {
+      if (/event-stream/.test(res.headers['content-type'])) { done({ status: res.statusCode, headers: res.headers, text: '', cookie: '' }); r.destroy(); return; } // it wouldn't end
+      const parts = [];
+      res.on('data', d => parts.push(d));
+      res.on('end', () => {
+        const text = Buffer.concat(parts).toString();
+        let json; try { json = JSON.parse(text); } catch { /* not JSON */ }
+        done({ status: res.statusCode, headers: res.headers, text, json, cookie: (res.headers['set-cookie'] || []).map(c => c.split(';')[0]).join('; ') });
+      });
+    });
+    r.on('error', fail);
+    r.on('timeout', () => r.destroy(new Error('no answer within 30 s')));
+    r.end(body);
+  });
+}
+
+export const rpc = (s, fn, args = [], cookie = '', headers = {}) => ask(s, '/_lyn/rpc', {
+  method: 'POST', body: JSON.stringify({ fn, args }),
+  headers: { 'Content-Type': 'application/json', 'X-Lyn-Rpc': '1', ...(cookie ? { Cookie: cookie } : {}), ...headers },
+});
+
+const CHROME = [process.env.CHROME, '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', '/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser'].find(f => f && fs.existsSync(f));
+
+/** A headless Chrome, or null when there is none on this computer */
+export async function chrome(port) {
+  if (!CHROME) return null;
+  const dir = fs.mkdtempSync(path.join(ROOT, 'build/tmp/chrome-'));
+  const p = spawn(CHROME, ['--headless=new', `--remote-debugging-port=${port}`, `--user-data-dir=${dir}`, '--no-first-run', '--disable-gpu', '--disable-background-networking', '--disable-background-timer-throttling', '--disable-renderer-backgrounding', 'about:blank'], { stdio: 'ignore' });
+  const closed = new Promise(r => p.on('close', r));
+  for (let i = 0; ; i++) {
+    try { await fetch(`http://127.0.0.1:${port}/json/version`); break; } catch { if (i > 200) throw new Error('Chrome does not start'); await sleep(50); }
+  }
+  return {
+    async page() {
+      const t = await (await fetch(`http://127.0.0.1:${port}/json/new?about:blank`, { method: 'PUT' })).json();
+      const ws = new WebSocket(t.webSocketDebuggerUrl);
+      await new Promise(r => ws.addEventListener('open', r));
+      let id = 0;
+      const waiting = new Map(), errors = [], loads = [];
+      const send = (method, params = {}) => new Promise(r => { waiting.set(++id, r); ws.send(JSON.stringify({ id, method, params })); });
+      ws.addEventListener('message', m => {
+        const d = JSON.parse(m.data);
+        if (d.id) { waiting.get(d.id)?.(d); waiting.delete(d.id); }
+        else if (d.method === 'Runtime.exceptionThrown') errors.push(d.params.exceptionDetails.exception?.description || d.params.exceptionDetails.text);
+        else if (d.method === 'Runtime.consoleAPICalled' && d.params.type === 'error') errors.push(d.params.args.map(a => a.value ?? a.description).join(' '));
+        else if (d.method === 'Page.loadEventFired') loads.splice(0).forEach(r => r());
+      });
+      await send('Runtime.enable');
+      await send('Page.enable');
+      const js = async e => {
+        const r = (await send('Runtime.evaluate', { expression: e, awaitPromise: true, returnByValue: true })).result;
+        if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description || r.exceptionDetails.text);
+        return r.result.value;
+      };
+      return {
+        errors, js,
+        async go(url) { const l = new Promise(r => loads.push(r)); await send('Page.navigate', { url }); await l; },
+        /** Waits until the expression is true */
+        async until(e, what = e) { for (let i = 0; i < 200; i++) { if (await js(e)) return; await sleep(25); } throw new Error(`never came true: ${what}`); },
+      };
+    },
+    async close() { p.kill(); await closed; fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 }); },
+  };
+}
+
+let passed = 0;
+const failures = [];
+export function check(ok, what, detail = '') {
+  if (ok) { passed++; return true; }
+  failures.push(what);
+  console.log(`  FAIL ${what}${detail === '' ? '' : `\n       ${typeof detail === 'string' ? detail : JSON.stringify(detail)}`}`);
+  return false;
+}
+export const same = (got, want, what) => check(JSON.stringify(got) === JSON.stringify(want), what, `got  ${JSON.stringify(got)}\n       want ${JSON.stringify(want)}`);
+export function done(title) {
+  console.log(`${title}: ${passed} passed, ${failures.length} failed`);
+  process.exitCode = failures.length ? 1 : 0;
+}

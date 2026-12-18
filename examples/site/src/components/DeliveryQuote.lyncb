@@ -1,0 +1,48 @@
+*> @Namespace("Site.Components")
+*> Asks the server with quoteDelivery and shows the answer: the IF follows the state in the browser.
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. DeliveryQuote.
+
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-COUNT           PIC 9(6)    VALUE 1 IS STATE.
+       01 WS-ANSWER          PIC X(64)   VALUE SPACES IS STATE.
+
+       PROCEDURE DIVISION.
+       RENDER-COMPONENT.
+           IF WS-ANSWER NOT = SPACES
+               RETURN (
+                   <div class="card" style="display:block;margin-top:16px;padding:16px">
+                       <strong>{WS-ANSWER}</strong>
+                       {" "}<button type="button" class="btn btn-sm" onClick={MOVE SPACES TO WS-ANSWER}>Change</button>
+                   </div>
+               ).
+           END-IF
+           RETURN (
+               <div class="card" style="display:block;margin-top:16px;padding:16px">
+                   <strong>Delivery:</strong> {WS-COUNT} items
+                   {" "}<button type="button" class="btn btn-sm" disabled={WS-COUNT <= 1} onClick={SUBTRACT 1 FROM WS-COUNT}>Less</button>
+                   {" "}<button type="button" class="btn btn-sm" onClick={ADD 1 TO WS-COUNT}>More</button>
+                   {" "}<button type="button" class="btn btn-sm btn-primary" onClick={CALL "quoteDelivery" USING WS-COUNT GIVING WS-ANSWER}>Ask the shop</button>
+               </div>
+           ).
+       END PROGRAM DeliveryQuote.
+
+*> @Public
+*> @Params(items: int)
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. quoteDelivery.
+
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-COUNT           BINARY-LONG VALUE 0.
+
+       PROCEDURE DIVISION.
+           CALL "LYN-RPC-ARG-INT" USING 1 WS-COUNT
+           IF WS-COUNT >= 5
+               CALL "LYN-RPC-RETURN-TEXT" USING "Free delivery in 2 days"
+           ELSE
+               CALL "LYN-RPC-RETURN-TEXT" USING "Delivery in 2 days for $4"
+           END-IF
+           GOBACK.
+       END PROGRAM quoteDelivery.

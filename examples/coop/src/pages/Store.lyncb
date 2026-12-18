@@ -1,0 +1,35 @@
+*> @Namespace("Coop.Pages")
+*> @Use("Coop.Store")
+*> BayaniCoop Online Store (/store)
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. Store.
+
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-MEM             PIC X(2048) VALUE SPACES.
+       01 WS-P1              PIC X(64)   VALUE SPACES.
+       01 WS-STAFF-OK        BINARY-LONG VALUE 0.
+       01 WS-PRODUCTS        PIC X(16384) VALUE "[]" IS JSON.
+
+       PROCEDURE DIVISION.
+       RENDER-COMPONENT.
+           CALL "LYN-PAGE-TITLE" USING "Online Store — BayaniCoop"
+           CALL "PAGE-MEMBER" USING WS-MEM WS-P1 WS-STAFF-OK
+           IF WS-MEM = SPACES
+               GOBACK
+           END-IF
+           CALL "LYN-DB-QUERY" USING "SELECT * FROM store_products ORDER BY id ASC" "[]" WS-PRODUCTS
+           RETURN (
+               <div class="card">
+                   <h3>Coop Mart Catalog ({WS-PRODUCTS.length} Products)</h3>
+                   <table class="table">
+                       <thead><tr><th>SKU</th><th>Product</th><th>Category</th><th>Retail</th><th>Member Price</th><th>Stock</th></tr></thead>
+                       <tbody>
+                           {WS-PRODUCTS.map((p) => (
+                               <tr><td>{p.sku}</td><td><strong>{p.name}</strong></td><td><span class="badge">{p.category}</span></td><td>{Fmt.money(p.retail_price, "₱")}</td><td><strong>{Fmt.money(p.member_price, "₱")}</strong></td><td>{p.stock}</td></tr>
+                           ))}
+                       </tbody>
+                   </table>
+               </div>
+           ).
+       END PROGRAM Store.

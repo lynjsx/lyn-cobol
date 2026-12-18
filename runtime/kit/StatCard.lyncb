@@ -1,0 +1,22 @@
+*> @Namespace("App.Components")
+*> One figure: <StatCard label="Orders today" value={WS-COUNT} trend="+12%" />
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. StatCard.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-LABEL           PIC X(64)  VALUE SPACES.
+       01 WS-VALUE           PIC X(64)  VALUE SPACES.
+       01 WS-TREND           PIC X(32)  VALUE SPACES.
+       PROCEDURE DIVISION.
+       RENDER-COMPONENT.
+           CALL "LYN-PROP-GET" USING "label" WS-LABEL
+           CALL "LYN-PROP-GET" USING "value" WS-VALUE
+           CALL "LYN-PROP-GET" USING "trend" WS-TREND
+           RETURN (
+               <div class="stat-card">
+                   <div class="stat-label">{WS-LABEL}</div>
+                   <div class="stat-value">{WS-VALUE}</div>
+                   {WS-TREND != "" ? <div class="stat-trend">{WS-TREND}</div> : null}
+               </div>
+           ).
+       END PROGRAM StatCard.

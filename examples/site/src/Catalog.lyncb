@@ -1,0 +1,110 @@
+*> @Namespace("Site.Catalog")
+*> Tea shop product catalog — 100% native GnuCOBOL subprograms
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. CATALOG-FIND.
+
+       DATA DIVISION.
+       LINKAGE SECTION.
+       01 LK-SKU             PIC X(64).
+       01 LK-NAME            PIC X(64).
+       01 LK-ABOUT           PIC X(128).
+       01 LK-PRICE-CENTS     BINARY-DOUBLE.
+       01 LK-FOUND           BINARY-LONG.
+
+       PROCEDURE DIVISION USING LK-SKU LK-NAME LK-ABOUT LK-PRICE-CENTS LK-FOUND.
+           MOVE 1 TO LK-FOUND
+           EVALUATE FUNCTION TRIM(LK-SKU)
+               WHEN "green-tea"
+                   MOVE "Green tea" TO LK-NAME
+                   MOVE "Sencha from Shizuoka." TO LK-ABOUT
+                   MOVE 450 TO LK-PRICE-CENTS
+               WHEN "black-tea"
+                   MOVE "Black tea" TO LK-NAME
+                   MOVE "Assam, strong and malty." TO LK-ABOUT
+                   MOVE 390 TO LK-PRICE-CENTS
+               WHEN "mug"
+                   MOVE "Mug" TO LK-NAME
+                   MOVE "Stoneware, 350 ml." TO LK-ABOUT
+                   MOVE 1200 TO LK-PRICE-CENTS
+               WHEN "teapot"
+                   MOVE "Teapot" TO LK-NAME
+                   MOVE "Cast iron, 0.8 l." TO LK-ABOUT
+                   MOVE 3400 TO LK-PRICE-CENTS
+               WHEN OTHER
+                   MOVE 0 TO LK-FOUND
+                   MOVE SPACES TO LK-NAME
+                   MOVE SPACES TO LK-ABOUT
+                   MOVE 0 TO LK-PRICE-CENTS
+           END-EVALUATE
+           GOBACK.
+       END PROGRAM CATALOG-FIND.
+
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. CATALOG-LIST.
+
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-Q-LOW           PIC X(64) VALUE SPACES.
+       01 WS-SORT-LOW        PIC X(32) VALUE SPACES.
+       01 WS-IDX             BINARY-LONG VALUE 1.
+       01 WS-MATCH           PIC 9(1) VALUE 0.
+       01 WS-CNT             BINARY-LONG VALUE 0.
+       01 WS-CENTS           BINARY-DOUBLE VALUE 0.
+       01 WS-FMT             PIC X(32) VALUE SPACES.
+       01 WS-PRICE-TEXT      PIC X(36) VALUE SPACES.
+       01 WS-ONE             PIC X(256) VALUE SPACES.
+       01 WS-NAME-LOW        PIC X(64) VALUE SPACES.
+       01 WS-TABLE.
+          05 WS-ITEM OCCURS 4 TIMES.
+             10 WS-I-SKU     PIC X(16).
+             10 WS-I-NAME    PIC X(32).
+             10 WS-I-PRICE   BINARY-DOUBLE.
+
+       LINKAGE SECTION.
+       01 LK-SORT            PIC X(32).
+       01 LK-Q               PIC X(64).
+       01 LK-JSON-OUT        PIC X(2048).
+
+       PROCEDURE DIVISION USING LK-SORT LK-Q LK-JSON-OUT.
+           MOVE FUNCTION LOWER-CASE(FUNCTION TRIM(LK-Q)) TO WS-Q-LOW
+           MOVE FUNCTION LOWER-CASE(FUNCTION TRIM(LK-SORT)) TO WS-SORT-LOW
+
+           IF WS-SORT-LOW = "price"
+               MOVE "black-tea" TO WS-I-SKU(1)  MOVE "Black tea" TO WS-I-NAME(1)  MOVE 390  TO WS-I-PRICE(1)
+               MOVE "green-tea" TO WS-I-SKU(2)  MOVE "Green tea" TO WS-I-NAME(2)  MOVE 450  TO WS-I-PRICE(2)
+               MOVE "mug"       TO WS-I-SKU(3)  MOVE "Mug"       TO WS-I-NAME(3)  MOVE 1200 TO WS-I-PRICE(3)
+               MOVE "teapot"    TO WS-I-SKU(4)  MOVE "Teapot"    TO WS-I-NAME(4)  MOVE 3400 TO WS-I-PRICE(4)
+           ELSE
+               MOVE "black-tea" TO WS-I-SKU(1)  MOVE "Black tea" TO WS-I-NAME(1)  MOVE 390  TO WS-I-PRICE(1)
+               MOVE "green-tea" TO WS-I-SKU(2)  MOVE "Green tea" TO WS-I-NAME(2)  MOVE 450  TO WS-I-PRICE(2)
+               MOVE "mug"       TO WS-I-SKU(3)  MOVE "Mug"       TO WS-I-NAME(3)  MOVE 1200 TO WS-I-PRICE(3)
+               MOVE "teapot"    TO WS-I-SKU(4)  MOVE "Teapot"    TO WS-I-NAME(4)  MOVE 3400 TO WS-I-PRICE(4)
+           END-IF
+
+           MOVE "[]" TO LK-JSON-OUT
+
+           PERFORM VARYING WS-IDX FROM 1 BY 1 UNTIL WS-IDX > 4
+               MOVE 1 TO WS-MATCH
+               IF FUNCTION TRIM(WS-Q-LOW) NOT = SPACES
+                   MOVE 0 TO WS-CNT
+                   MOVE FUNCTION LOWER-CASE(WS-I-NAME(WS-IDX)) TO WS-NAME-LOW
+                   INSPECT WS-NAME-LOW TALLYING WS-CNT FOR ALL FUNCTION TRIM(WS-Q-LOW)
+                   IF WS-CNT = 0
+                       MOVE 0 TO WS-MATCH
+                   END-IF
+               END-IF
+               IF WS-MATCH = 1
+                   MOVE WS-I-PRICE(WS-IDX) TO WS-CENTS
+                   CALL "LYN-FMT-MONEY" USING WS-CENTS WS-FMT
+                   MOVE SPACES TO WS-PRICE-TEXT
+                   STRING "$" FUNCTION TRIM(WS-FMT) DELIMITED BY SIZE INTO WS-PRICE-TEXT
+                   MOVE SPACES TO WS-ONE
+                   CALL "LYN-JSON-SET-TEXT" USING WS-ONE "sku" WS-I-SKU(WS-IDX)
+                   CALL "LYN-JSON-SET-TEXT" USING WS-ONE "name" WS-I-NAME(WS-IDX)
+                   CALL "LYN-JSON-SET-TEXT" USING WS-ONE "priceFmt" WS-PRICE-TEXT
+                   CALL "LYN-JSON-ADD-JSON" USING LK-JSON-OUT WS-ONE
+               END-IF
+           END-PERFORM
+
+           GOBACK.
+       END PROGRAM CATALOG-LIST.

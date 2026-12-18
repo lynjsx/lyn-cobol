@@ -1,0 +1,108 @@
+*> @Namespace("Kanban.Pages")
+*> @Use("Kanban.Store")
+*> SprintFlow Shared App Shell Layout — 100% Valid COBOL + JSX
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. Layout.
+
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-PATH            PIC X(128) VALUE "/".
+       01 WS-LOGGED          BINARY-LONG VALUE 0.
+       01 WS-SIGNED-OUT      PIC X(8)   VALUE SPACES.
+       01 WS-USER            PIC X(1024) VALUE "{}" IS JSON.
+       01 WS-ACCOUNTS        PIC X(4096) VALUE "[]" IS JSON.
+       01 WS-PROJECTS        PIC X(4096) VALUE "[]" IS JSON.
+       01 WS-THEME           PIC 9(1) VALUE 0 IS STATE.
+       01 WS-SWITCHER        PIC 9(1) VALUE 0 IS STATE.
+       01 WS-TOAST           PIC X(256) VALUE SPACES IS CONTEXT "toast".
+
+       PROCEDURE DIVISION.
+       RENDER-COMPONENT.
+           CALL "LYN-PAGE-STYLESHEET" USING "/style.css"
+           CALL "LYN-PAGE-PATH" USING WS-PATH
+           CALL "LYN-AUTH-USER" USING WS-USER WS-LOGGED
+           IF WS-LOGGED = 0
+               CALL "LYN-SESSION-GET" USING "signed_out" WS-SIGNED-OUT
+               IF FUNCTION TRIM(WS-SIGNED-OUT) = SPACES
+                   CALL "LYN-DB-ONE" USING "SELECT id,name,email,role,title,avatar_color FROM users WHERE role='admin' LIMIT 1" "[]" WS-USER
+                   MOVE 1 TO WS-LOGGED
+               END-IF
+           END-IF
+           CALL "LYN-DB-QUERY" USING "SELECT id,name,email,role,title,avatar_color FROM users ORDER BY id ASC" "[]" WS-ACCOUNTS
+           CALL "LYN-DB-QUERY" USING "SELECT p.*, (SELECT COUNT(*) FROM tasks t JOIN columns c ON t.column_id=c.id WHERE t.project_id=p.id AND c.is_done=0) AS open_count FROM projects p ORDER BY p.id ASC" "[]" WS-PROJECTS
+           RETURN (
+               <div data-lyn-layout="1" class={WS-PATH = "/login" ? "app-shell auth-shell" : "app-shell"}>
+                   {WS-PATH != "/login" ? (
+                       <aside class="sidebar">
+                           <div class="brand">
+                               <span class="brand-mark">SF</span>
+                               <div>
+                                   <div class="brand-name">SprintFlow</div>
+                                   <div class="brand-sub">Lyn COBOL Kanban</div>
+                               </div>
+                           </div>
+                           <div class="nav-section">Workspace</div>
+                           <nav class="nav-list">
+                               <a href="/" class={WS-PATH = "/" ? "nav-item active" : "nav-item"}><span class="nav-ic">◫</span><span>Kanban Board</span></a>
+                               <a href="/sprints" class={WS-PATH = "/sprints" ? "nav-item active" : "nav-item"}><span class="nav-ic">⟳</span><span>Sprints &amp; Backlog</span></a>
+                               <a href="/team" class={WS-PATH = "/team" ? "nav-item active" : "nav-item"}><span class="nav-ic">◎</span><span>Team &amp; Digest</span></a>
+                               <a href="/insights" class={WS-PATH = "/insights" ? "nav-item active" : "nav-item"}><span class="nav-ic">◩</span><span>Insights &amp; Cron</span></a>
+                               <a href="/jobs" class={WS-PATH = "/jobs" ? "nav-item active" : "nav-item"}><span class="nav-ic">⚡</span><span>Background Jobs</span></a>
+                           </nav>
+                           <div class="nav-section">Projects</div>
+                           <div class="proj-list">
+                               {WS-PROJECTS.map((p) => (
+                                   <a href={"/?project=" & p.code} class="proj-item">
+                                       <span class="dot" style={"background:" & p.color}></span>
+                                       <span class="proj-name">{p.name}</span>
+                                       <span class="proj-badge">{p.open_count}</span>
+                                   </a>
+                               ))}
+                           </div>
+                           <div class="sidebar-spacer"></div>
+                           <div class="sidebar-tools">
+                               <button type="button" class="btn btn-ghost btn-block" onClick={TOGGLE WS-THEME}>
+                                   {WS-THEME = 1 ? "☀ Light Theme" : "☾ Dark Theme"}
+                               </button>
+                               <a href="/_lyn/admin" class="btn btn-ghost btn-block">🛡 Admin Console</a>
+                               <a href="/_lyn/studio" class="btn btn-ghost btn-block">⚙ Lyn Studio</a>
+                           </div>
+                           <div class="persona-box">
+                               {WS-LOGGED = 1 ? (
+                                   <div>
+                                       <div class="persona-row">
+                                           <div class="avatar" style={"background:" & WS-USER.avatar_color}>{WS-USER.name.slice(0, 2).toUpperCase()}</div>
+                                           <div class="persona-meta">
+                                               <div class="persona-name">{WS-USER.name}</div>
+                                               <div class="persona-role">{WS-USER.role.toUpperCase()} · {WS-USER.title}</div>
+                                           </div>
+                                       </div>
+                                       <div class="persona-actions">
+                                           <button type="button" class="btn btn-sm btn-ghost" onClick={TOGGLE WS-SWITCHER}>
+                                               {WS-SWITCHER = 1 ? "Hide" : "Switch Role"}
+                                           </button>
+                                           <button type="button" class="btn btn-sm btn-ghost" onClick={CALL "signOutUser"; NAVIGATE "/login"}>
+                                               Sign Out
+                                           </button>
+                                       </div>
+                                       {WS-SWITCHER = 1 ? (
+                                           <div class="persona-list">
+                                               {WS-ACCOUNTS.map((acc) => (
+                                                   <button type="button" class="persona-opt" onClick={CALL "switchUser" USING acc.id; RELOAD}>
+                                                       <span>{acc.name}</span>
+                                                       <span class="pill pill-subtle">{acc.role}</span>
+                                                   </button>
+                                               ))}
+                                           </div>
+                                       ) : null}
+                                   </div>
+                               ) : (
+                                   <a href="/login" class="btn btn-primary btn-block">Sign In</a>
+                               )}
+                           </div>
+                       </aside>
+                   ) : null}
+                   <main class={WS-PATH = "/login" ? "main-area auth-main" : "main-area"}>{children}</main>
+               </div>
+           ).
+       END PROGRAM Layout.

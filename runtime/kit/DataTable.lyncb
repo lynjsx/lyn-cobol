@@ -1,0 +1,28 @@
+*> @Namespace("App.Components")
+*> Rows of a query, searched and sorted in the browser:
+*> <DataTable rows={WS-ROWS} columns={WS-COLS} />, where WS-COLS is JSON: [{"key":"name","label":"Name"}, ...]
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. DataTable.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-ROWS            PIC X(32768) VALUE "[]" IS JSON.
+       01 WS-COLUMNS         PIC X(2048)  VALUE "[]" IS JSON.
+       01 WS-SEARCH          PIC X(64)    VALUE SPACES IS STATE.
+       PROCEDURE DIVISION.
+       RENDER-COMPONENT.
+           CALL "LYN-PROP-GET" USING "rows" WS-ROWS
+           CALL "LYN-PROP-GET" USING "columns" WS-COLUMNS
+           RETURN (
+               <div class="data-table">
+                   <input type="search" placeholder="Search" value={WS-SEARCH} onInput={MOVE EVENT-VALUE TO WS-SEARCH} />
+                   <table class="table">
+                       <thead><tr>{WS-COLUMNS.map((c) => (<th>{c.label}</th>))}</tr></thead>
+                       <tbody>
+                           {WS-ROWS.filter((r) => WS-SEARCH = "" OR Object.values(r).join(" ").toLowerCase().includes(WS-SEARCH.toLowerCase())).map((r) => (
+                               <tr>{WS-COLUMNS.map((c) => (<td>{r[c.key]}</td>))}</tr>
+                           ))}
+                       </tbody>
+                   </table>
+               </div>
+           ).
+       END PROGRAM DataTable.

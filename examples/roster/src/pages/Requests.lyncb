@@ -1,0 +1,26 @@
+*> @Namespace("Roster.Pages")
+*> ShiftGrid Swaps & Time Off Page (/requests)
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. Requests.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-PTO             PIC X(4096) VALUE "[]" IS JSON.
+       01 WS-SWAPS           PIC X(4096) VALUE "[]" IS JSON.
+       PROCEDURE DIVISION.
+           CALL "LYN-PAGE-TITLE" USING "Swaps & Time Off — ShiftGrid"
+           CALL "LYN-DB-QUERY" USING "SELECT t.*, e.name AS emp_name FROM time_off t JOIN employees e ON t.employee_id=e.id ORDER BY t.id DESC" "[]" WS-PTO
+           CALL "LYN-DB-QUERY" USING "SELECT sw.*, r.name AS req_name, sh.work_date, sh.start_time, sh.end_time FROM shift_swaps sw JOIN employees r ON sw.requester_id=r.id JOIN shifts sh ON sw.shift_id=sh.id ORDER BY sw.id DESC" "[]" WS-SWAPS
+           RETURN (
+               <div class="page">
+                   <div class="page-head"><h1>Swaps &amp; Time Off</h1></div>
+                   <div class="panel">
+                       <div class="panel-head"><strong>Time-Off Requests ({WS-PTO.length})</strong></div>
+                       <div class="stack">{WS-PTO.map((p) => (<div class="row-item"><strong>{p.emp_name}</strong><span>{p.start_date} to {p.end_date} ({p.type})</span><span class="muted">{p.reason}</span><span class="pill">{p.status}</span></div>))}</div>
+                   </div>
+                   <div class="panel" style="margin-top:16px">
+                       <div class="panel-head"><strong>Shift Swaps ({WS-SWAPS.length})</strong></div>
+                       <div class="stack">{WS-SWAPS.map((sw) => (<div class="row-item"><strong>{sw.req_name}</strong><span>{sw.work_date} {sw.start_time}–{sw.end_time}</span><span class="muted">{sw.reason}</span><span class="pill">{sw.status}</span></div>))}</div>
+                   </div>
+               </div>
+           ).
+       END PROGRAM Requests.

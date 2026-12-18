@@ -1,0 +1,38 @@
+*> @Namespace("Kanban.Pages")
+*> SprintFlow Sprints & Backlog Page (/sprints)
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. Sprints.
+
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-SPRINTS         PIC X(8192) VALUE "[]" IS JSON.
+       01 WS-BACKLOG         PIC X(8192) VALUE "[]" IS JSON.
+
+       PROCEDURE DIVISION.
+       RENDER-COMPONENT.
+           CALL "LYN-PAGE-TITLE" USING "Sprints & Backlog — SprintFlow"
+           CALL "LYN-DB-QUERY" USING "SELECT s.*, p.code AS project_code, (SELECT COUNT(*) FROM tasks t WHERE t.sprint_id=s.id) AS task_count FROM sprints s JOIN projects p ON s.project_id=p.id ORDER BY s.id ASC" "[]" WS-SPRINTS
+           CALL "LYN-DB-QUERY" USING "SELECT t.*, p.code AS project_code FROM tasks t JOIN projects p ON t.project_id=p.id WHERE t.sprint_id IS NULL ORDER BY t.id ASC" "[]" WS-BACKLOG
+           RETURN (
+               <div class="page">
+                   <div class="page-head"><div><div class="kicker">ITERATIONS &amp; PLANNING</div><h1>Sprints &amp; Backlog</h1></div></div>
+                   <div class="card-grid">
+                       {WS-SPRINTS.map((s) => (
+                           <div class="panel">
+                               <div class="panel-head"><strong>{s.name}</strong><span class="pill">{s.status}</span></div>
+                               <p class="muted">{s.goal}</p>
+                               <div class="small muted">{s.project_code} · {s.start_date} to {s.end_date} · {s.task_count} tasks</div>
+                           </div>
+                       ))}
+                   </div>
+                   <div class="panel" style="margin-top:20px">
+                       <div class="panel-head"><strong>Unscheduled Backlog ({WS-BACKLOG.length})</strong></div>
+                       <div class="stack">
+                           {WS-BACKLOG.map((t) => (
+                               <div class="row-item"><span class="task-code">{t.code}</span><span>{t.title}</span><span class="pill pill-subtle">{t.story_points} pts</span></div>
+                           ))}
+                       </div>
+                   </div>
+               </div>
+           ).
+       END PROGRAM Sprints.

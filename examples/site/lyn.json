@@ -1,0 +1,5 @@
+{
+  "name": "Tea shop",
+  "database": ":memory:",
+  "port": 8081
+}

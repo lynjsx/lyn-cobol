@@ -1,0 +1,19 @@
+*> @Namespace("App.Components")
+*> Shows the context "toast" until it is closed. Put <Toast /> in the layout; any component with
+*>     01 WS-TOAST PIC X(256) VALUE SPACES IS CONTEXT "toast".
+*> shows a message with onClick={MOVE "Saved" TO WS-TOAST}
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. Toast.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-TOAST           PIC X(256) VALUE SPACES IS CONTEXT "toast".
+       PROCEDURE DIVISION.
+       RENDER-COMPONENT.
+           RETURN (
+               <div class="toasts" aria-live="polite">
+                   {WS-TOAST != "" ? (
+                       <div class="toast">{WS-TOAST} <button type="button" class="btn btn-sm" onClick={MOVE SPACES TO WS-TOAST}>Close</button></div>
+                   ) : null}
+               </div>
+           ).
+       END PROGRAM Toast.

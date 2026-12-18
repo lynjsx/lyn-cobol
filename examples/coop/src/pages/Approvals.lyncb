@@ -1,0 +1,57 @@
+*> @Namespace("Coop.Pages")
+*> @Use("Coop.Store")
+*> BayaniCoop Approvals Queue (/approvals)
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. Approvals.
+
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-MEM             PIC X(2048) VALUE SPACES.
+       01 WS-P1              PIC X(64)   VALUE SPACES.
+       01 WS-STAFF-OK        BINARY-LONG VALUE 0.
+       01 WS-PEND-MEMBERS    PIC X(8192) VALUE "[]" IS JSON.
+       01 WS-PEND-LOANS      PIC X(8192) VALUE "[]" IS JSON.
+
+       PROCEDURE DIVISION.
+       RENDER-COMPONENT.
+           CALL "LYN-PAGE-TITLE" USING "Approvals Queue — BayaniCoop"
+           CALL "PAGE-MEMBER" USING WS-MEM WS-P1 WS-STAFF-OK
+           IF WS-MEM = SPACES
+               GOBACK
+           END-IF
+           IF WS-STAFF-OK = 0
+               RETURN (
+                   <div class="alert alert-warning">Only staff and board members can see the approvals queue.</div>
+               ).
+           END-IF
+           CALL "LYN-DB-QUERY" USING "SELECT member_code, name, email, pledged_cbu FROM members WHERE status='pending'" "[]" WS-PEND-MEMBERS
+           CALL "LYN-DB-QUERY" USING
+               "SELECT l.*, m.name AS member_name FROM loans l JOIN members m ON l.member_id=m.id WHERE l.status='pending_approval'"
+               "[]" WS-PEND-LOANS
+           RETURN (
+               <div>
+                   <div class="card">
+                       <h3>Pending Members ({WS-PEND-MEMBERS.length})</h3>
+                       <table class="table">
+                           <thead><tr><th>Code</th><th>Applicant</th><th>Email</th><th>Pledged CBU</th></tr></thead>
+                           <tbody>
+                               {WS-PEND-MEMBERS.map((u) => (
+                                   <tr><td>{u.member_code}</td><td>{u.name}</td><td>{u.email}</td><td>{Fmt.money(u.pledged_cbu, "₱")}</td></tr>
+                               ))}
+                           </tbody>
+                       </table>
+                   </div>
+                   <div class="card" style="margin-top:20px">
+                       <h3>Pending Loans ({WS-PEND-LOANS.length})</h3>
+                       <table class="table">
+                           <thead><tr><th>Loan No.</th><th>Member</th><th>Principal</th><th>Purpose</th></tr></thead>
+                           <tbody>
+                               {WS-PEND-LOANS.map((l) => (
+                                   <tr><td>{l.loan_no}</td><td>{l.member_name}</td><td>{Fmt.money(l.principal, "₱")}</td><td>{l.purpose}</td></tr>
+                               ))}
+                           </tbody>
+                       </table>
+                   </div>
+               </div>
+           ).
+       END PROGRAM Approvals.

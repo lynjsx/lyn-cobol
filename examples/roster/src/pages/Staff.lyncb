@@ -1,0 +1,25 @@
+*> @Namespace("Roster.Pages")
+*> @Use("Roster.Components")
+*> ShiftGrid Staff & Departments Page (/staff)
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. Staff.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-DEPTS           PIC X(2048) VALUE "[]" IS JSON.
+       01 WS-STAFF           PIC X(8192) VALUE "[]" IS JSON.
+       PROCEDURE DIVISION.
+           CALL "LYN-PAGE-TITLE" USING "Staff & Departments — ShiftGrid"
+           CALL "LYN-DB-QUERY" USING "SELECT * FROM departments ORDER BY id ASC" "[]" WS-DEPTS
+           CALL "LYN-DB-QUERY" USING "SELECT e.id, e.name, e.title, e.hourly_rate, e.max_hours_week, e.skills, d.code AS dept_code FROM employees e JOIN departments d ON e.department_id=d.id ORDER BY e.id ASC" "[]" WS-STAFF
+           RETURN (
+               <div class="page">
+                   <div class="page-head"><h1>Staff &amp; Departments ({WS-STAFF.length})</h1></div>
+                   <div class="kpi-grid">{WS-DEPTS.map((d) => (<div class="kpi-card"><div class="kpi-label">{d.code} · Min {d.min_daily_staff}/day</div><div class="kpi-value">{d.name}</div><div class="small muted">Budget: ${d.weekly_budget}/wk</div></div>))}</div>
+                   <div class="panel" style="margin-top:16px">
+                       <div class="panel-head"><strong>Directory</strong></div>
+                       <div class="stack">{WS-STAFF.map((e) => (<div class="row-item"><strong>{e.name}</strong><span class="pill pill-subtle">{e.dept_code}</span><span>{e.title}</span><span class="small muted">${e.hourly_rate}/hr · max {e.max_hours_week}h · {e.skills}</span></div>))}</div>
+                   </div>
+                   <ShiftCheck />
+               </div>
+           ).
+       END PROGRAM Staff.

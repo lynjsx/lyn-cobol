@@ -1,0 +1,62 @@
+*> @Namespace("Coop.Pages")
+*> @Use("Coop.Store")
+*> BayaniCoop Dashboard (/)
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. Index.
+
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-MEM             PIC X(2048) VALUE SPACES IS JSON.
+       01 WS-P1              PIC X(64)   VALUE SPACES.
+       01 WS-STAFF-OK        BINARY-LONG VALUE 0.
+       01 WS-LOANS           PIC X(16384) VALUE "[]" IS JSON.
+       01 WS-LEDGER          PIC X(16384) VALUE "[]" IS JSON.
+
+       PROCEDURE DIVISION.
+       RENDER-COMPONENT.
+           CALL "LYN-PAGE-TITLE" USING "Dashboard — BayaniCoop"
+           CALL "PAGE-MEMBER" USING WS-MEM WS-P1 WS-STAFF-OK
+           IF WS-MEM = SPACES
+               GOBACK
+           END-IF
+           CALL "LYN-DB-QUERY" USING
+               "SELECT l.*, c.name AS config_name FROM loans l JOIN loan_configs c ON l.config_id=c.id WHERE l.member_id=? ORDER BY l.id DESC"
+               WS-P1 WS-LOANS
+           CALL "LYN-DB-QUERY" USING
+               "SELECT * FROM ledger WHERE member_id=? ORDER BY id DESC LIMIT 10"
+               WS-P1 WS-LEDGER
+           RETURN (
+               <div>
+                   <div class="stat-grid">
+                       <div class="stat-card"><div class="stat-label">Share Capital (CBU)</div><div class="stat-value">{Fmt.money(WS-MEM.share_capital, "₱")}</div></div>
+                       <div class="stat-card"><div class="stat-label">Regular Savings</div><div class="stat-value">{Fmt.money(WS-MEM.regular_savings, "₱")}</div></div>
+                       <div class="stat-card"><div class="stat-label">Time Deposit</div><div class="stat-value">{Fmt.money(WS-MEM.time_deposit, "₱")}</div></div>
+                       <div class="stat-card"><div class="stat-label">Reward Points</div><div class="stat-value">{WS-MEM.reward_points} pts</div></div>
+                   </div>
+
+                   <div class="card" style="margin-top:20px">
+                       <div class="card-header"><h3>Active Loans ({WS-LOANS.length})</h3><a class="btn btn-sm btn-primary" href="/loans">Apply for Loan</a></div>
+                       <table class="table">
+                           <thead><tr><th>Loan No.</th><th>Product</th><th>Principal</th><th>Monthly (COMP-3)</th><th>Outstanding</th><th>Status</th></tr></thead>
+                           <tbody>
+                               {WS-LOANS.map((l) => (
+                                   <tr><td>{l.loan_no}</td><td>{l.config_name}</td><td>{Fmt.money(l.principal, "₱")}</td><td>{Fmt.money(l.monthly_payment, "₱")}</td><td>{Fmt.money(l.outstanding_balance, "₱")}</td><td><span class="badge">{l.status}</span></td></tr>
+                               ))}
+                           </tbody>
+                       </table>
+                   </div>
+
+                   <div class="card" style="margin-top:20px">
+                       <div class="card-header"><h3>Recent Ledger</h3><a class="btn btn-sm" href="/export/ledger.csv">Export CSV</a></div>
+                       <table class="table">
+                           <thead><tr><th>Date</th><th>Type</th><th>Amount</th><th>Note</th></tr></thead>
+                           <tbody>
+                               {WS-LEDGER.map((r) => (
+                                   <tr><td>{r.created_at}</td><td><span class="badge">{r.type}</span></td><td>{Fmt.money(r.amount, "₱")}</td><td>{r.note}</td></tr>
+                               ))}
+                           </tbody>
+                       </table>
+                   </div>
+               </div>
+           ).
+       END PROGRAM Index.

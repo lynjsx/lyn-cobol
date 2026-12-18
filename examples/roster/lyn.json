@@ -1,0 +1,9 @@
+{
+  "name": "ShiftGrid",
+  "database": "data/roster.sqlite",
+  "sessionCookie": "shiftgrid_session",
+  "port": 8083,
+  "auth": {
+    "table": "employees"
+  }
+}

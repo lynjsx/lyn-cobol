@@ -1,0 +1,29 @@
+*> @Namespace("App.Components")
+*> A button that opens a dialog: <Modal label="Terms" title="Terms of sale" text="Goods can be returned ..." />
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. Modal.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-LABEL           PIC X(64)   VALUE "Open".
+       01 WS-TITLE           PIC X(128)  VALUE SPACES.
+       01 WS-TEXT            PIC X(2048) VALUE SPACES.
+       01 WS-OPEN            PIC 9(1)    VALUE 0 IS STATE.
+       PROCEDURE DIVISION.
+       RENDER-COMPONENT.
+           CALL "LYN-PROP-GET" USING "label" WS-LABEL
+           CALL "LYN-PROP-GET" USING "title" WS-TITLE
+           CALL "LYN-PROP-GET" USING "text" WS-TEXT
+           RETURN (
+               <div class="modal-wrap">
+                   <button type="button" class="btn" onClick={MOVE 1 TO WS-OPEN}>{WS-LABEL}</button>
+                   {WS-OPEN = 1 ? (
+                       <div class="modal" role="dialog" aria-modal="true" aria-label={WS-TITLE}
+                            onKeyDown={IF EVENT-KEY = "Escape" MOVE 0 TO WS-OPEN END-IF}>
+                           <h3>{WS-TITLE}</h3>
+                           <p>{WS-TEXT}</p>
+                           <button type="button" class="btn btn-primary" autofocus onClick={MOVE 0 TO WS-OPEN}>Close</button>
+                       </div>
+                   ) : null}
+               </div>
+           ).
+       END PROGRAM Modal.
