@@ -930,8 +930,25 @@ void lyn_live_allow_channel(LynLive *l, const char *channel_or_prefix, const cha
     pthread_mutex_unlock(&l->mu);
 }
 
+/* "owner": of "job:<number>" the account that queued the job, of any other channel the id after the last ':' */
+static bool live_is_owner(LynLive *l, const char *channel, const char *user_id) {
+    if (!user_id || !*user_id) return false;
+    if (strncmp(channel, "job:", 4) == 0) {
+        char *end = NULL;
+        long long id = strtoll(channel + 4, &end, 10);
+        if (id <= 0 || *end || !l->job_owner) return false;
+        char *owner = l->job_owner(l->queue, id);
+        bool same = owner && strcmp(owner, user_id) == 0;
+        free(owner);
+        return same;
+    }
+    const char *colon = strrchr(channel, ':');
+    return colon && strcmp(colon + 1, user_id) == 0;
+}
+
 bool lyn_live_authorize(LynLive *l, const char *channel, const char *user_id, const char *user_role) {
     if (!l || !channel || !*channel) return false;
+    bool is_owner = live_is_owner(l, channel, user_id); /* asks the queue, so before the lock */
     /* H-19: Deny by default unless an explicit channel rule matches */
     pthread_mutex_lock(&l->mu);
     bool allowed = false;
@@ -945,11 +962,7 @@ bool lyn_live_authorize(LynLive *l, const char *channel, const char *user_id, co
         if (strcmp(pol, "public") == 0) { allowed = true; break; }
         if (strcmp(pol, "auth") == 0 && user_id && *user_id) { allowed = true; break; }
         if (strncmp(pol, "role:", 5) == 0 && user_role && strcmp(user_role, pol + 5) == 0) { allowed = true; break; }
-        if (strcmp(pol, "owner") == 0 && user_id && *user_id) {
-            /* channel format: "user:<id>" or "job:<id>" */
-            const char *colon = strrchr(channel, ':');
-            if (colon && strcmp(colon + 1, user_id) == 0) { allowed = true; break; }
-        }
+        if (strcmp(pol, "owner") == 0 && is_owner) { allowed = true; break; }
     }
     pthread_mutex_unlock(&l->mu);
     return allowed;

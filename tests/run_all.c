@@ -333,6 +333,24 @@ static void test_batteries(void) {
     LynVal *owned = lyn_queue_get_job(&q, jid, "owner-1", false);
     CHECK(owned != NULL, "Queue owner jobGuard allows owner");
     lyn_free(owned);
+
+    /* The progress of a job: for the account that queued it, whatever its number is */
+    char job_ch[32], job_nr[24];
+    snprintf(job_ch, sizeof(job_ch), "job:%lld", (long long)jid);
+    snprintf(job_nr, sizeof(job_nr), "%lld", (long long)jid);
+    CHECK(!lyn_live_authorize(&live, job_ch, "owner-1", "member"), "A job's channel is closed without a rule");
+    lyn_live_allow_channel(&live, "job:*", "owner");
+    lyn_live_allow_channel(&live, "user:*", "owner");
+    CHECK(lyn_live_authorize(&live, job_ch, "owner-1", "member"), "owner: the account that queued the job sees its progress");
+    CHECK(!lyn_live_authorize(&live, job_ch, job_nr, "member"), "owner: an account whose id is the job's number doesn't");
+    CHECK(!lyn_live_authorize(&live, job_ch, "", ""), "owner: nor does a visitor");
+    CHECK(!lyn_live_authorize(&live, "job:999", "999", "member"), "owner: nor anyone for a job that doesn't exist");
+    CHECK(!lyn_live_authorize(&live, "job:", "", "member") && !lyn_live_authorize(&live, "job:1x", "1x", "member"), "owner: a job's name is a number");
+    int64_t free_job = lyn_queue_push(&q, "export", NULL, 5, 0, NULL, NULL, 2);
+    snprintf(job_ch, sizeof(job_ch), "job:%lld", (long long)free_job);
+    snprintf(job_nr, sizeof(job_nr), "%lld", (long long)free_job);
+    CHECK(!lyn_live_authorize(&live, job_ch, job_nr, "member"), "owner: a job without an owner is nobody's");
+    CHECK(lyn_live_authorize(&live, "user:7", "7", "member") && !lyn_live_authorize(&live, "user:7", "8", "member"), "owner: user:<id> is that account's");
     lyn_queue_free(&q);
     lyn_live_free(&live);
 

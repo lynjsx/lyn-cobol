@@ -40,10 +40,20 @@ static const char *QUEUE_SQL =
 
 static int64_t now_s(void) { return (int64_t)time(NULL); }
 
+/* For live channels with the policy "owner": who may see the progress of this job */
+static char *job_owner(void *queue, int64_t job_id) {
+    LynVal *j = lyn_queue_get_job((LynQueue *)queue, job_id, NULL, true);
+    const char *owner = lyn_obj_get_str(j, "owner_id", "");
+    char *out = *owner ? lyn_strdup(owner) : NULL;
+    lyn_free(j);
+    return out;
+}
+
 void lyn_queue_init(LynQueue *q, LynDb *db, LynLive *live) {
     memset(q, 0, sizeof(*q));
     q->db = db;
     q->live = live;
+    if (live) { live->queue = q; live->job_owner = job_owner; }
     q->mem_jobs = lyn_arr();
     q->next_id = 1;
     pthread_mutex_init(&q->mu, NULL);
@@ -62,6 +72,7 @@ void lyn_queue_init(LynQueue *q, LynDb *db, LynLive *live) {
 
 void lyn_queue_free(LynQueue *q) {
     if (!q) return;
+    if (q->live && q->live->queue == q) { q->live->queue = NULL; q->live->job_owner = NULL; }
     pthread_mutex_destroy(&q->mu);
     lyn_free(q->mem_jobs);
     memset(q, 0, sizeof(*q));
