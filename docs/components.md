@@ -45,6 +45,63 @@ A program with `RETURN ( ... ).` is a component. In `src/pages` it is a page; el
        END PROGRAM orderTickets.
 ```
 
+## Values from the tag, and children
+
+```cobol
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. Panel.
+
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-TITLE           PIC X(60)  VALUE "Untitled".
+       01 WS-LEVEL           BINARY-LONG VALUE 1.
+
+       PROCEDURE DIVISION.
+           CALL "LYN-PROP-GET" USING "title" WS-TITLE
+           CALL "LYN-PROP-INT" USING "level" WS-LEVEL
+           RETURN (
+               <section class={"panel level-" & WS-LEVEL}>
+                   <h2>{WS-TITLE}</h2>
+                   {children}
+               </section>
+           ).
+       END PROGRAM Panel.
+
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. PanelPage.
+
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-NAMES           PIC X(100) VALUE '["Ann","Bob"]' IS JSON.
+
+       PROCEDURE DIVISION.
+           RETURN (
+               <>
+                   <Panel title="People" level={2}>
+                       <ul>{WS-NAMES.map((n, i) => (<li key={n}>{i + 1}. {n}</li>))}</ul>
+                   </Panel>
+                   <Panel><p>No title given</p></Panel>
+               </>
+           ).
+       END PROGRAM PanelPage.
+```
+
+What the tag doesn't give leaves the field at its `VALUE`.
+
+## Markup
+
+```jsx
+<>two elements <b>side by side</b></>
+{WS-ROWS.length = 0 ? <p>None</p> : null}
+<p class={WS-DONE = 1 ? "done" : "open"} style={"width:" & WS-PERCENT & "%"}>{WS-PERCENT}%</p>
+<input disabled={WS-LOCKED = 1} />
+one{" "}two
+<article html={WS-TRUSTED-HTML} />
+```
+
+Text is escaped, and an address like `javascript:...` becomes `#`. `html={...}` writes HTML as it is: only for HTML that
+you made, never for a visitor's text.
+
 ## Fields
 
 | | |
@@ -101,6 +158,7 @@ file work on both sides:
 
 `onClick`, `onInput`, `onChange`, `onSubmit` and the others take COBOL statements; `;` may stand between them.
 Besides the usual verbs: `TOGGLE WS-OPEN`, `MOVE EVENT-VALUE TO WS-NAME`, `PREVENT-DEFAULT`, `NAVIGATE "/path"`, `RELOAD`.
+[What works in the browser](browser-code.md) has them all, and [Forms](forms.md) more about fields.
 
 ```jsx
 <form onSubmit={PREVENT-DEFAULT;
@@ -113,7 +171,7 @@ Besides the usual verbs: `TOGGLE WS-OPEN`, `MOVE EVENT-VALUE TO WS-NAME`, `PREVE
 ## Namespaces
 
 `*> @Namespace("Shop.Components")` above the first program names the file; `*> @Use("Shop.Components.Tickets")` in
-another file brings the tag `<Tickets />` there.
+another file brings the tag `<Tickets />` there. `@Use("Shop.Components")` brings all of that namespace.
 
 ## Not possible
 

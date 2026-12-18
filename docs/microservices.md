@@ -1,87 +1,32 @@
-# Endpoints, jobs and schedules
+# Splitting an app
 
-## An endpoint
-
-```cobol
-*> @Endpoint(GET, "/api/hello")
-       IDENTIFICATION DIVISION.
-       PROGRAM-ID. API-HELLO.
-
-       DATA DIVISION.
-       WORKING-STORAGE SECTION.
-       01 WS-NAME            PIC X(40)  VALUE "world".
-       01 WS-OUT             PIC X(200) VALUE "{}".
-
-       PROCEDURE DIVISION.
-           CALL "LYN-QUERY-GET" USING "name" WS-NAME
-           CALL "LYN-JSON-SET-TEXT" USING WS-OUT "hello" WS-NAME
-           CALL "LYN-RES-JSON" USING WS-OUT
-           GOBACK.
-       END PROGRAM API-HELLO.
-```
-
-Form posts from another site are refused. Build JSON with `LYN-JSON-*`, not with `STRING`.
-
-## Jobs and the clock
+Mark what other services would need:
 
 ```cobol
-*> @Endpoint(POST, "/api/report")
+*> @Service
 *> @Auth
+*> @Params(sku: string)
        IDENTIFICATION DIVISION.
-       PROGRAM-ID. API-REPORT.
+       PROGRAM-ID. stockOf.
 
        DATA DIVISION.
        WORKING-STORAGE SECTION.
-       01 WS-JOB             BINARY-DOUBLE VALUE 0.
+       01 WS-SKU             PIC X(20)  VALUE SPACES.
 
        PROCEDURE DIVISION.
-           CALL "LYN-QUEUE-PUSH" USING "make_report" "[""December""]" WS-JOB
-           CALL "LYN-RES-JSON" USING "{""ok"":true}"
+           CALL "LYN-RPC-ARG-STR" USING 1 WS-SKU
+           CALL "LYN-RPC-RETURN-TEXT" USING WS-SKU
            GOBACK.
-       END PROGRAM API-REPORT.
-
-*> @Job("make_report")
-       IDENTIFICATION DIVISION.
-       PROGRAM-ID. MAKE-REPORT.
-
-       DATA DIVISION.
-       WORKING-STORAGE SECTION.
-       01 WS-MONTH           PIC X(20)  VALUE SPACES.
-
-       PROCEDURE DIVISION.
-           CALL "LYN-RPC-ARG-STR" USING 1 WS-MONTH
-           CALL "LYN-JOB-PROGRESS" USING 50 "Half way"
-           CALL "LYN-RPC-RETURN-TEXT" USING WS-MONTH
-           GOBACK.
-       END PROGRAM MAKE-REPORT.
-
-*> @Scheduled("30 8 * * 1-5")
-       IDENTIFICATION DIVISION.
-       PROGRAM-ID. EVERY-MORNING.
-
-       PROCEDURE DIVISION.
-           DISPLAY "Good morning"
-           GOBACK.
-       END PROGRAM EVERY-MORNING.
+       END PROGRAM stockOf.
 ```
 
-- `lyncb serve` runs jobs and schedules itself. COBOL runs one program at a time, so **visitors wait while a job runs**.
-  For long work set `LYN_JOBS=off` for the server and start `lyncb queue:work`. That process runs jobs only: with
-  `LYN_JOBS=off` nothing runs `@Scheduled` programs.
-- A job gets 300 seconds; every `LYN-JOB-PROGRESS` starts them anew. After that another worker may take the job over,
-  and what the first one still reports is dropped. So a job can run twice: write it so that this does no harm.
-- A job that fails is tried 3 times, with 10 and then 20 seconds between. After that its status is `dead`.
-- Each server runs the schedule: with two servers, a `@Scheduled` program runs twice.
+```bash
+lyncb split:plan        # lists the programs with @Service and their files
+lyncb service:keygen    # makes keys for signed requests
+```
 
-## Settings
-
-| | |
-|---|---|
-| `LYN_JOBS` | `on` or `off` |
-| `MAIL_DRIVER` | `log` (a file; the default in development), `smtp`, `none` (the default in production) |
-| `MAIL_FROM`, `SMTP_HOST`, `SMTP_PORT` | for `smtp`: a relay on this computer or network, without TLS |
-| `CACHE_DRIVER` | `memory`, `file`, `redis` |
-| `REDIS_HOST`, `REDIS_PORT` | for `redis` |
+That is a plan, not a split: `@Service` changes nothing while the app runs. To talk to a COBOL app from another program,
+give it an [endpoint](endpoints.md).
 
 ## Only in C
 

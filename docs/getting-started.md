@@ -1,10 +1,20 @@
 # Getting started
 
+You need GnuCOBOL 3.1.2 or later, a C11 compiler and SQLite 3:
+
 ```bash
+brew install gnucobol                                              # macOS
+sudo apt-get install gnucobol3 libsqlite3-dev build-essential      # Ubuntu, Debian
+```
+
+```bash
+git clone https://github.com/lynjsx/lyn-cobol && cd lyn-cobol
 make
 ./bin/lyncb new my-app
 ./bin/lyncb serve my-app
 ```
+
+Open http://127.0.0.1:8080. The guides write `lyncb` for `./bin/lyncb`: put `bin` into your `PATH`, or make a link to it.
 
 `serve` compiles the app and compiles it again when a file changes; a mistake is shown in the browser.
 
@@ -54,15 +64,8 @@ make
 
 Values go into SQL through `?` and a JSON list, never by `STRING`.
 
-## Commands
+## Next
 
-| | |
-|---|---|
-| `lyncb new <dir>` | a new project; leaves a folder that exists alone |
-| `lyncb serve [dir] [--port N] [--host A]` | run it |
-| `lyncb check [dir]` | report mistakes |
-| `lyncb list [dir]` | pages, endpoints, and the functions a browser may call |
-| `lyncb queue:work [dir] [--once]` | run jobs in a process of their own |
-| `lyncb queue:stats [dir]`, `lyncb schedule:list [dir]` | what waits, what runs by the clock |
-| `lyncb ui:list`, `lyncb ui:add <Name> [dir]` | copy a ready-made component into the app |
-| `lyncb lsp` | mistakes while typing, for editors |
+- [Pages and addresses](pages.md), [Components](components.md), [Server functions](server-functions.md)
+- [Database](database.md), [Signing in](auth.md), [Every command](cli.md)
+- Four whole apps are in `examples/`: `./bin/lyncb serve examples/kanban`
