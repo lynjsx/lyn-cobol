@@ -41,17 +41,17 @@ ${body}
        END PROGRAM ${name}.
 `;
 
-// A test that stops half-way leaves no server on the port for the next one
-const servers = new Set();
-process.on('exit', () => servers.forEach(p => p.kill()));
+// A test that stops half-way leaves no server and no Chrome on their ports for the next one
+const running = new Set();
+process.on('exit', () => running.forEach(p => p.kill()));
 
 export async function serve(dir, port, options = {}) {
   const p = spawn(options.bin || LYNCB, ['serve', dir, '--port', String(port)], { cwd: options.cwd || ROOT, env: { ...process.env, ...options.env } });
-  servers.add(p);
+  running.add(p);
   const s = { port, base: `http://127.0.0.1:${port}`, log: '', process: p, ended: null };
   p.stdout.on('data', d => s.log += d);
   p.stderr.on('data', d => s.log += d);
-  const closed = new Promise(r => p.on('close', code => { s.ended = code; servers.delete(p); r(); }));
+  const closed = new Promise(r => p.on('close', code => { s.ended = code; running.delete(p); r(); }));
   s.stop = async () => { if (s.ended === null) p.kill('SIGTERM'); await closed; };
   for (let i = 0; i < 400; i++) {
     if (s.ended !== null) throw new Error(`the server of ${dir} ended with ${s.ended}:\n${s.log}`);
@@ -94,14 +94,16 @@ export async function chrome(port) {
   if (!CHROME) return null;
   const dir = fs.mkdtempSync(path.join(ROOT, 'build/tmp/chrome-'));
   const p = spawn(CHROME, ['--headless=new', `--remote-debugging-port=${port}`, `--user-data-dir=${dir}`, '--no-first-run', '--disable-gpu', '--disable-background-networking', '--disable-background-timer-throttling', '--disable-renderer-backgrounding', 'about:blank'], { stdio: 'ignore' });
-  const closed = new Promise(r => p.on('close', r));
+  running.add(p);
+  const sockets = [], closed = new Promise(r => p.on('close', () => { running.delete(p); r(); }));
   for (let i = 0; ; i++) {
-    try { await fetch(`http://127.0.0.1:${port}/json/version`); break; } catch { if (i > 200) throw new Error('Chrome does not start'); await sleep(50); }
+    try { await fetch(`http://127.0.0.1:${port}/json/version`); break; } catch { if (i > 600) throw new Error('Chrome does not start'); await sleep(100); }
   }
   return {
     async page() {
       const t = await (await fetch(`http://127.0.0.1:${port}/json/new?about:blank`, { method: 'PUT' })).json();
       const ws = new WebSocket(t.webSocketDebuggerUrl);
+      sockets.push(ws);
       await new Promise(r => ws.addEventListener('open', r));
       let id = 0;
       const waiting = new Map(), errors = [], loads = [];
@@ -128,6 +130,7 @@ export async function chrome(port) {
       };
     },
     async close() {
+      sockets.forEach(ws => ws.close());
       p.kill();
       await closed;
       // Chrome's other processes end a little later and may still write
