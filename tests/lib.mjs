@@ -41,16 +41,23 @@ ${body}
        END PROGRAM ${name}.
 `;
 
+// A test that stops half-way leaves no server on the port for the next one
+const servers = new Set();
+process.on('exit', () => servers.forEach(p => p.kill()));
+
 export async function serve(dir, port, options = {}) {
   const p = spawn(options.bin || LYNCB, ['serve', dir, '--port', String(port)], { cwd: options.cwd || ROOT, env: { ...process.env, ...options.env } });
+  servers.add(p);
   const s = { port, base: `http://127.0.0.1:${port}`, log: '', process: p, ended: null };
   p.stdout.on('data', d => s.log += d);
   p.stderr.on('data', d => s.log += d);
-  const closed = new Promise(r => p.on('close', code => { s.ended = code; r(); }));
+  const closed = new Promise(r => p.on('close', code => { s.ended = code; servers.delete(p); r(); }));
   s.stop = async () => { if (s.ended === null) p.kill('SIGTERM'); await closed; };
   for (let i = 0; i < 400; i++) {
     if (s.ended !== null) throw new Error(`the server of ${dir} ended with ${s.ended}:\n${s.log}`);
-    try { await ask(s, '/_lyn/health'); return s; } catch { await sleep(50); }
+    // "Listening" too: the answer could come from another server on that port
+    if (s.log.includes('Listening on')) try { await ask(s, '/_lyn/health'); return s; } catch { /* not yet */ }
+    await sleep(50);
   }
   await s.stop();
   throw new Error(`the server of ${dir} doesn't answer:\n${s.log}`);
@@ -120,7 +127,12 @@ export async function chrome(port) {
         async until(e, what = e) { for (let i = 0; i < 200; i++) { if (await js(e)) return; await sleep(25); } throw new Error(`never came true: ${what}`); },
       };
     },
-    async close() { p.kill(); await closed; fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 }); },
+    async close() {
+      p.kill();
+      await closed;
+      // Chrome's other processes end a little later and may still write
+      for (let i = 0; i < 40; i++) { try { fs.rmSync(dir, { recursive: true, force: true }); return; } catch { await sleep(100); } }
+    },
   };
 }
 

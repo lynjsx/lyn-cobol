@@ -46,11 +46,11 @@ that runs on the server; the parts that react to clicks also become a little Jav
        END PROGRAM orderTickets.
 ```
 
-This is an early release. It has been run on macOS; the Linux build is set up in CI and hasn't been tried elsewhere.
+This is an early release. Every change is tested on macOS and Ubuntu.
 
 ## Start
 
-You need GnuCOBOL 3.2, a C11 compiler and SQLite 3. `brew install gnucobol` on macOS; on Ubuntu
+You need GnuCOBOL 3.1.2 or later, a C11 compiler and SQLite 3. `brew install gnucobol` on macOS; on Ubuntu
 `apt-get install gnucobol3 libsqlite3-dev build-essential`.
 
 ```bash
