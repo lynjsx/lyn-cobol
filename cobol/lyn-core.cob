@@ -8,7 +8,7 @@ DATA DIVISION.
 LINKAGE SECTION.
 01  LK-OUT              PIC X(64).
 PROCEDURE DIVISION USING LK-OUT.
-    MOVE "lyn-cobol 0.1.1 (GnuCOBOL 3.2 Free-Format + .lyncb)" TO LK-OUT
+    MOVE "lyn-cobol 0.1.2 (GnuCOBOL 3.2 Free-Format + .lyncb)" TO LK-OUT
     GOBACK.
 END PROGRAM LYN-COBOL-VERSION.
 
