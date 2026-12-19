@@ -29,13 +29,27 @@
     // A page of its own, without scripts and without this site's cookies
     html: v => { const f = el('iframe'); f.setAttribute('sandbox', ''); f.srcdoc = show(v); return f; },
   };
+  const post = (what, body) => fetch(`/_lyn/admin/api/${what}`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Lyn-Admin': '1' }, body: JSON.stringify(body) });
+  document.addEventListener('submit', async e => {
+    if (e.target.id !== 'signin') return;
+    e.preventDefault();
+    const f = e.target, b = f.querySelector('button'), why = f.querySelector('#why');
+    b.disabled = true; why.textContent = '';
+    try {
+      const a = await (await post('login', { username: f.username.value, password: f.password.value })).json();
+      if (a.ok) return location.reload();
+      why.textContent = a.error;
+    } catch { why.textContent = 'No answer from the server'; }
+    b.disabled = false;
+  });
   document.addEventListener('click', async e => {
+    if (e.target.id === 'signout') { await post('logout', {}); location.reload(); return; }
     const b = e.target.closest('button[data-view]');
     if (!b) return;
     const out = b.closest('section').querySelector('.out');
     b.disabled = true;
     try {
-      const r = await fetch('/_lyn/admin/api/call', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Lyn-Admin': '1' }, body: JSON.stringify({ fn: b.dataset.view, args: [] }) });
+      const r = await post('call', { fn: b.dataset.view, args: [] });
       const a = await r.json();
       if (!a.ok) throw new Error(a.error || `HTTP ${r.status}`);
       const how = RENDER[b.dataset.renderer] || (Array.isArray(a.result) ? RENDER.table : RENDER.kv);

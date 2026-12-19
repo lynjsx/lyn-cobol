@@ -216,6 +216,41 @@ try {
   const home = await ask(s, '/');
   check(!/hmr|nav\.js/.test(home.text) && home.headers['strict-transport-security'] && home.headers['x-content-type-options'] === 'nosniff' && home.headers['x-frame-options'] === 'DENY', 'S3: no development code on a page, and the security headers', home.headers);
 } finally { await s.stop(); }
+// The account of the settings
+const PASSWORD = 'a-password-from-the-settings';
+const enter = (s, body, headers = {}, what = 'login') => ask(s, `/_lyn/admin/api/${what}`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Lyn-Admin': '1', ...headers }, body: JSON.stringify(body) });
+s = await serve(dir, PORT, { env: { ...PROD, APP_KEY: 'k'.repeat(48), LYN_ADMIN_USER: 'boss', LYN_ADMIN_PASSWORD: PASSWORD } });
+let bossCookie;
+try {
+  const guest = await ask(s, '/_lyn/admin');
+  check(guest.status === 401 && guest.text.includes('id="signin"') && !guest.text.includes('adminList'), 'S3: a guest gets the sign-in page and nothing of the console', guest.text.slice(0, 300));
+  for (const url of ['/_lyn/admin/api/schema', '/_lyn/admin/api/export.csv?table=users', '/_lyn/admin/api/rbac', '/_lyn/admin/api/login']) same((await ask(s, url)).status, 403, `S3: ${url} without signing in`);
+  for (const body of [{}, { username: 'boss' }, { username: 'boss', password: '' }, { username: 'boss', password: PASSWORD + 'x' }, { username: 'admin', password: PASSWORD }, { username: ['boss'], password: [PASSWORD] }]) {
+    const r = await enter(s, body);
+    check(r.status === 401 && r.json?.error === 'Wrong name or password', `S3: sign-in with ${JSON.stringify(body)}`, `${r.status} ${r.text}`);
+  }
+  const right = { username: 'boss', password: PASSWORD };
+  same([(await enter(s, right, { 'X-Lyn-Admin': '' })).status, (await enter(s, right, { Origin: 'https://evil.example' })).status], [403, 403], 'S3: sign-in needs the header and this site');
+  const own = await enter(s, right, { Cookie: guest.cookie });
+  bossCookie = own.cookie;
+  check(own.status === 200 && bossCookie && bossCookie !== guest.cookie, 'S3: the right password gives a new session', own.text);
+  const inside = await ask(s, '/_lyn/admin', { headers: { Cookie: bossCookie } });
+  check(inside.status === 200 && inside.text.includes('adminList') && inside.text.includes('id="signout"') && inside.headers['cache-control'] === 'no-store', 'S3: and the console', inside.text.slice(0, 300));
+  same((await ask(s, '/_lyn/admin/api/call', { method: 'POST', headers: { Cookie: bossCookie, 'X-Lyn-Admin': '1', 'Content-Type': 'application/json' }, body: '{"fn":"adminList","args":[]}' })).json?.result, 'ran adminList', 'S3: whose functions answer');
+  same([(await rpc(s, 'forAdmin', [], bossCookie)).status, (await ask(s, '/_lyn/studio', { headers: { Cookie: bossCookie } })).status], [401, 403], 'S3: the account is nobody in the app, and Studio stays off');
+  let many; for (let i = 0; i < 12 && many?.status !== 429; i++) many = await enter(s, { username: 'boss', password: 'guess' });
+  check(many.status === 429 && many.headers['retry-after'], 'S3: guessing is slowed down', many.text);
+  const out = await enter(s, {}, { Cookie: bossCookie }, 'logout');
+  same([out.status, (await ask(s, '/_lyn/admin', { headers: { Cookie: bossCookie } })).status, (await ask(s, '/_lyn/admin', { headers: { Cookie: out.cookie } })).status], [200, 401, 401], 'S3: signing out ends it');
+} finally { await s.stop(); }
+// Two servers with other settings: a new password ends the session, and a short one is none at all
+s = await serve(dir, PORT, { env: { ...PROD, APP_KEY: 'k'.repeat(48), LYN_ADMIN_PASSWORD: PASSWORD } });
+try { bossCookie = (await enter(s, { username: 'admin', password: PASSWORD })).cookie; same((await ask(s, '/_lyn/admin', { headers: { Cookie: bossCookie } })).status, 200, 'S3: the name is admin when none is set'); } finally { await s.stop(); }
+s = await serve(dir, PORT, { env: { ...PROD, APP_KEY: 'k'.repeat(48), LYN_ADMIN_PASSWORD: PASSWORD + '2' } });
+try { same((await ask(s, '/_lyn/admin', { headers: { Cookie: bossCookie } })).status, 401, 'S3: another password ends the session'); } finally { await s.stop(); }
+s = await serve(dir, PORT, { env: { ...PROD, APP_KEY: 'k'.repeat(48), LYN_ADMIN_PASSWORD: 'short' } });
+try { same([(await ask(s, '/_lyn/admin')).status, (await enter(s, { username: 'admin', password: 'short' })).status], [403, 404], 'S3: a password under 10 characters opens nothing'); } finally { await s.stop(); }
+
 const short = await serve(dir, PORT, { env: { ...PROD, APP_KEY: 'k'.repeat(48), LYN_ADMIN_TOKEN: 'short' } });
 try { same((await ask(short, '/_lyn/admin', { headers: { 'X-Lyn-Admin-Token': 'short' } })).status, 403, 'S8: a short token never opens it'); } finally { await short.stop(); }
 

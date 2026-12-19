@@ -315,7 +315,7 @@ static bool allowed(const E *e, const LynVal *attrs) {
 
 static const char *attr_name(const char *n) { return !strcmp(n, "className") ? "class" : !strcmp(n, "htmlFor") ? "for" : n; }
 
-static void event_fn(E *e, const LynVal *action, LynBuf *b);
+static void event_fn(E *e, const char *attr, const LynVal *action, LynBuf *b);
 
 static void vnode(E *e, const LynVal *n, LynBuf *b) {
     const char *k = KIND(n);
@@ -336,7 +336,7 @@ static void vnode(E *e, const LynVal *n, LynBuf *b) {
                 any = true;
                 js_str(b, attr_name(an));
                 lynbuf_putc(b, ':');
-                if (lyn_is_event(an)) { event_fn(e, v, b); continue; }
+                if (lyn_is_event(an)) { event_fn(e, an, v, b); continue; }
                 lynbuf_puts(b, "c.a(");
                 expr(e, v, b);
                 lynbuf_putc(b, ')');
@@ -1002,7 +1002,7 @@ static void find_temps(E *e, const LynVal *n) {
     for (size_t i = 0; i < n->u.o.len; i++) find_temps(e, n->u.o.entries[i].val);
 }
 
-static void event_fn(E *e, const LynVal *action, LynBuf *b) {
+static void event_fn(E *e, const char *attr, const LynVal *action, LynBuf *b) {
     const LynVal *list = lyn_obj_get(action, "stmts");
     Where was = e->where;
     LynVal *temps = e->temps;
@@ -1014,6 +1014,8 @@ static void event_fn(E *e, const LynVal *action, LynBuf *b) {
     LynBuf in;
     lynbuf_init(&in);
     lynbuf_puts(&in, "");
+    /* Some browsers start a drag only when it carries something */
+    if (!strcmp(attr, "onDragStart")) lynbuf_puts(&in, "if($e.dataTransfer&&!$e.dataTransfer.types.length)$e.dataTransfer.setData(\"text/plain\",\" \");");
     for (size_t i = 0; i < e->temps->u.o.len; i++) {
         const LynVal *f = lyn_field(e->own, e->temps->u.o.entries[i].key);
         if (!usable(e, f, (size_t)INT(action, "pos"))) continue;
@@ -1062,7 +1064,7 @@ static void places(E *e, const LynVal *n, LynBuf *texts, LynBuf *attrs, LynBuf *
         if (!strcmp(an, "permission")) continue;
         if (lyn_is_event(an)) {
             lynbuf_appendf(events, "%s{el:%lld,event:\"%s\",fn:", events->len ? ",\n" : "", (long long)INT(n, "el"), event_type(an, ev, sizeof(ev)));
-            event_fn(e, v, events);
+            event_fn(e, an, v, events);
             lynbuf_putc(events, '}');
         } else if (lyn_follows(e->p, v)) {
             lynbuf_appendf(attrs, "%s{el:%lld,attr:", attrs->len ? ",\n" : "", (long long)INT(n, "el"));

@@ -202,6 +202,73 @@
            GOBACK.
        END PROGRAM signOutUser.
 
+*> Puts a task at the end of another column of its project, and answers with all the tasks of that project.
+*> The demo lets every visitor move cards; a real app asks for the permission tasks.edit instead
+*> @Public
+*> @RateLimit(60, 60)
+*> @Params(taskId: int, columnId: int)
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. moveTask.
+
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-TASK-ARG        BINARY-LONG VALUE 0.
+       01 WS-COL-ARG         BINARY-LONG VALUE 0.
+       01 WS-TASK-ID         BINARY-DOUBLE VALUE 0.
+       01 WS-COL-ID          BINARY-DOUBLE VALUE 0.
+       01 WS-PID             BINARY-DOUBLE VALUE 0.
+       01 WS-PARAMS          PIC X(400)  VALUE SPACES.
+       01 WS-MOVE            PIC X(512)  VALUE SPACES.
+       01 WS-CODE            PIC X(32)   VALUE SPACES.
+       01 WS-COL-NAME        PIC X(64)   VALUE SPACES.
+       01 WS-USER            PIC X(1024) VALUE SPACES.
+       01 WS-LOGGED          BINARY-LONG VALUE 0.
+       01 WS-ACTOR           PIC X(64)   VALUE "A visitor".
+       01 WS-SUMMARY         PIC X(160)  VALUE SPACES.
+       01 WS-TASKS           PIC X(32768) VALUE "[]".
+
+       PROCEDURE DIVISION.
+       MOVE-PARA.
+           CALL "LYN-RPC-ARG-INT" USING 1 WS-TASK-ARG
+           CALL "LYN-RPC-ARG-INT" USING 2 WS-COL-ARG
+           MOVE WS-TASK-ARG TO WS-TASK-ID
+           MOVE WS-COL-ARG TO WS-COL-ID
+           CALL "LYN-JSON-ADD-INT" USING WS-PARAMS WS-COL-ID
+           CALL "LYN-JSON-ADD-INT" USING WS-PARAMS WS-TASK-ID
+           CALL "LYN-DB-ONE" USING "SELECT t.code, t.project_id, t.column_id, c.name FROM tasks t JOIN columns c ON c.project_id=t.project_id AND c.id=? WHERE t.id=?" WS-PARAMS WS-MOVE
+           IF WS-MOVE = SPACES
+               CALL "LYN-RPC-THROW" USING "That task or column is gone. Reload the page."
+               GOBACK
+           END-IF
+           CALL "LYN-DB-EXEC" USING "UPDATE tasks SET column_id=?1, position=(SELECT COALESCE(MAX(position),0)+10 FROM tasks WHERE column_id=?1) WHERE id=?2 AND column_id<>?1" WS-PARAMS
+           CALL "LYN-JSON-INT" USING WS-MOVE "column_id" WS-TASK-ID
+           IF WS-TASK-ID NOT = WS-COL-ID
+               PERFORM NOTE-MOVE
+           END-IF
+           CALL "LYN-JSON-INT" USING WS-MOVE "project_id" WS-PID
+           MOVE SPACES TO WS-PARAMS
+           CALL "LYN-JSON-ADD-INT" USING WS-PARAMS WS-PID
+           CALL "LYN-DB-QUERY" USING "SELECT t.*, COALESCE(u.name,'Unassigned') AS assignee_name FROM tasks t LEFT JOIN users u ON t.assignee_id=u.id WHERE t.project_id=? ORDER BY t.position ASC, t.id ASC" WS-PARAMS WS-TASKS
+           CALL "LYN-RPC-RETURN-JSON" USING WS-TASKS
+           GOBACK.
+       NOTE-MOVE.
+           CALL "LYN-AUTH-USER" USING WS-USER WS-LOGGED
+           IF WS-LOGGED = 1
+               CALL "LYN-JSON-FIELD" USING WS-USER "name" WS-ACTOR
+           END-IF
+           CALL "LYN-JSON-FIELD" USING WS-MOVE "code" WS-CODE
+           CALL "LYN-JSON-FIELD" USING WS-MOVE "name" WS-COL-NAME
+           STRING "Moved " FUNCTION TRIM(WS-CODE) " to " FUNCTION TRIM(WS-COL-NAME) DELIMITED BY SIZE INTO WS-SUMMARY
+           CALL "LYN-JSON-INT" USING WS-MOVE "project_id" WS-PID
+           MOVE WS-TASK-ARG TO WS-TASK-ID
+           MOVE SPACES TO WS-PARAMS
+           CALL "LYN-JSON-ADD-INT" USING WS-PARAMS WS-PID
+           CALL "LYN-JSON-ADD-INT" USING WS-PARAMS WS-TASK-ID
+           CALL "LYN-JSON-ADD" USING WS-PARAMS WS-ACTOR
+           CALL "LYN-JSON-ADD" USING WS-PARAMS WS-SUMMARY
+           CALL "LYN-DB-EXEC" USING "INSERT INTO activities (project_id,task_id,actor_name,action,summary) VALUES (?,?,?,'moved_task',?)" WS-PARAMS.
+       END PROGRAM moveTask.
+
 *> @Permission("board.manage_columns")
 *> @Params(projectId: int)
        IDENTIFICATION DIVISION.

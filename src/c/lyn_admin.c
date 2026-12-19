@@ -8,8 +8,32 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* The account of the settings: LYN_ADMIN_PASSWORD (10 characters or more) with the name LYN_ADMIN_USER. The session
+ * keeps a hash of both, so another name or password ends it. */
+static const char *env_password(LynApp *app) {
+    const char *pw = lyn_env_get(&app->env, "LYN_ADMIN_PASSWORD", "");
+    return strlen(pw) >= 10 ? pw : "";
+}
+static const char *env_user(LynApp *app) {
+    const char *name = lyn_env_get(&app->env, "LYN_ADMIN_USER", "");
+    return *name ? name : "admin";
+}
+static void env_mark(LynApp *app, char out[65]) {
+    out[0] = '\0';
+    if (!*env_password(app)) return;
+    LynBuf b; lynbuf_init(&b);
+    lynbuf_appendf(&b, "%zu:%s:%s", strlen(env_user(app)), env_user(app), env_password(app));
+    lyn_sha256_hex((const uint8_t *)b.data, b.len, out);
+    lynbuf_free(&b);
+}
+static bool is_env_admin(LynApp *app, LynReqCtx *rc) {
+    char mark[65]; env_mark(app, mark);
+    const char *got = lyn_as_str(lyn_session_get(&rc->session, "_lyn_admin_env"), "");
+    return *mark && lyn_ct_equal(got, strlen(got), mark, strlen(mark));
+}
+
 /* The console is for administrators: a signed-in user with the role admin or superadmin or the permission
- * admin.access, or a caller that knows LYN_ADMIN_TOKEN. In development it is also open to a browser on this
+ * admin.access, the account of the settings, or a caller that knows LYN_ADMIN_TOKEN. In development it is also open to a browser on this
  * computer (lyn_http_dev_allowed: local address, local Host, not from another site, no proxy). */
 static bool admin_authorized(LynApp *app, LynReqCtx *rc) {
     if (!app) return false;
@@ -17,6 +41,7 @@ static bool admin_authorized(LynApp *app, LynReqCtx *rc) {
         const char *role = lyn_obj_get_str(rc->user, "role", "");
         if (strcmp(role, "admin") == 0 || strcmp(role, "superadmin") == 0 || lyn_req_can(rc, "admin.access")) return true;
     }
+    if (is_env_admin(app, rc)) return true;
     const char *tok = lyn_env_get(&app->env, "LYN_ADMIN_TOKEN", "");
     const char *got = lyn_http_header(lyn_obj_get(rc->req, "headers"), "X-Lyn-Admin-Token");
     if (got && strlen(tok) >= 32 && lyn_ct_equal(got, strlen(got), tok, strlen(tok))) return true;
@@ -34,7 +59,55 @@ static bool require_admin_hdr(LynReqCtx *rc, LynHttpResponse *resp) {
     return true;
 }
 
-static char *render_admin_html(LynApp *app) {
+static void answer(LynHttpResponse *resp, int status, const char *error) {
+    LynVal *e = lyn_obj(); lyn_obj_set_bool(e, "ok", !error);
+    if (error) lyn_obj_set_str(e, "error", error);
+    lyn_http_resp_set_json(resp, status, e); lyn_free(e);
+}
+
+static char *render_signin_html(LynApp *app) {
+    char *name = lyn_html_escape(app->config ? lyn_obj_get_str(app->config, "name", "Lyn COBOL App") : "Lyn COBOL App");
+    LynBuf b; lynbuf_init(&b);
+    lynbuf_appendf(&b,
+        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"/>"
+        "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"/><meta name=\"robots\" content=\"noindex\"/>"
+        "<title>Sign in — %s</title><style>"
+        "body{margin:0;min-height:100vh;display:grid;place-items:center;font-family:system-ui,-apple-system,sans-serif;background:#0f172a;color:#e2e8f0;}"
+        "form{box-sizing:border-box;width:min(360px,92vw);background:#1e293b;border:1px solid #334155;border-radius:10px;padding:24px;}"
+        "h1{font-size:19px;margin:0 0 4px;}p{margin:0 0 16px;color:#94a3b8;font-size:14px;}label{display:block;font-size:13px;font-weight:600;margin-bottom:12px;}"
+        "input{box-sizing:border-box;width:100%%;margin-top:5px;padding:9px 11px;border-radius:6px;border:1px solid #475569;background:#0f172a;color:inherit;font:inherit;}"
+        "button{width:100%%;background:#0369a1;color:#fff;border:0;border-radius:6px;padding:10px;cursor:pointer;font:inherit;font-weight:600;}"
+        "#why{color:#fda4af;margin:12px 0 0;}#why:empty{display:none;}"
+        "</style></head><body><form id=\"signin\"><h1>Lyn Admin Console</h1><p>%s</p>"
+        "<label>Name<input name=\"username\" autocomplete=\"username\" required autofocus/></label>"
+        "<label>Password<input name=\"password\" type=\"password\" autocomplete=\"current-password\" required/></label>"
+        "<button>Sign in</button><p id=\"why\" role=\"alert\"></p></form>"
+        "<script src=\"/_lyn/assets/admin.js\"></script></body></html>", name, name);
+    free(name);
+    return lynbuf_steal(&b);
+}
+
+static void sign_in(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
+    const char *pw = env_password(app), *name = env_user(app);
+    if (!*pw) { answer(resp, 404, "This app has no sign-in here: set LYN_ADMIN_PASSWORD"); return; }
+    char who[160]; int retry = 0;
+    snprintf(who, sizeof(who), "admin-login|%s", lyn_obj_get_str(rc->req, "ip", "?"));
+    if (!lyn_rl_allow(&app->rl, who, 10, 60, &retry)) {
+        char wait[24]; snprintf(wait, sizeof(wait), "%d", retry > 0 ? retry : 1);
+        lyn_obj_set_str(resp->headers, "Retry-After", wait);
+        answer(resp, 429, "Too many tries. Wait a minute."); return;
+    }
+    LynVal *body = lyn_obj_get(rc->req, "body");
+    const char *u = lyn_obj_get_str(body, "username", ""), *p = lyn_obj_get_str(body, "password", "");
+    bool same_name = lyn_ct_equal(u, strlen(u), name, strlen(name)), same_pw = lyn_ct_equal(p, strlen(p), pw, strlen(pw));
+    if (!same_name || !same_pw) { answer(resp, 401, "Wrong name or password"); return; }
+    char mark[65]; env_mark(app, mark);
+    lyn_req_logout(rc); /* a new session, so one that somebody planted is worth nothing */
+    lyn_session_set(&rc->session, "_lyn_admin_env", lyn_str(mark));
+    answer(resp, 200, NULL);
+}
+
+static char *render_admin_html(LynApp *app, bool signed_in) {
     char cver[80]; lyn_cob_version(cver, sizeof(cver));
     char *app_name = lyn_html_escape(app && app->config ? lyn_obj_get_str(app->config, "name", "Lyn COBOL App") : "Lyn COBOL App");
     size_t n = app && app->admin_items ? lyn_arr_len(app->admin_items) : 0;
@@ -56,10 +129,10 @@ static char *render_admin_html(LynApp *app) {
         "</style></head><body>"
         "<div class=\"bar\"><div><strong>Lyn Admin Console</strong> — %s <span class=\"badge\">%s</span></div>"
         "<div><a href=\"/\" style=\"color:#94a3b8;text-decoration:none;margin-right:16px;\">App</a>"
-        "<a href=\"/_lyn/studio\" style=\"color:#38bdf8;text-decoration:none;\">Studio</a></div></div>"
+        "<a href=\"/_lyn/studio\" style=\"color:#38bdf8;text-decoration:none;\">Studio</a>%s</div></div>"
         "<div class=\"wrap\">"
         "<p>%zu views: programs with <code>*&gt; @Admin</code></p>",
-        app_name, app_name, cver, n);
+        app_name, app_name, cver, signed_in ? " <button type=\"button\" id=\"signout\" style=\"margin-left:16px\">Sign out</button>" : "", n);
 
     /* Group by group, in the order in which the groups come */
     for (size_t i = 0; i < n; i++) {
@@ -111,16 +184,32 @@ bool lyn_admin_handle(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
         return true;
     }
 
+    lyn_obj_set_str(resp->headers, "Cache-Control", "no-store");
+    bool is_page = strcmp(path, "/_lyn/admin") == 0 || strcmp(path, "/_lyn/admin/") == 0;
+    if (strcmp(method, "POST") == 0 && (strcmp(path, "/_lyn/admin/api/login") == 0 || strcmp(path, "/_lyn/admin/api/logout") == 0)) {
+        if (!require_admin_hdr(rc, resp)) return true;
+        if (lyn_http_is_cross_site(rc->req)) { answer(resp, 403, "Not from another site"); return true; }
+        if (strcmp(path, "/_lyn/admin/api/login") == 0) sign_in(app, rc, resp);
+        else { lyn_session_del(&rc->session, "_lyn_admin_env"); lyn_req_logout(rc); answer(resp, 200, NULL); }
+        return true;
+    }
+
     /* Fail-closed auth check */
     if (!admin_authorized(app, rc)) {
+        if (is_page && app && *env_password(app)) {
+            char *html = render_signin_html(app);
+            lyn_http_resp_set_body(resp, 401, "text/html; charset=utf-8", html, strlen(html));
+            free(html);
+            return true;
+        }
         LynVal *e = lyn_obj(); lyn_obj_set_bool(e, "ok", false);
         lyn_obj_set_str(e, "error", "Admin Console access denied");
         lyn_http_resp_set_json(resp, 403, e); lyn_free(e);
         return true;
     }
 
-    if (strcmp(path, "/_lyn/admin") == 0 || strcmp(path, "/_lyn/admin/") == 0) {
-        char *html = render_admin_html(app);
+    if (is_page) {
+        char *html = render_admin_html(app, rc->user || is_env_admin(app, rc));
         lyn_http_resp_set_body(resp, 200, "text/html; charset=utf-8", html, strlen(html));
         free(html);
         return true;
