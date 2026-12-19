@@ -52,6 +52,7 @@ typedef struct {
     LynServer *srv;
     int        fd;
     char       remote_ip[64];
+    long       reserved;    /* of MAX_BODIES_TOTAL, until the request is answered */
 } Conn;
 
 static int64_t now_ms(void) {
@@ -250,6 +251,11 @@ static bool ctype_is(const char *ct, const char *want) {
     return ct && lyn_strncasecmp(ct, want, n) == 0 && (ct[n] == '\0' || ct[n] == ';' || ct[n] == ' ');
 }
 
+static void keep_reserved(Conn *c, long bytes) {
+    atomic_fetch_sub(&c->srv->body_bytes, c->reserved - bytes);
+    c->reserved = bytes;
+}
+
 /* Reads one request. Returns 0 with *out filled in, or the HTTP status to answer with (-1: say
  * nothing, the other side sent nothing at all). */
 static int read_request(Conn *c, LynVal **out) {
@@ -262,7 +268,6 @@ static int read_request(Conn *c, LynVal **out) {
     char method[24];
     char *target = NULL;
     size_t head_len = 0, scan = 0;
-    long reserved = 0;
     int status = 0;
 
     /* The head: everything up to the empty line */
@@ -328,8 +333,8 @@ static int read_request(Conn *c, LynVal **out) {
             if (want > max) { status = 413; goto done; }
         }
         if (chunked || want) {
-            reserved = (long)(chunked ? max : want);
-            if (atomic_fetch_add(&srv->body_bytes, reserved) + reserved > MAX_BODIES_TOTAL) { status = 503; goto done; }
+            c->reserved = (long)(chunked ? max : want);
+            if (atomic_fetch_add(&srv->body_bytes, c->reserved) + c->reserved > MAX_BODIES_TOTAL) { status = 503; goto done; }
             const char *expect = lyn_http_header(headers, "Expect");
             if (expect && lyn_strcasecmp(expect, "100-continue") == 0)
                 write_all(c->fd, "HTTP/1.1 100 Continue\r\n\r\n", 25, deadline);
@@ -345,6 +350,7 @@ static int read_request(Conn *c, LynVal **out) {
                 status = need_bytes(c->fd, &body, 0, want, deadline);
             }
             if (status) goto done;
+            keep_reserved(c, (long)body.len); /* chunked: now the size is known */
         }
 
         char *qmark = strchr(target, '?');
@@ -385,7 +391,6 @@ static int read_request(Conn *c, LynVal **out) {
     }
 
 done:
-    if (reserved) atomic_fetch_sub(&srv->body_bytes, reserved);
     lynbuf_free(&raw);
     lynbuf_free(&body);
     lyn_free(headers);
@@ -503,11 +508,12 @@ static void *connection_thread(void *arg) {
     } else if (status == 0) {
         LynHttpResponse resp;
         lyn_http_handle(c->srv->app, req, &resp);
-        if (resp.stream) run_stream(c, req, &resp);
+        if (resp.stream) { keep_reserved(c, 0); run_stream(c, req, &resp); }
         else send_response(c->fd, &resp, strcmp(lyn_obj_get_str(req, "method", ""), "HEAD") == 0);
         lyn_http_resp_free(&resp);
     }
     lyn_free(req);
+    keep_reserved(c, 0);
     if (status < 0) close(c->fd); else close_gently(c->fd);
     atomic_fetch_sub(&c->srv->connections, 1);
     free(c);

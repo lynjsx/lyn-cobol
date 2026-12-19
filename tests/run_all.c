@@ -153,6 +153,36 @@ static void test_json_and_crypto(void) {
     LynVal *dv = lyn_json_parse(deep, jerr, sizeof(jerr));
     CHECK(dv == NULL && strstr(jerr, "depth") != NULL, "H-06 JSON rejects depth > 64");
 
+    /* A commit that fails leaves no transaction open behind it */
+    {
+        LynDb *fk = lyn_db_open(":memory:");
+        lyn_db_exec_script(fk, "PRAGMA foreign_keys = ON; CREATE TABLE a (id INTEGER PRIMARY KEY);"
+                               "CREATE TABLE b (a_id INTEGER REFERENCES a(id) DEFERRABLE INITIALLY DEFERRED);");
+        bool went = lyn_db_begin(fk) && lyn_db_exec(fk, "INSERT INTO b VALUES (9)", NULL) >= 0;
+        CHECK(went && !lyn_db_commit(fk) && !lyn_db_end_request(fk), "A failed commit rolls back");
+        LynVal *left = lyn_db_query(fk, "SELECT * FROM b", NULL);
+        CHECK(lyn_arr_len(left) == 0 && lyn_db_begin(fk) && lyn_db_commit(fk), "and the next transaction works");
+        lyn_free(left);
+        lyn_db_close(fk);
+    }
+
+    /* Objects with many keys: the same as with few, and in no time */
+    LynVal *big = lyn_obj();
+    char key[32];
+    bool all = true;
+    for (int i = 0; i < 200000; i++) { snprintf(key, sizeof key, "k%d", i); lyn_obj_set_int(big, key, i); }
+    for (int i = 0; i < 200000; i += 7) { snprintf(key, sizeof key, "k%d", i); all = all && lyn_obj_get_int(big, key, -1) == i; }
+    CHECK(all && big->u.o.len == 200000 && !lyn_obj_has(big, "k200000"), "200,000 keys are found");
+    lyn_free(big);
+    LynVal *few = lyn_obj();
+    for (int i = 0; i < 40; i++) { snprintf(key, sizeof key, "k%d", i); lyn_obj_set_int(few, key, i); }
+    all = lyn_obj_del(few, "k3") && !lyn_obj_del(few, "k3") && !lyn_obj_has(few, "k3");
+    lyn_obj_set_int(few, "k20", 2000); lyn_obj_set_int(few, "k3", 3000);
+    all = all && few->u.o.len == 40 && lyn_obj_get_int(few, "k20", 0) == 2000 && lyn_obj_get_int(few, "k3", 0) == 3000 &&
+          strcmp(few->u.o.entries[39].key, "k3") == 0 && lyn_obj_get_int(few, "k39", 0) == 39;
+    CHECK(all, "Keys keep their order and place when one is taken out");
+    lyn_free(few);
+
     /* HTML-safe JSON serialization */
     LynVal *sv = lyn_str("</script><img&>");
     char *sjs = lyn_json_stringify_safe(sv);

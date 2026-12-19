@@ -64,6 +64,7 @@ struct LynVal {
             LynKV  *entries;
             size_t  len;
             size_t  cap;
+            uint32_t *index; /* of more than 16 keys: where each is, so that a big object from outside costs no time */
         } o;
     } u;
 };
