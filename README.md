@@ -75,8 +75,10 @@ They have sign-in buttons for made-up people: don't put them on the internet as 
 
 ## More
 
-[Getting started](docs/getting-started.md) · [Components](docs/components.md) ·
-[Security](docs/security.md) · [Jobs and endpoints](docs/microservices.md) · [Admin Console](docs/admin.md) ·
-[Studio](docs/studio.md) · [Changes for existing apps](docs/upgrading.md) · [All calls, for a language model](llms.txt)
+[**All guides**](docs/README.md): [Getting started](docs/getting-started.md) · [Pages](docs/pages.md) ·
+[Components](docs/components.md) · [Forms](docs/forms.md) · [Server functions](docs/server-functions.md) ·
+[Database](docs/database.md) · [Signing in](docs/auth.md) · [Jobs](docs/queue-and-schedule.md) ·
+[Every call](docs/reference.md) · [Running it for visitors](docs/deploying.md) ·
+[Changes for existing apps](docs/upgrading.md) · [llms.txt, for a language model](llms.txt)
 
 MIT licence. To report a vulnerability, see [SECURITY.md](SECURITY.md).

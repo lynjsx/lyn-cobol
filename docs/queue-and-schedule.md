@@ -1,0 +1,121 @@
+# Jobs and schedules
+
+## Work for later
+
+Put a job into the queue, and answer the visitor at once:
+
+```cobol
+*> @Endpoint(POST, "/api/letters")
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. API-LETTERS.
+
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-VALUES          PIC X(200) VALUE "[]".
+       01 WS-JOB             BINARY-DOUBLE VALUE 0.
+       01 WS-OUT             PIC X(100) VALUE "{}".
+
+       PROCEDURE DIVISION.
+           CALL "LYN-JSON-ADD" USING WS-VALUES "December"
+           CALL "LYN-QUEUE-PUSH" USING "write_letters" WS-VALUES WS-JOB
+           CALL "LYN-JSON-SET-INT" USING WS-OUT "job" WS-JOB
+           CALL "LYN-RES-JSON-STATUS" USING 202 WS-OUT
+           GOBACK.
+       END PROGRAM API-LETTERS.
+
+*> @Job("write_letters")
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. WRITE-LETTERS.
+
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-MONTH           PIC X(20)  VALUE SPACES.
+       01 WS-NUMBER          BINARY-DOUBLE VALUE 0.
+       01 WS-I               PIC 9(3)   VALUE 0.
+       01 WS-PERCENT         BINARY-LONG VALUE 0.
+
+       PROCEDURE DIVISION.
+           CALL "LYN-RPC-ARG-STR" USING 1 WS-MONTH
+           CALL "LYN-JOB-ID" USING WS-NUMBER
+           PERFORM VARYING WS-I FROM 1 BY 1 UNTIL WS-I > 4
+               COMPUTE WS-PERCENT = WS-I * 25
+               CALL "LYN-JOB-PROGRESS" USING WS-PERCENT "Writing"
+           END-PERFORM
+           CALL "LYN-RPC-RETURN-TEXT" USING WS-MONTH
+           GOBACK.
+       END PROGRAM WRITE-LETTERS.
+```
+
+- Values arrive in their order, as in a server function.
+- `LYN-RPC-THROW` makes the job fail. It is tried 3 times, with 10 and then 20 seconds between. After that it is `dead`.
+- A job can run twice, for example after a crash. Write it so that this does no harm.
+- A job has 300 seconds; every `LYN-JOB-PROGRESS` starts them anew.
+
+## What is in the queue
+
+```cobol
+*> src/pages/JobList.lyncb
+*> @Auth
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. JobList.
+
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-STATS           PIC X(200) VALUE "{}" IS JSON.
+       01 WS-JOBS            PIC X(32000) VALUE "[]" IS JSON.
+
+       PROCEDURE DIVISION.
+           CALL "LYN-QUEUE-STATS" USING WS-STATS
+           CALL "LYN-QUEUE-LIST" USING WS-JOBS
+           RETURN (
+               <main>
+                   <p>{WS-STATS.pending} wait, {WS-STATS.running} run, {WS-STATS.dead} failed</p>
+                   <ul>{WS-JOBS.map((j) => (<li key={j.id}>{j.type}: {j.status} {j.progress}%</li>))}</ul>
+               </main>
+           ).
+       END PROGRAM JobList.
+```
+
+`LYN-QUEUE-LIST` gives the last 30 jobs of everybody, with `id`, `type`, `payload`, `status`, `progress`,
+`progress_msg`, `result`, `last_error` and `attempts`. Show it to staff only.
+
+```bash
+lyncb queue:stats
+```
+
+## By the clock
+
+```cobol
+*> @Scheduled("30 8 * * 1-5")
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. SWEEP-NOTES.
+
+       PROCEDURE DIVISION.
+           CALL "LYN-DB-EXEC" USING "DELETE FROM notes WHERE title = ''" "[]"
+           GOBACK.
+       END PROGRAM SWEEP-NOTES.
+```
+
+Minute, hour, day, month, day of the week: 8:30 from Monday to Friday, in the time zone of the server.
+
+| | |
+|---|---|
+| `0 2 * * *` | at 2:00 every night |
+| `*/15 * * * *` | every 15 minutes |
+| `0 9 1 * *` | at 9:00 on the first of the month |
+
+`lyncb schedule:list` shows them. Each server runs the schedule: with two servers, a program runs twice.
+
+## Long jobs
+
+COBOL runs one program at a time, so **visitors wait while a job runs in the server**. Give long work a process of
+its own:
+
+```bash
+LYN_JOBS=off lyncb serve
+lyncb queue:work
+```
+
+- `queue:work` runs jobs only. With `LYN_JOBS=off` nothing runs `@Scheduled` programs.
+- `lyncb queue:work --once` ends when nothing waits.
+- It needs a database in a file, not `:memory:`.

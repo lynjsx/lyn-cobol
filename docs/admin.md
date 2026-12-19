@@ -33,3 +33,37 @@ computer**, without signing in.
 
 `/_lyn/admin/api/export.csv?table=members` gives a table without password and token columns. Text that a spreadsheet
 would run as a formula gets a `'` in front. `/_lyn/admin/api/rbac` gives roles and permissions as JSON.
+
+## Figures and charts
+
+```cobol
+*> @Admin(label="Today", renderer="stats", group="Shop")
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. ADMIN-TODAY.
+
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-ROW             PIC X(400) VALUE "{}".
+
+       PROCEDURE DIVISION.
+           CALL "LYN-DB-ONE" USING "SELECT COUNT(*) AS teas, SUM(stock) AS packs FROM teas" "[]" WS-ROW
+           CALL "LYN-RPC-RETURN-JSON" USING WS-ROW
+           GOBACK.
+       END PROGRAM ADMIN-TODAY.
+
+*> @Admin(label="Stock", renderer="chart", group="Shop")
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. ADMIN-STOCK.
+
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-ROWS            PIC X(8000) VALUE "[]".
+
+       PROCEDURE DIVISION.
+           CALL "LYN-DB-QUERY" USING "SELECT name AS label, stock AS value FROM teas ORDER BY stock DESC LIMIT 10" "[]" WS-ROWS
+           CALL "LYN-RPC-RETURN-JSON" USING WS-ROWS
+           GOBACK.
+       END PROGRAM ADMIN-STOCK.
+```
+
+`@Admin` programs get no values and show no form: they only look. Put changes on a [page](pages.md) with `@Auth("admin")`.
