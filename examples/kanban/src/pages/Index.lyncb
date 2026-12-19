@@ -16,7 +16,9 @@
        01 WS-PID-S           PIC Z(8)9   VALUE ZERO.
        01 WS-PID-P           PIC X(32)   VALUE SPACES.
        01 WS-COLS            PIC X(4096) VALUE "[]" IS JSON.
-       01 WS-TASKS           PIC X(32768) VALUE "[]" IS JSON.
+       01 WS-TASKS           PIC X(32768) VALUE "[]" IS STATE IS JSON.
+       01 WS-DRAG            PIC 9(9)    VALUE 0 IS STATE.
+       01 WS-OVER            PIC 9(9)    VALUE 0 IS STATE.
 
        PROCEDURE DIVISION.
        RENDER-COMPONENT.
@@ -32,7 +34,7 @@
            CALL "LYN-JSON-INT" USING WS-PROJ "id" WS-PID
            MOVE WS-PID TO WS-PID-S
            STRING "[" FUNCTION TRIM(WS-PID-S) "]" DELIMITED BY SIZE INTO WS-PID-P
-           CALL "LYN-DB-QUERY" USING "SELECT * FROM columns WHERE project_id=? ORDER BY position ASC" WS-PID-P WS-COLS
+           CALL "LYN-DB-QUERY" USING "SELECT c.*, COALESCE((SELECT p.id FROM columns p WHERE p.project_id=c.project_id AND p.position<c.position ORDER BY p.position DESC LIMIT 1),0) AS prev_id, COALESCE((SELECT n.id FROM columns n WHERE n.project_id=c.project_id AND n.position>c.position ORDER BY n.position ASC LIMIT 1),0) AS next_id FROM columns c WHERE c.project_id=? ORDER BY c.position ASC" WS-PID-P WS-COLS
            CALL "LYN-DB-QUERY" USING "SELECT t.*, COALESCE(u.name,'Unassigned') AS assignee_name FROM tasks t LEFT JOIN users u ON t.assignee_id=u.id WHERE t.project_id=? ORDER BY t.position ASC, t.id ASC" WS-PID-P WS-TASKS
            CALL "LYN-PAGE-TITLE" USING "Board — SprintFlow"
            RETURN (
@@ -67,7 +69,15 @@
                    </div>
                    <div class="kanban-board">
                        {WS-COLS.map((col) => (
-                           <div class="kanban-col">
+                           <div class={WS-DRAG > 0 AND WS-OVER = col.id ? "kanban-col drop-target" : "kanban-col"}
+                                onDragOver={PREVENT-DEFAULT; IF WS-OVER NOT = col.id MOVE col.id TO WS-OVER END-IF}
+                                onDrop={PREVENT-DEFAULT;
+                                        IF WS-DRAG > 0
+                                            CALL "moveTask" USING WS-DRAG col.id GIVING WS-TASKS
+                                                ON EXCEPTION MOVE EVENT-ERROR TO WS-NOTE
+                                                NOT ON EXCEPTION MOVE SPACES TO WS-NOTE
+                                            END-CALL
+                                        END-IF}>
                                <div class="col-head">
                                    <div class="col-title">
                                        <span class="dot" style={"background:" & col.color}></span>
@@ -78,7 +88,9 @@
                                </div>
                                <div class="col-cards">
                                    {WS-TASKS.filter((t) => t.column_id = col.id AND (WS-PRIO = "ALL" OR t.priority = WS-PRIO) AND (WS-SEARCH = "" OR (t.code & " " & t.title).toLowerCase().includes(WS-SEARCH.toLowerCase()))).map((t) => (
-                                       <div class="task-card" draggable="true">
+                                       <div class={WS-DRAG = t.id ? "task-card dragging" : "task-card"} draggable="true"
+                                            onDragStart={MOVE t.id TO WS-DRAG; MOVE SPACES TO WS-NOTE}
+                                            onDragEnd={MOVE 0 TO WS-DRAG; MOVE 0 TO WS-OVER}>
                                            <div class="card-top">
                                                <span class="task-code">{t.code}</span>
                                                <span class={"pill prio-" & t.priority}>{t.priority}</span>
@@ -87,6 +99,18 @@
                                            <div class="card-meta">
                                                <span class="pill pill-subtle">{t.story_points} pts</span>
                                                <span class="small muted">{t.assignee_name}</span>
+                                           </div>
+                                           <div class="card-controls">
+                                               <button type="button" class="btn btn-sm btn-ghost" aria-label={"Move " & t.code & " back"} disabled={col.prev_id = 0}
+                                                       onClick={CALL "moveTask" USING t.id col.prev_id GIVING WS-TASKS
+                                                                    ON EXCEPTION MOVE EVENT-ERROR TO WS-NOTE
+                                                                    NOT ON EXCEPTION MOVE SPACES TO WS-NOTE
+                                                                END-CALL}>←</button>
+                                               <button type="button" class="btn btn-sm btn-ghost" aria-label={"Move " & t.code & " on"} disabled={col.next_id = 0}
+                                                       onClick={CALL "moveTask" USING t.id col.next_id GIVING WS-TASKS
+                                                                    ON EXCEPTION MOVE EVENT-ERROR TO WS-NOTE
+                                                                    NOT ON EXCEPTION MOVE SPACES TO WS-NOTE
+                                                                END-CALL}>→</button>
                                            </div>
                                        </div>
                                    ))}
