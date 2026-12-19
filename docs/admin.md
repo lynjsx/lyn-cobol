@@ -31,6 +31,14 @@ Accounts with the role `admin` or `superadmin` or the permission `admin.access`,
 `X-Lyn-Admin-Token` when `LYN_ADMIN_TOKEN` has 32 characters or more. **In development also every browser on this
 computer**, without signing in.
 
+An account for the console alone, also for an app without users:
+
+```bash
+LYN_ADMIN_USER=boss LYN_ADMIN_PASSWORD='at least ten characters' LYN_ENV=production lyncb serve
+```
+
+`/_lyn/admin` then asks for the name and the password. Ten tries a minute; another password ends the sessions of the old one.
+
 `/_lyn/admin/api/export.csv?table=members` gives a table without password and token columns. Text that a spreadsheet
 would run as a formula gets a `'` in front. `/_lyn/admin/api/rbac` gives roles and permissions as JSON.
 

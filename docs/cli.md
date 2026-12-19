@@ -47,6 +47,7 @@ Settings and secrets, one `NAME=value` on a line. What is set in the environment
 | `APP_KEY` | signs sessions and addresses; 32 characters or more |
 | `TRUSTED_PROXIES` | addresses of your own web servers in front |
 | `LYN_JOBS` | `off`: this server runs no jobs and no schedule |
+| `LYN_ADMIN_PASSWORD`, `LYN_ADMIN_USER` | an account for the [Admin Console](admin.md): 10 characters or more; `admin` when no name is set |
 | `LYN_ADMIN_TOKEN` | lets a program into the [Admin Console](admin.md) |
 | `MAIL_DRIVER`, `MAIL_FROM`, `SMTP_HOST`, `SMTP_PORT` | [Mail](mail.md) |
 | `CACHE_DRIVER`, `REDIS_HOST`, `REDIS_PORT` | [Cache](cache.md) |

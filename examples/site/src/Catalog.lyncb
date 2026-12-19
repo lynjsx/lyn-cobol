@@ -108,3 +108,19 @@
 
            GOBACK.
        END PROGRAM CATALOG-LIST.
+
+*> @Admin(label="Catalog", renderer="table", group="Shop")
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. adminCatalog.
+
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-SORT            PIC X(32) VALUE "price".
+       01 WS-Q               PIC X(64) VALUE SPACES.
+       01 WS-ROWS            PIC X(2048) VALUE SPACES.
+
+       PROCEDURE DIVISION.
+           CALL "CATALOG-LIST" USING WS-SORT WS-Q WS-ROWS
+           CALL "LYN-RPC-RETURN-JSON" USING WS-ROWS
+           GOBACK.
+       END PROGRAM adminCatalog.
