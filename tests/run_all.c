@@ -153,6 +153,36 @@ static void test_json_and_crypto(void) {
     LynVal *dv = lyn_json_parse(deep, jerr, sizeof(jerr));
     CHECK(dv == NULL && strstr(jerr, "depth") != NULL, "H-06 JSON rejects depth > 64");
 
+    /* A commit that fails leaves no transaction open behind it */
+    {
+        LynDb *fk = lyn_db_open(":memory:");
+        lyn_db_exec_script(fk, "PRAGMA foreign_keys = ON; CREATE TABLE a (id INTEGER PRIMARY KEY);"
+                               "CREATE TABLE b (a_id INTEGER REFERENCES a(id) DEFERRABLE INITIALLY DEFERRED);");
+        bool went = lyn_db_begin(fk) && lyn_db_exec(fk, "INSERT INTO b VALUES (9)", NULL) >= 0;
+        CHECK(went && !lyn_db_commit(fk) && !lyn_db_end_request(fk), "A failed commit rolls back");
+        LynVal *left = lyn_db_query(fk, "SELECT * FROM b", NULL);
+        CHECK(lyn_arr_len(left) == 0 && lyn_db_begin(fk) && lyn_db_commit(fk), "and the next transaction works");
+        lyn_free(left);
+        lyn_db_close(fk);
+    }
+
+    /* Objects with many keys: the same as with few, and in no time */
+    LynVal *big = lyn_obj();
+    char key[32];
+    bool all = true;
+    for (int i = 0; i < 200000; i++) { snprintf(key, sizeof key, "k%d", i); lyn_obj_set_int(big, key, i); }
+    for (int i = 0; i < 200000; i += 7) { snprintf(key, sizeof key, "k%d", i); all = all && lyn_obj_get_int(big, key, -1) == i; }
+    CHECK(all && big->u.o.len == 200000 && !lyn_obj_has(big, "k200000"), "200,000 keys are found");
+    lyn_free(big);
+    LynVal *few = lyn_obj();
+    for (int i = 0; i < 40; i++) { snprintf(key, sizeof key, "k%d", i); lyn_obj_set_int(few, key, i); }
+    all = lyn_obj_del(few, "k3") && !lyn_obj_del(few, "k3") && !lyn_obj_has(few, "k3");
+    lyn_obj_set_int(few, "k20", 2000); lyn_obj_set_int(few, "k3", 3000);
+    all = all && few->u.o.len == 40 && lyn_obj_get_int(few, "k20", 0) == 2000 && lyn_obj_get_int(few, "k3", 0) == 3000 &&
+          strcmp(few->u.o.entries[39].key, "k3") == 0 && lyn_obj_get_int(few, "k39", 0) == 39;
+    CHECK(all, "Keys keep their order and place when one is taken out");
+    lyn_free(few);
+
     /* HTML-safe JSON serialization */
     LynVal *sv = lyn_str("</script><img&>");
     char *sjs = lyn_json_stringify_safe(sv);
@@ -333,6 +363,24 @@ static void test_batteries(void) {
     LynVal *owned = lyn_queue_get_job(&q, jid, "owner-1", false);
     CHECK(owned != NULL, "Queue owner jobGuard allows owner");
     lyn_free(owned);
+
+    /* The progress of a job: for the account that queued it, whatever its number is */
+    char job_ch[32], job_nr[24];
+    snprintf(job_ch, sizeof(job_ch), "job:%lld", (long long)jid);
+    snprintf(job_nr, sizeof(job_nr), "%lld", (long long)jid);
+    CHECK(!lyn_live_authorize(&live, job_ch, "owner-1", "member"), "A job's channel is closed without a rule");
+    lyn_live_allow_channel(&live, "job:*", "owner");
+    lyn_live_allow_channel(&live, "user:*", "owner");
+    CHECK(lyn_live_authorize(&live, job_ch, "owner-1", "member"), "owner: the account that queued the job sees its progress");
+    CHECK(!lyn_live_authorize(&live, job_ch, job_nr, "member"), "owner: an account whose id is the job's number doesn't");
+    CHECK(!lyn_live_authorize(&live, job_ch, "", ""), "owner: nor does a visitor");
+    CHECK(!lyn_live_authorize(&live, "job:999", "999", "member"), "owner: nor anyone for a job that doesn't exist");
+    CHECK(!lyn_live_authorize(&live, "job:", "", "member") && !lyn_live_authorize(&live, "job:1x", "1x", "member"), "owner: a job's name is a number");
+    int64_t free_job = lyn_queue_push(&q, "export", NULL, 5, 0, NULL, NULL, 2);
+    snprintf(job_ch, sizeof(job_ch), "job:%lld", (long long)free_job);
+    snprintf(job_nr, sizeof(job_nr), "%lld", (long long)free_job);
+    CHECK(!lyn_live_authorize(&live, job_ch, job_nr, "member"), "owner: a job without an owner is nobody's");
+    CHECK(lyn_live_authorize(&live, "user:7", "7", "member") && !lyn_live_authorize(&live, "user:7", "8", "member"), "owner: user:<id> is that account's");
     lyn_queue_free(&q);
     lyn_live_free(&live);
 

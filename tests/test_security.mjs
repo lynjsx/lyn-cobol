@@ -228,6 +228,11 @@ fs.symlinkSync(path.join(dir, '.env'), path.join(dir, 'public/link.txt'));
 s = await serve(dir, PORT, { env: { LYN_JOBS: 'off' } });
 try {
   same((await ask(s, '/ok.txt')).text, 'OK', 'a public file');
+  // A request with very many different keys is answered at once (it used to take ten seconds)
+  const keys = Array.from({ length: 80000 }, (_, i) => `k${i}`), since = Date.now();
+  await rpc(s, 'openOne', [Object.fromEntries(keys.map(k => [k, 1]))]);
+  await ask(s, '/', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: keys.map(k => `${k}=1`).join('&') });
+  check(Date.now() - since < 3000, 'many keys in a request cost no time', `${Date.now() - since} ms`);
   for (const u of ['/.env', '/../.env', '/%2e%2e/.env', '/..%2f.env', '/.hidden', '/link.txt', '/%2ehidden', '/ok.txt%00.html', '/lyn.json', '/data/app.sqlite', '/src/api.lyncb', '/_lyn/../.env', '/_lyn/assets/../../lyn.json', '/%252e%252e/.env'])
     { const r = await ask(s, u); check(r.status >= 400 && !/SECRET_IN_ENV|HIDDEN|SQLite/.test(r.text), `not served: ${u}`, `${r.status} ${r.text.slice(0, 60)}`); }
 } finally { await s.stop(); }

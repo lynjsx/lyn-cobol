@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "lyn_val.h"
 #include "lyn_cobol_abi.h"
+#include "lyn_crypto.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -412,6 +413,7 @@ void lyn_free(LynVal *v) {
                 lyn_free(v->u.o.entries[i].val);
             }
             free(v->u.o.entries);
+            free(v->u.o.index);
             break;
         default:
             break;
@@ -584,22 +586,80 @@ void lyn_arr_set(LynVal *arr, size_t idx, LynVal *item) {
 
 /* ---------------- Object Ops ---------------- */
 
+/* SipHash-1-3 with a key of this process: nobody can send keys that all land on one place */
+static uint64_t g_key[2];
+static pthread_once_t g_key_once = PTHREAD_ONCE_INIT;
+static void key_init(void) { lyn_random_bytes((uint8_t *)g_key, sizeof g_key); }
+
+#define ROTL(x, n) (((x) << (n)) | ((x) >> (64 - (n))))
+#define SIP_ROUND() do { v0 += v1; v1 = ROTL(v1, 13); v1 ^= v0; v0 = ROTL(v0, 32); v2 += v3; v3 = ROTL(v3, 16); v3 ^= v2; \
+                         v0 += v3; v3 = ROTL(v3, 21); v3 ^= v0; v2 += v1; v1 = ROTL(v1, 17); v1 ^= v2; v2 = ROTL(v2, 32); } while (0)
+
+static uint64_t key_hash(const char *s) {
+    pthread_once(&g_key_once, key_init);
+    uint64_t v0 = g_key[0] ^ 0x736f6d6570736575u, v1 = g_key[1] ^ 0x646f72616e646f6du, v2 = g_key[0] ^ 0x6c7967656e657261u, v3 = g_key[1] ^ 0x7465646279746573u;
+    size_t len = strlen(s), left = len;
+    for (;;) {
+        uint64_t m = 0;
+        size_t n = left < 8 ? left : 8;
+        for (size_t i = 0; i < n; i++) m |= (uint64_t)(unsigned char)s[i] << (8 * i);
+        if (n < 8) m |= (uint64_t)(len & 0xff) << 56;
+        v3 ^= m; SIP_ROUND(); v0 ^= m;
+        if (n < 8) break;
+        s += 8; left -= 8;
+    }
+    v2 ^= 0xff;
+    SIP_ROUND(); SIP_ROUND(); SIP_ROUND();
+    return v0 ^ v1 ^ v2 ^ v3;
+}
+
+/* The index has two places for each entry there is room for; cap is a power of 2 */
+static void index_add(LynVal *obj, size_t at) {
+    size_t mask = obj->u.o.cap * 2 - 1, i = (size_t)key_hash(obj->u.o.entries[at].key) & mask;
+    while (obj->u.o.index[i]) i = (i + 1) & mask;
+    obj->u.o.index[i] = (uint32_t)at + 1;
+}
+
+static void index_make(LynVal *obj) {
+    free(obj->u.o.index);
+    obj->u.o.index = (uint32_t *)calloc(obj->u.o.cap * 2, sizeof(uint32_t));
+    if (!obj->u.o.index) abort();
+    for (size_t i = 0; i < obj->u.o.len; i++) index_add(obj, i);
+}
+
+#define NOT_THERE ((size_t)-1)
+static size_t obj_find(const LynVal *obj, const char *key) {
+    if (obj->u.o.index) {
+        size_t mask = obj->u.o.cap * 2 - 1;
+        for (size_t i = (size_t)key_hash(key) & mask; obj->u.o.index[i]; i = (i + 1) & mask) {
+            if (strcmp(obj->u.o.entries[obj->u.o.index[i] - 1].key, key) == 0) return obj->u.o.index[i] - 1;
+        }
+        return NOT_THERE;
+    }
+    for (size_t i = 0; i < obj->u.o.len; i++) if (strcmp(obj->u.o.entries[i].key, key) == 0) return i;
+    return NOT_THERE;
+}
+
 void lyn_obj_set(LynVal *obj, const char *key, LynVal *val) {
     if (!obj || obj->type != LYN_OBJ || !key) { lyn_free(val); return; }
-    for (size_t i = 0; i < obj->u.o.len; i++) {
-        if (strcmp(obj->u.o.entries[i].key, key) == 0) {
-            lyn_free(obj->u.o.entries[i].val);
-            obj->u.o.entries[i].val = val ? val : lyn_null();
-            return;
-        }
+    if (obj->u.o.len >= 16 && !obj->u.o.index) index_make(obj); /* only here, never while reading: others may read it, too */
+    size_t at = obj_find(obj, key);
+    if (at != NOT_THERE) {
+        lyn_free(obj->u.o.entries[at].val);
+        obj->u.o.entries[at].val = val ? val : lyn_null();
+        return;
     }
     if (obj->u.o.len >= obj->u.o.cap) {
         size_t ncap = obj->u.o.cap ? obj->u.o.cap * 2 : 8;
-        obj->u.o.entries = (LynKV *)realloc(obj->u.o.entries, ncap * sizeof(LynKV));
+        LynKV *more = (LynKV *)realloc(obj->u.o.entries, ncap * sizeof(LynKV));
+        if (!more) abort();
+        obj->u.o.entries = more;
         obj->u.o.cap = ncap;
+        if (obj->u.o.index) index_make(obj);
     }
     obj->u.o.entries[obj->u.o.len].key = lyn_strdup(key);
     obj->u.o.entries[obj->u.o.len].val = val ? val : lyn_null();
+    if (obj->u.o.index) index_add(obj, obj->u.o.len);
     obj->u.o.len++;
 }
 
@@ -610,10 +670,8 @@ void lyn_obj_set_bool(LynVal *obj, const char *key, bool b)       { lyn_obj_set(
 
 LynVal *lyn_obj_get(const LynVal *obj, const char *key) {
     if (!obj || obj->type != LYN_OBJ || !key) return NULL;
-    for (size_t i = 0; i < obj->u.o.len; i++) {
-        if (strcmp(obj->u.o.entries[i].key, key) == 0) return obj->u.o.entries[i].val;
-    }
-    return NULL;
+    size_t at = obj_find(obj, key);
+    return at == NOT_THERE ? NULL : obj->u.o.entries[at].val;
 }
 
 bool lyn_obj_has(const LynVal *obj, const char *key) {
@@ -622,17 +680,15 @@ bool lyn_obj_has(const LynVal *obj, const char *key) {
 
 bool lyn_obj_del(LynVal *obj, const char *key) {
     if (!obj || obj->type != LYN_OBJ || !key) return false;
-    for (size_t i = 0; i < obj->u.o.len; i++) {
-        if (strcmp(obj->u.o.entries[i].key, key) == 0) {
-            free(obj->u.o.entries[i].key);
-            lyn_free(obj->u.o.entries[i].val);
-            memmove(&obj->u.o.entries[i], &obj->u.o.entries[i + 1],
-                    (obj->u.o.len - i - 1) * sizeof(LynKV));
-            obj->u.o.len--;
-            return true;
-        }
-    }
-    return false;
+    size_t at = obj_find(obj, key);
+    if (at == NOT_THERE) return false;
+    free(obj->u.o.entries[at].key);
+    lyn_free(obj->u.o.entries[at].val);
+    memmove(&obj->u.o.entries[at], &obj->u.o.entries[at + 1], (obj->u.o.len - at - 1) * sizeof(LynKV));
+    obj->u.o.len--;
+    free(obj->u.o.index); /* the places have moved; the next lyn_obj_set makes it anew */
+    obj->u.o.index = NULL;
+    return true;
 }
 
 const char *lyn_obj_get_str(const LynVal *obj, const char *key, const char *fallback) {

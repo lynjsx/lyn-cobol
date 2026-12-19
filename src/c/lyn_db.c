@@ -312,7 +312,12 @@ void lyn_db_drop_secrets(LynVal *row) {
 }
 
 bool lyn_db_begin(LynDb *db)    { return lyn_db_exec(db, "BEGIN IMMEDIATE", NULL) >= 0; }
-bool lyn_db_commit(LynDb *db)   { return lyn_db_exec(db, "COMMIT", NULL) >= 0; }
+/* When it fails (a deferred foreign key, a full disk) nothing of it stays, and what comes next isn't part of it */
+bool lyn_db_commit(LynDb *db) {
+    if (lyn_db_exec(db, "COMMIT", NULL) >= 0) return true;
+    lyn_db_end_request(db);
+    return false;
+}
 bool lyn_db_rollback(LynDb *db) { return lyn_db_exec(db, "ROLLBACK", NULL) >= 0; }
 
 LynVal *lyn_db_tables(LynDb *db) {

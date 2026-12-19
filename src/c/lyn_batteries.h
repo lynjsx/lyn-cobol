@@ -106,6 +106,8 @@ typedef struct {
     LynVal         *events;          /* array of {cursor, channel, payload, ts} */
     LynVal         *allowed_channels;/* channel_prefix -> required_role_or_public */
     int64_t         cursor;
+    char         *(*job_owner)(void *queue, int64_t job_id); /* set by the queue: the account that queued a job, or NULL; free it */
+    void           *queue;
     pthread_mutex_t mu;
 } LynLive;
 
