@@ -88,6 +88,12 @@ const VIEWS = {
   SharedParagraph: `PERFORM NEXT-ONE\n           RETURN (<div>{WS-N} then {WS-D}<button onClick={PERFORM NEXT-ONE; MOVE WS-D TO WS-N}>next</button></div>).\n       NEXT-ONE.\n           COMPUTE WS-D = WS-N + 1\n           IF WS-D > 2 MOVE 0 TO WS-D END-IF.`,
   EventParagraph: `RETURN (<div>{WS-N}<button onClick={PERFORM GO-ON}>next</button></div>).\n       GO-ON.\n           IF WS-N = 2 MOVE 0 TO WS-N ELSE ADD 1 TO WS-N END-IF.`,
 };
+// The same with IS STATE on the fields that the PROCEDURE DIVISION works out
+const STATE_VIEWS = Object.fromEntries(['Derived', 'DerivedIf', 'Paragraph', 'SharedParagraph'].map(v => [`State${v}`, VIEWS[v]]));
+Object.assign(STATE_VIEWS, {
+  StateChain: `COMPUTE WS-D = WS-N * 10\n           MOVE WS-D TO WS-T\n           IF WS-T = "0010" MOVE "ten" TO WS-T END-IF\n           RETURN (<div>{WS-D} {WS-T}${NEXT}</div>).`,
+  StateKeeps: `IF WS-N = 2 MOVE 7 TO WS-D END-IF\n           EVALUATE WS-N WHEN 1 MOVE "one" TO WS-T WHEN 2 STRING "n" WS-D DELIMITED BY SIZE INTO WS-T END-EVALUATE\n           RETURN (<div>{WS-D}[{WS-T}]${NEXT}</div>).`,
+});
 // Arithmetic: GnuCOBOL runs the statement on the server, cobol.js runs the same one after a click
 const SUMS = [
   'ADD 9 TO A', 'ADD 95 TO A', 'SUBTRACT 9 FROM A', 'COMPUTE A = 7 / 2', 'COMPUTE A ROUNDED = 7 / 2', 'COMPUTE A = 1234', 'COMPUTE A = 0 - 3', 'MOVE 1234 TO A', 'MOVE 12.9 TO A', 'MOVE -5 TO A',
@@ -105,6 +111,8 @@ const VIEW_FIELDS = `       01 WS-N               PIC 9(1)    VALUE 0 IS STATE.
        01 WS-D               PIC 9(4)    VALUE 0.
        01 WS-T               PIC X(20)   VALUE SPACES.`;
 
+const ALL_VIEWS = { ...VIEWS, ...STATE_VIEWS };
+
 const dir = app('same', {
   'src/pages/Index.lyncb': program('Index', FIELDS, `           RETURN (<main>
                <button id="toggle" onClick={TOGGLE WS-SHOW}>toggle</button>
@@ -113,10 +121,10 @@ ${EXPRESSIONS.map(e => `                   <p>{${e}}</p>`).join('\n')}
 ${MARKUP.map(m => `                   <section>${m}</section>`).join('\n')}
                </div>) : null}
            </main>).`) + HELPERS,
-  'src/pages/Views.lyncb': program('Views', '       01 WS-X PIC X.', `           RETURN (<main>${Object.keys(VIEWS).map(v => `<section id="${v}"><V-${v} /></section>`).join('\n')}</main>).`),
+  'src/pages/Views.lyncb': program('Views', '       01 WS-X PIC X.', `           RETURN (<main>${Object.keys(ALL_VIEWS).map(v => `<section id="${v}"><V-${v} /></section>`).join('\n')}</main>).`),
   'src/pages/Sums.lyncb': program('Sums', '       01 WS-X PIC X.', `           RETURN (<main>${SUMS.map((_, i) => `<p><S-${i} /></p><p><C-${i} /></p>`).join('\n')}</main>).`),
   'src/Sums.lyncb': SUMS.map((x, i) => `${program(`S-${i}`, sumFields(''), `           ${sum(x)}\n           RETURN ( <b>{WS-A}|{WS-B}|{WS-T}</b> ).`)}\n${program(`C-${i}`, sumFields(' IS STATE'), `           RETURN ( <button onClick={${sum(x)}}>{WS-A}|{WS-B}|{WS-T}</button> ).`)}`).join('\n'),
-  'src/Views.lyncb': Object.entries(VIEWS).map(([n, body]) => program(`V-${n}`, VIEW_FIELDS, `           CALL "LYN-QUERY-INT" USING "n" WS-I
+  'src/Views.lyncb': Object.entries(ALL_VIEWS).map(([n, body]) => program(`V-${n}`, n in VIEWS ? VIEW_FIELDS : VIEW_FIELDS.replace(/(WS-[DT] .*)\./g, '$1 IS STATE.'), `           CALL "LYN-QUERY-INT" USING "n" WS-I
            MOVE WS-I TO WS-N
            ${body}`)).join('\n'),
 });
@@ -147,13 +155,13 @@ try {
     const seen = `Object.fromEntries([...document.querySelectorAll('main > section')].map(s => [s.id, ${BARE}(s)]))`;
     const byServer = [];
     for (const n of [0, 1, 2]) { await page.go(`${server.base}/views?n=${n}`); byServer.push(await page.js(seen)); }
-    for (const v of Object.keys(VIEWS)) check(new Set(byServer.map(s => s[v])).size > 1, `${v} changes with the state`, byServer.map(s => s[v]));
+    for (const v of Object.keys(ALL_VIEWS)) check(new Set(byServer.map(s => s[v])).size > 1, `${v} changes with the state`, byServer.map(s => s[v]));
     await page.go(`${server.base}/views?n=0`);
     for (const n of [1, 2, 0, 1]) { // the last two: back to a RETURN that was there before
       await page.js(`document.querySelectorAll('main > section').forEach(s => s.querySelector('button').click())`);
       await page.js('new Promise(r => setTimeout(r, 60))');
       const now = await page.js(seen);
-      for (const v of Object.keys(VIEWS)) same(now[v], byServer[n][v], `${v} with ${n}`);
+      for (const v of Object.keys(ALL_VIEWS)) same(now[v], byServer[n][v], `${v} with ${n}`);
     }
     same(page.errors.splice(0), [], 'no errors in the browser');
 

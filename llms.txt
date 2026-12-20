@@ -50,6 +50,11 @@ Check every change with `lyncb check <dir>`: it reports unknown fields, calls, c
        END PROGRAM orderTickets.
 ```
 
+`IS STATE` that the PROCEDURE DIVISION sets from other state (`IF WS-COUNT > 2 MOVE "high" TO WS-LEVEL END-IF`) is worked out
+again in the browser, like a field without `IS STATE`; then no event can change it too. A value that looks at no other state
+(`MOVE 5 TO WS-N`, a `CALL` that reads the database) is what the state starts with, and events may change it. Context and live
+fields can't follow state.
+
 ## Files
 
 src/pages/Index.lyncb is /, src/pages/About.lyncb is /about, Layout.lyncb goes around pages ({children}),
