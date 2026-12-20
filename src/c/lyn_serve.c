@@ -8,8 +8,10 @@
 #define _POSIX_C_SOURCE 200809L
 #include "lyn_serve.h"
 #include "lyn_cobol_abi.h"
+#include "lyn_http.h"
 #include "lyn_worker.h"
 
+#include <arpa/inet.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -19,7 +21,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -132,18 +136,79 @@ static int why_ended(int status, char *out, size_t cap) {
     return -1;
 }
 
-int lyn_serve(const char *root_dir, const char *host, int port) {
+/* Is the server at that port the development server of the app in dir? */
+static bool serves(const char *host, int port, const char *dir) {
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons((uint16_t)port);
+    if (inet_pton(AF_INET, host, &sa.sin_addr) != 1) return false;
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return false;
+    struct timeval tv = {3, 0};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    char t[4096], want[80], id[17];
+    size_t n = 0;
+    int len = snprintf(t, sizeof(t), "GET /_lyn/hmr HTTP/1.1\r\nHost: %s:%d\r\nConnection: close\r\n\r\n", host, port);
+    if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) == 0 && send(fd, t, (size_t)len, 0) == len) {
+        ssize_t got;
+        t[0] = '\0';
+        while (n < sizeof(t) - 1 && !strstr(t, "\r\n\r\n") && (got = recv(fd, t + n, sizeof(t) - 1 - n, 0)) > 0) { n += (size_t)got; t[n] = '\0'; }
+    }
+    close(fd);
+    lyn_project_id(dir, id);
+    snprintf(want, sizeof(want), "\r\nX-Lyn-Project: %s\r\n", id);
+    return n && strstr(t, want) != NULL;
+}
+
+static void say_listening(const char *host, int port, bool dev) {
+    char ver[80];
+    lyn_cob_version(ver, sizeof(ver));
+    printf("%s\nListening on http://%s:%d%s\n", ver, strcmp(host, "0.0.0.0") == 0 ? "127.0.0.1" : host, port,
+           dev ? "  (development; Studio: /_lyn/studio, Admin: /_lyn/admin)" : "");
+    fflush(stdout);
+}
+
+/* One process, so that a debugger has the app in the program it started. A changed file waits for the next start. */
+static int serve_debug(const char *dir, const char *host, int port, int fd) {
+    lyn_app_debug_build = true;
+    LynVal *errors = NULL;
+    LynApp *app = lyn_app_load(dir, &errors);
+    if (!app) lyn_print_errors(errors);
+    lyn_free(errors);
+    LynServer *srv = app ? lyn_server_start_fd(app, fd) : NULL;
+    if (!srv) return 1;
+    LynWorker *jobs = !strcmp(lyn_env_get(&app->env, "LYN_JOBS", "on"), "off") ? NULL : lyn_worker_start(app);
+    say_listening(host, port, !lyn_env_is_prod(&app->env));
+    while (!g_stop) nap_ms(100);
+    lyn_worker_stop(jobs);
+    lyn_server_stop(srv);
+    lyn_cobol_lock(); /* nothing runs any more when the database closes */
+    lyn_db_close(app->db);
+    fflush(NULL);
+    return 0;
+}
+
+int lyn_serve(const char *root_dir, const char *host, int port, bool reuse, bool debug) {
     char dir[PATH_MAX], err[256], why[96];
     int actual = 0, alive[2];
     if (!realpath(root_dir, dir)) { fprintf(stderr, "There is no folder %s\n", root_dir); return 1; }
     int fd = lyn_server_listen(host, port, &actual, err, sizeof(err));
-    if (fd < 0) { fprintf(stderr, "%s\n", err); return 1; }
+    if (fd < 0) {
+        const char *at = strcmp(host, "0.0.0.0") == 0 || strcmp(host, "localhost") == 0 ? "127.0.0.1" : host;
+        if (errno != EADDRINUSE) { fprintf(stderr, "%s\n", err); return 1; }
+        if (reuse && serves(at, port, dir)) { printf("Already running at http://%s:%d\n", at, port); return 0; }
+        fprintf(stderr, "cannot listen on %s:%d: it is already in use by another server. Stop that one, or choose another port with --port\n", at, port);
+        return 1;
+    }
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = on_stop;
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
     sigaction(SIGHUP, &sa, NULL);
+    if (debug) return serve_debug(dir, host, actual, fd);
     if (pipe(alive) != 0) { perror("pipe"); return 1; }
     fcntl(alive[1], F_SETFD, FD_CLOEXEC);
     fcntl(alive[0], F_SETFD, FD_CLOEXEC);
@@ -175,11 +240,7 @@ int lyn_serve(const char *root_dir, const char *host, int port) {
         close(ready[0]);
         time_t since = time(NULL);
         if (n == 1 && first) {
-            char ver[80];
-            lyn_cob_version(ver, sizeof(ver));
-            printf("%s\nListening on http://%s:%d%s\n", ver, strcmp(host, "0.0.0.0") == 0 ? "127.0.0.1" : host, actual,
-                   dev ? "  (development; Studio: /_lyn/studio, Admin: /_lyn/admin)" : "");
-            fflush(stdout);
+            say_listening(host, actual, dev);
         }
         bool told = false;
         while (waitpid(pid, &status, 0) < 0 && errno == EINTR)

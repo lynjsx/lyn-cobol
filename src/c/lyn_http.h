@@ -31,6 +31,9 @@ void lyn_http_resp_set_json(LynHttpResponse *r, int status, const LynVal *val);
 /* In-process full HTTP dispatcher (used by TCP server AND direct tests) */
 void lyn_http_handle(LynApp *app, LynVal *req, LynHttpResponse *resp);
 
+/* Which project a development server has, without telling its folder */
+void lyn_project_id(const char *dir, char out[17]);
+
 /* Route pattern matcher: supports /a/:id and /a/[slug] */
 bool lyn_route_match(const char *pattern, const char *path, LynVal *params_out);
 

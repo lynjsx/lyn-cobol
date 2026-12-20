@@ -1240,7 +1240,9 @@ LynVal *lyn_parse_operands(LynParser *p) { return add(p); }
 static LynVal *evaluate(LynParser *p) {
     LynVal *subject = add(p), *conds = lyn_arr(), *bodies = lyn_arr(), *other = NULL;
     if (see(p, "ALSO")) fail(p, p->pos, "SYNTAX", "EVALUATE ... ALSO doesn't work in the browser; use IF");
-    while (!p->bad && take(p, "WHEN")) {
+    while (!p->bad && see(p, "WHEN")) {
+        size_t st = p->pos;
+        take(p, "WHEN");
         LynVal *c = NULL;
         bool is_other = false;
         do {
@@ -1249,13 +1251,14 @@ static LynVal *evaluate(LynParser *p) {
         } while (!p->bad && take(p, "WHEN"));
         LynVal *b = body(p);
         if (is_other) { lyn_free(c); lyn_free(other); other = b; }
-        else { lyn_arr_push(conds, c); lyn_arr_push(bodies, b); }
+        else { lyn_obj_set_int(c, "when", (int64_t)st); lyn_arr_push(conds, c); lyn_arr_push(bodies, b); }
     }
     if (!take(p, "END-EVALUATE") && p->pos < p->len && pk(p, 0) != '}') fail(p, p->pos, "SYNTAX", "Expected WHEN or END-EVALUATE");
     LynVal *tail = other ? other : lyn_arr();
     for (size_t i = lyn_arr_len(conds); i-- > 0;) {
         LynVal *l = lyn_arr();
-        lyn_arr_push(l, if_(lyn_clone(lyn_arr_get(conds, i)), lyn_clone(lyn_arr_get(bodies, i)), tail));
+        lyn_arr_push(l, with_pos(if_(lyn_clone(lyn_arr_get(conds, i)), lyn_clone(lyn_arr_get(bodies, i)), tail),
+                              (size_t)lyn_obj_get_int(lyn_arr_get(conds, i), "when", 0)));
         tail = l;
     }
     LynVal *n = lyn_node("cob_block");
@@ -1266,7 +1269,7 @@ static LynVal *evaluate(LynParser *p) {
 
 static void statement(LynParser *p, LynVal *out) {
     skip(p);
-    size_t st = p->pos;
+    size_t st = p->pos, had = lyn_arr_len(out);
     LynVal *n = NULL;
     if (take(p, "PREVENT-DEFAULT")) n = lyn_node("cob_prevent");
     else if (take(p, "RELOAD")) n = lyn_node("cob_reload");
@@ -1381,7 +1384,8 @@ static void statement(LynParser *p, LynVal *out) {
         if (k) fail(p, st, "SYNTAX", "%.*s doesn't work in the browser. There: MOVE, SET, ADD, SUBTRACT, MULTIPLY, DIVIDE, COMPUTE, STRING, IF, EVALUATE, PERFORM, TOGGLE, CALL, NAVIGATE, RELOAD and PREVENT-DEFAULT", (int)(k > 40 ? 40 : k), TEXT(p) + st);
         else fail(p, st, "SYNTAX", "Expected a statement here, for example ADD 1 TO WS-N");
     }
-    if (n) { with_pos(n, st); lyn_arr_push(out, n); }
+    if (n) lyn_arr_push(out, n);
+    for (; had < lyn_arr_len(out); had++) with_pos(lyn_arr_get(out, had), st);
 }
 
 static void statement_list(LynParser *p, LynVal *out) {

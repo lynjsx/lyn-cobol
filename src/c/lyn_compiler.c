@@ -2544,7 +2544,7 @@ static void describe(LynCompileResult *res) {
             lyn_obj_set_bool(o, "is_reactive", BOOL(p, "reactive"));
             LynVal *send = lyn_arr(), *st = lyn_arr();
             if (BOOL(p, "reactive")) {
-                LynVal *code = lyn_emit_component(m, p, NULL, -1, STR(p, "qname"));
+                LynVal *code = lyn_emit_component(m, p, NULL, -1, STR(p, "qname"), false);
                 static const char *const N[] = {"needs_blocks", "needs_context", "needs_server", "needs_live", NULL};
                 copy_keys(o, code, N);
                 lynbuf_puts(&js, STR(code, "js"));
@@ -2734,15 +2734,17 @@ void lyn_compile_free(LynCompileResult *res) {
     free(res);
 }
 
-LynVal *lyn_browser_code(const LynCompileResult *res, const char *component, const LynVal *choices, int view, const char *reg_name) {
+LynVal *lyn_browser_code(const LynCompileResult *res, const char *component, const LynVal *choices, int view, const char *reg_name, bool debug) {
     const LynVal *p = res && res->mod ? lyn_find_prog(res->mod, component, false) : NULL;
-    return p ? lyn_emit_component(res->mod, p, choices, view, reg_name) : NULL;
+    return p ? lyn_emit_component(res->mod, p, choices, view, reg_name, debug) : NULL;
 }
 
 /* ================= cobc ================= */
 
 /* Runs cobc without a shell in between; everything it says goes to out */
-bool lyn_run_cobc(char *const argv[], LynBuf *out) {
+bool lyn_run_cobc(char *const argv[], LynBuf *out) { return lyn_run_in(NULL, argv, out); }
+
+bool lyn_run_in(const char *dir, char *const argv[], LynBuf *out) {
     int fd[2];
     if (pipe(fd) != 0) return false;
     fflush(NULL);
@@ -2753,6 +2755,7 @@ bool lyn_run_cobc(char *const argv[], LynBuf *out) {
         dup2(fd[1], 2);
         close(fd[0]);
         close(fd[1]);
+        if (dir && chdir(dir) != 0) _exit(126);
         execvp(argv[0], argv);
         fprintf(stderr, "%s can't be started. Install GnuCOBOL 3.1.2 or later\n", argv[0]);
         _exit(127);

@@ -48,7 +48,7 @@ LynVal *lyn_when_at(const LynModule *m, const LynVal *prog, const LynVal *node, 
 
 /* Browser code of one component. choices: what the server decided (see lyn_compiler.h), NULL = all branches.
  * view: the view drawn; -1 = every view that state can lead to. */
-LynVal *lyn_emit_component(LynModule *m, const LynVal *prog, const LynVal *choices, int view, const char *reg_name);
+LynVal *lyn_emit_component(LynModule *m, const LynVal *prog, const LynVal *choices, int view, const char *reg_name, bool debug);
 
 /* A FUNCTION of COBOL in the browser: 's' gives text, 'n' a number, 0 = doesn't work there */
 char lyn_browser_function(const char *name);

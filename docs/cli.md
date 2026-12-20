@@ -6,6 +6,8 @@
 |---|---|
 | `lyncb new <dir>` | a new app; a folder that exists is left alone |
 | `lyncb serve [dir] [--port N] [--host A]` | run it |
+| `lyncb serve --reuse` | the same; when this app's server already has the port, say so and end with status 0 |
+| `lyncb serve --debug` | run it for a debugger, see [Debug in VS Code](editors.md#debug-in-vs-code) |
 | `lyncb check [dir]` | report mistakes |
 | `lyncb build [dir]` | the same; what was compiled is in `.lyn-cache/` |
 | `lyncb list [dir]` | pages, endpoints, functions a browser can call, admin views, schedule |

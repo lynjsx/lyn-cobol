@@ -868,7 +868,7 @@ static const LynVal *code_for(LynApp *app, const LynVal *comp, const LynVal *cho
         if (choices->u.o.len || LEN(lyn_obj_get(comp, "views")) > 1) snprintf(reg, sizeof(reg), "%s~%.10s", name, hex);
         else snprintf(reg, sizeof(reg), "%s", name);
         const LynCompileResult *res = app->files[INT(comp, "file_index")];
-        LynVal *code = lyn_browser_code(res, STR(comp, "short"), choices, view, reg);
+        LynVal *code = lyn_browser_code(res, STR(comp, "short"), choices, view, reg, !lyn_env_is_prod(&app->env));
         if (!code) code = lyn_obj();
         lyn_obj_set_str(code, "reg", reg);
         if (app->code_cache->u.o.len >= 2000) { lyn_free(app->code_cache); app->code_cache = lyn_obj(); }
@@ -946,7 +946,7 @@ char *lyn_render_view(LynReqCtx *rc, const LynVal *comp, const LynVal *given, co
         if (BOOL(code, "needs_context")) rc->needs_context = true;
         if (BOOL(code, "needs_server")) rc->needs_server = true;
         if (BOOL(code, "needs_live")) rc->needs_live = true;
-        lyn_obj_set_str(rc->used_comps, reg, js);
+        lyn_obj_set_str(rc->used_comps, reg, rc->dev ? lyn_obj_get_str(code, "js_debug", js) : js);
         e.mark = true;
         if (!v || BOOL(v, "live")) {
             lynbuf_appendf(&b, "<div%s style=\"display:contents\"><!--pe:b:root-->", root);

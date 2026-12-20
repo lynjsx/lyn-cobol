@@ -583,8 +583,10 @@ int lyn_server_listen(const char *host, int port, int *actual_port_out, char *er
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
     fcntl(fd, F_SETFD, FD_CLOEXEC);
     if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0 || listen(fd, 512) != 0) {
-        snprintf(err, err_cap, "cannot listen on %s:%d: %s", host, port, strerror(errno));
+        int why = errno;
+        snprintf(err, err_cap, "cannot listen on %s:%d: %s", host, port, strerror(why));
         close(fd);
+        errno = why;
         return -1;
     }
     socklen_t slen = sizeof(sa);

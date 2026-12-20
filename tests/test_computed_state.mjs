@@ -82,6 +82,7 @@ try {
   const guest = await at('/sserver?n=3'), boss = await at('/sserver?n=1&who=boss');
   check(!/SECRET|HIDDEN/.test(guest) && shown(guest) === 'low|1.5', 'a guest gets nothing of it', shown(guest));
   same(shown(boss), 'SECRET|1.5', 'who may see it does');
-  same(bare(guest).replaceAll('SServer', 'PServer'), bare(await at('/pserver?n=3')), 'the same page as with a field without IS STATE');
+  const unmapped = t => bare(t).replace(/\/\/# source.*\n/g, ''); // a source map names the file
+  same(unmapped(guest).replaceAll('SServer', 'PServer'), unmapped(await at('/pserver?n=3')), 'the same page as with a field without IS STATE');
 } finally { await server.stop(); }
 done('Computed state');

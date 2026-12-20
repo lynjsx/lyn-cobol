@@ -392,7 +392,10 @@ char *lyn_render_document(LynReqCtx *rc, const char *body_html) {
     if (rc->needs_lyn) {
         script_tag(&b, "cobol.js");
         lynbuf_puts(&b, "\n<script data-lyn-components>\n");
-        for (size_t i = 0; i < rc->used_comps->u.o.len; i++) lynbuf_puts(&b, lyn_as_str(rc->used_comps->u.o.entries[i].val, ""));
+        for (size_t i = 0; i < rc->used_comps->u.o.len; i++) {
+            if (i && rc->dev) lynbuf_puts(&b, "</script>\n<script data-lyn-components>\n"); /* each has a source map of its own */
+            lynbuf_puts(&b, lyn_as_str(rc->used_comps->u.o.entries[i].val, ""));
+        }
         lynbuf_puts(&b, "</script>");
     }
     for (size_t i = 0; i < lyn_arr_len(rc->page.scripts); i++) {
