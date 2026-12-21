@@ -30,11 +30,10 @@ language-servers = ["lyncb"]
 
 ## VS Code
 
-`editors/vscode` has the colours. Copy it into your extensions, then restart VS Code:
-
-```bash
-cp -R editors/vscode ~/.vscode/extensions/lyn-cobol
-```
+The Lyn extension colours `.lyncb`, suggests names, jumps to definitions and shows this language server's errors. It covers
+every Lyn language and works in VS Code, Cursor, Windsurf and VSCodium. Download the `.vsix` of its latest `vscode-v…` release
+from [lynjsx/lyn-editors](https://github.com/lynjsx/lyn-editors/releases?q=vscode-v&expanded=true) and run "Extensions:
+Install from VSIX". Plugins for the other editors are in the same repository.
 
 ## While you work
 
