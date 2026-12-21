@@ -50,6 +50,6 @@ This one passes in a new app made with `lyncb new`.
 
 ```yaml
 - run: sudo apt-get update && sudo apt-get install -y gnucobol3 libsqlite3-dev build-essential
-- run: git clone --depth 1 -b v0.1.4 https://github.com/lynjsx/lyn-cobol /tmp/lyn && make -C /tmp/lyn
+- run: git clone --depth 1 -b v0.2.0 https://github.com/lynjsx/lyn-cobol /tmp/lyn && make -C /tmp/lyn
 - run: /tmp/lyn/bin/lyncb check .
 ```
