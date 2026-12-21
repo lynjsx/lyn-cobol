@@ -514,6 +514,151 @@ static void test_compiler_and_lsp(void) {
 /* =========================================================================
  * 6. All 4 Flagship phpeir Demo Apps Parity + Security + Studio + Admin
  * ========================================================================= */
+static void put_file(const char *dir, const char *rel, const char *text) {
+    char path[512];
+    snprintf(path, sizeof(path), "%s/%s", dir, rel);
+    char *slash = strrchr(path, '/');
+    *slash = '\0';
+    lyn_mkdir_p(path);
+    *slash = '/';
+    lyn_write_file_atomic(path, text, strlen(text), 0644);
+}
+
+static const LynVal *graph_find(const LynVal *list, const char *id) {
+    for (size_t i = 0; i < lyn_arr_len(list); i++) if (strcmp(lyn_obj_get_str(lyn_arr_get(list, i), "id", ""), id) == 0) return lyn_arr_get(list, i);
+    return NULL;
+}
+
+static bool str_list_is(const LynVal *arr, const char *joined) {
+    LynBuf b; lynbuf_init(&b); lynbuf_puts(&b, "");
+    for (size_t i = 0; i < lyn_arr_len(arr); i++) lynbuf_appendf(&b, "%s%s", i ? "," : "", lyn_as_str(lyn_arr_get(arr, i), "?"));
+    bool same = strcmp(b.data, joined) == 0;
+    if (!same) fprintf(stderr, "    got [%s], want [%s]\n", b.data, joined);
+    lynbuf_free(&b);
+    return same;
+}
+
+static void test_component_graph(void) {
+    printf("[5b] Studio's component graph (props, renders, layouts, contexts, problems)...\n");
+    const char *dir = "build/tmp/graph_app";
+    if (system("rm -rf build/tmp/graph_app") != 0) {}
+    put_file(dir, "src/pages/Layout.lyncb",
+        "       IDENTIFICATION DIVISION.\n"
+        "       PROGRAM-ID. Layout.\n"
+        "       DATA DIVISION.\n"
+        "       WORKING-STORAGE SECTION.\n"
+        "       01 WS-THEME           PIC X(10)  VALUE \"light\" IS CONTEXT \"theme\".\n"
+        "       PROCEDURE DIVISION.\n"
+        "           RETURN ( <div class={WS-THEME}>{children}</div> ).\n"
+        "       END PROGRAM Layout.\n");
+    put_file(dir, "src/pages/Index.lyncb",
+        "*> @Use(\"Kit\")\n"
+        "       IDENTIFICATION DIVISION.\n"
+        "       PROGRAM-ID. Index.\n"
+        "       DATA DIVISION.\n"
+        "       WORKING-STORAGE SECTION.\n"
+        "       01 WS-ROWS            PIC X(100) VALUE '[\"a\",\"b\"]' IS JSON.\n"
+        "       PROCEDURE DIVISION.\n"
+        "           RETURN (\n"
+        "               <main>\n"
+        "                   <Panel title=\"Hi\" level={2}><p>Inside</p></Panel>\n"
+        "                   {WS-ROWS.map((r) => (<Panel key={r} title={r} />))}\n"
+        "                   <ThemeButton />\n"
+        "                   <Missing />\n"
+        "               </main>\n"
+        "           ).\n"
+        "       END PROGRAM Index.\n");
+    put_file(dir, "src/pages/Receipt.lyncb",
+        "*> @NoLayout\n"
+        "       IDENTIFICATION DIVISION.\n"
+        "       PROGRAM-ID. Receipt.\n"
+        "       PROCEDURE DIVISION.\n"
+        "           RETURN ( <main><ThemeReset /></main> ).\n"
+        "       END PROGRAM Receipt.\n");
+    put_file(dir, "src/components/Panel.lyncb",
+        "*> @Namespace(\"Kit\")\n"
+        "       IDENTIFICATION DIVISION.\n"
+        "       PROGRAM-ID. Panel.\n"
+        "       DATA DIVISION.\n"
+        "       WORKING-STORAGE SECTION.\n"
+        "       01 WS-TITLE           PIC X(60)  VALUE \"Untitled\".\n"
+        "       01 WS-LEVEL           BINARY-LONG VALUE 1.\n"
+        "       PROCEDURE DIVISION.\n"
+        "           CALL \"LYN-PROP-GET\" USING \"title\" WS-TITLE\n"
+        "           CALL \"LYN-PROP-INT\" USING \"level\" WS-LEVEL\n"
+        "           RETURN ( <section><h2>{WS-TITLE}</h2>{children}</section> ).\n"
+        "       END PROGRAM Panel.\n");
+    put_file(dir, "src/components/Theme.lyncb",
+        "       IDENTIFICATION DIVISION.\n"
+        "       PROGRAM-ID. ThemeButton.\n"
+        "       DATA DIVISION.\n"
+        "       WORKING-STORAGE SECTION.\n"
+        "       01 WS-THEME           PIC X(10)  VALUE \"light\" IS CONTEXT \"theme\".\n"
+        "       PROCEDURE DIVISION.\n"
+        "           RETURN ( <button onClick={MOVE \"dark\" TO WS-THEME}>{WS-THEME}</button> ).\n"
+        "       END PROGRAM ThemeButton.\n"
+        "\n"
+        "       IDENTIFICATION DIVISION.\n"
+        "       PROGRAM-ID. ThemeReset.\n"
+        "       DATA DIVISION.\n"
+        "       WORKING-STORAGE SECTION.\n"
+        "       01 WS-THEME           PIC X(10)  VALUE \"light\" IS CONTEXT \"theme\".\n"
+        "       PROCEDURE DIVISION.\n"
+        "           MOVE \"plain\" TO WS-THEME\n"
+        "           RETURN ( <p>{WS-THEME}</p> ).\n"
+        "       END PROGRAM ThemeReset.\n");
+    put_file(dir, "src/components/Broken.lyncb",
+        "       IDENTIFICATION DIVISION.\n"
+        "       PROGRAM-ID. Broken.\n"
+        "       PROCEDURE DIVISION.\n"
+        "           RETURN ( <div><p>oops</div> ).\n"
+        "       END PROGRAM Broken.\n");
+
+    LynVal *g = lyn_project_graph(dir);
+    const LynVal *comps = lyn_obj_get(g, "components"), *ctxs = lyn_obj_get(g, "contexts"), *probs = lyn_obj_get(g, "problems");
+    const LynVal *index = graph_find(comps, "Index"), *panel = graph_find(comps, "Kit.Panel"), *layout = graph_find(comps, "Layout");
+    const LynVal *receipt = graph_find(comps, "Receipt"), *button = graph_find(comps, "ThemeButton"), *reset = graph_find(comps, "ThemeReset");
+    CHECK(index && panel && layout && receipt && button && reset, "graph: every component of the project, by its qualified name");
+    /* sorted by file, then line */
+    CHECK(lyn_arr_len(comps) >= 6 && strcmp(lyn_obj_get_str(lyn_arr_get(comps, 0), "file", ""), "src/components/Broken.lyncb") == 0 &&
+          strcmp(lyn_obj_get_str(lyn_arr_get(comps, lyn_arr_len(comps) - 1), "file", ""), "src/pages/Receipt.lyncb") == 0, "graph: sorted by file and line");
+    CHECK(panel && strcmp(lyn_obj_get_str(panel, "name", ""), "Panel") == 0 && strcmp(lyn_obj_get_str(panel, "kind", ""), "component") == 0 &&
+          lyn_obj_get_int(panel, "line", 0) == 3, "graph: a component's short name, kind and the line of its PROGRAM-ID");
+    const LynVal *props = lyn_obj_get(panel, "props");
+    const LynVal *p0 = lyn_arr_get(props, 0), *p1 = lyn_arr_get(props, 1);
+    CHECK(lyn_arr_len(props) == 2 && strcmp(lyn_obj_get_str(p0, "name", ""), "title") == 0 && strcmp(lyn_obj_get_str(p0, "type", ""), "PIC X(60)") == 0 &&
+          strcmp(lyn_obj_get_str(p0, "default", ""), "\"Untitled\"") == 0 && !lyn_obj_get_bool(p0, "required", true) &&
+          strcmp(lyn_obj_get_str(p1, "name", ""), "level") == 0 && strcmp(lyn_obj_get_str(p1, "type", ""), "BINARY-LONG") == 0 &&
+          strcmp(lyn_obj_get_str(p1, "default", ""), "1") == 0, "graph: props from LYN-PROP-GET/INT with the field's type and VALUE as written");
+    CHECK(index && strcmp(lyn_obj_get_str(index, "kind", ""), "page") == 0 && strcmp(lyn_obj_get_str(index, "route", ""), "/") == 0 &&
+          str_list_is(lyn_obj_get(index, "layouts"), "Layout"), "graph: a page with its route and its layout");
+    CHECK(receipt && strcmp(lyn_obj_get_str(receipt, "route", ""), "/receipt") == 0 && lyn_arr_len(lyn_obj_get(receipt, "layouts")) == 0,
+          "graph: @NoLayout leaves the layouts empty");
+    CHECK(layout && strcmp(lyn_obj_get_str(layout, "kind", ""), "layout") == 0 && lyn_obj_get(layout, "route")->type == LYN_NULL, "graph: src/pages/Layout is the layout");
+    const LynVal *rs = lyn_obj_get(index, "renders");
+    const LynVal *r0 = lyn_arr_get(rs, 0), *r1 = lyn_arr_get(rs, 1), *r2 = lyn_arr_get(rs, 2), *r3 = lyn_arr_get(rs, 3);
+    CHECK(lyn_arr_len(rs) == 4, "graph: every component tag, also the one inside .map() in {...}");
+    CHECK(r0 && strcmp(lyn_obj_get_str(r0, "component", ""), "Kit.Panel") == 0 && str_list_is(lyn_obj_get(r0, "props"), "title,level,children") &&
+          lyn_obj_get_int(r0, "line", 0) == 10, "graph: a render with its props, children and line");
+    CHECK(r1 && strcmp(lyn_obj_get_str(r1, "component", ""), "Kit.Panel") == 0 && str_list_is(lyn_obj_get(r1, "props"), "key,title") &&
+          lyn_obj_get_int(r1, "line", 0) == 11, "graph: the nested tag in an expression");
+    CHECK(r2 && strcmp(lyn_obj_get_str(r2, "component", ""), "ThemeButton") == 0, "graph: a tag without a namespace");
+    CHECK(r3 && lyn_obj_get(r3, "component")->type == LYN_NULL && strcmp(lyn_obj_get_str(r3, "tag", ""), "Missing") == 0, "graph: a tag that doesn't resolve has component null");
+    const LynVal *bu = lyn_arr_get(lyn_obj_get(button, "contexts"), 0), *ru = lyn_arr_get(lyn_obj_get(reset, "contexts"), 0), *lu = lyn_arr_get(lyn_obj_get(layout, "contexts"), 0);
+    CHECK(bu && strcmp(lyn_obj_get_str(bu, "id", ""), "client:theme") == 0 && strcmp(lyn_obj_get_str(bu, "access", ""), "write") == 0 &&
+          strcmp(lyn_obj_get_str(bu, "variable", ""), "WS-THEME") == 0, "graph: an event that changes an IS CONTEXT field writes it");
+    CHECK(ru && strcmp(lyn_obj_get_str(ru, "access", ""), "write") == 0, "graph: a MOVE to the context field on the server writes it");
+    CHECK(lu && strcmp(lyn_obj_get_str(lu, "access", ""), "read") == 0 && strcmp(lyn_obj_get_str(lu, "kind", ""), "client") == 0, "graph: only showing it reads it");
+    const LynVal *theme = lyn_arr_get(ctxs, 0);
+    CHECK(lyn_arr_len(ctxs) == 1 && strcmp(lyn_obj_get_str(theme, "id", ""), "client:theme") == 0 && strcmp(lyn_obj_get_str(theme, "default", ""), "\"light\"") == 0 &&
+          str_list_is(lyn_obj_get(theme, "readers"), "ThemeButton,ThemeReset,Layout") && str_list_is(lyn_obj_get(theme, "writers"), "ThemeButton,ThemeReset"),
+          "graph: the context with its default, readers and writers");
+    const LynVal *pr = lyn_arr_get(probs, 0);
+    CHECK(lyn_arr_len(probs) == 1 && strcmp(lyn_obj_get_str(pr, "file", ""), "src/components/Broken.lyncb") == 0 && lyn_obj_get_int(pr, "line", 0) == 4 &&
+          strstr(lyn_obj_get_str(pr, "message", ""), "closes") != NULL, "graph: a file that can't be read is a problem, with its line");
+    lyn_free(g);
+}
+
 static void test_demo_site(void) {
     printf("[6] Demo 1: examples/site (Tea shop) 1:1 parity...\n");
     LynVal *errs = NULL;
@@ -582,6 +727,23 @@ static void test_demo_site(void) {
     q = mk_req("GET", "/_lyn/studio/api/overview", NULL, NULL, NULL, NULL, "127.0.0.1");
     lyn_http_handle(app, q, &r);
     CHECK(r.status == 200 && strstr(r.body, "GnuCOBOL") != NULL, "Studio overview works on loopback");
+    lyn_http_resp_free(&r); lyn_free(q);
+
+    /* The Components tab: the page carries the shared graph view, and api/graph draws the app */
+    q = mk_req("GET", "/_lyn/studio", NULL, NULL, NULL, NULL, "127.0.0.1");
+    lyn_http_handle(app, q, &r);
+    CHECK(r.status == 200 && strstr(r.body, "data-tab=\"graph\"") != NULL && strstr(r.body, "window.LynGraph = { mount, layout };") != NULL &&
+          strstr(r.body, "/_lyn/studio/api/graph") != NULL, "Studio has the Components tab and the graph view");
+    lyn_http_resp_free(&r); lyn_free(q);
+    q = mk_req("GET", "/_lyn/studio/api/graph", NULL, NULL, NULL, NULL, "127.0.0.1");
+    lyn_http_handle(app, q, &r);
+    CHECK(r.status == 200 && strstr(r.body, "\"id\":\"Site.Pages.Products.Product\"") != NULL && strstr(r.body, "\"route\":\"/products/{sku}\"") != NULL &&
+          strstr(r.body, "\"component\":\"Site.Components.DeliveryQuote\"") != NULL && strstr(r.body, "\"id\":\"client:cart\"") != NULL,
+          "Studio api/graph answers the site's components, routes, renders and the cart context");
+    lyn_http_resp_free(&r); lyn_free(q);
+    q = mk_req("GET", "/_lyn/studio/api/graph", NULL, NULL, NULL, NULL, "203.0.113.9");
+    lyn_http_handle(app, q, &r);
+    CHECK(r.status == 403, "Studio api/graph is off for another computer");
     lyn_http_resp_free(&r); lyn_free(q);
 
     q = mk_req("GET", "/_lyn/studio/api/overview", NULL, NULL, NULL, NULL, "127.0.0.1");
@@ -825,6 +987,7 @@ int main(void) {
     test_db_auth_rbac();
     test_batteries();
     test_compiler_and_lsp();
+    test_component_graph();
     test_demo_site();
     test_demo_kanban();
     test_demo_roster();

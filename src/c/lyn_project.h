@@ -16,6 +16,10 @@ void    lyn_app_free(LynApp *app);
 /* Compiles only, down to the shared library: touches no data of the app */
 bool    lyn_app_build(const char *root_dir, LynVal **errors_out);
 void    lyn_source_files(const char *dir, LynVal *out_paths); /* every .lyncb file below dir, in order */
+/* Studio's component graph of the app in root_dir, from a fresh compile of its sources (cobc doesn't run):
+ * { components: [{ id, name, file, line, kind, route, layouts, props, renders, contexts }],
+ *   contexts: [{ id, key, kind, default, readers, writers }], problems: [{ file, line, message }] } */
+LynVal *lyn_project_graph(const char *root_dir);
 bool    lyn_app_scaffold_new(const char *target_dir, char *err, size_t cap);
 
 /* Main CLI bridge invoked directly by GnuCOBOL cobol/lyn-cli.cob */

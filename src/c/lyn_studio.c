@@ -1,6 +1,9 @@
 #define _POSIX_C_SOURCE 200809L
 #include "lyn_http.h"
 #include "lyn_cobol_abi.h"
+#include "lyn_html.h"
+#include "lyn_project.h"
+#include "lyn_runtime_files.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -24,21 +27,32 @@ bool lyn_studio_handle(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
             "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"/>"
             "<title>Lyn Studio — COBOL (.lyncb)</title>"
             "<style>"
+            ":root{--border:#1f2937;--panel:#111827;--panel2:#1f2937;--text:#e2e8f0;--muted:#94a3b8;--code-bg:#0b1120;--accent-soft:#0c4a6e;--link:#38bdf8;--err-text:#f87171;}"
             "body{margin:0;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;background:#090d16;color:#e2e8f0;}"
-            "header{display:flex;justify-content:space-between;align-items:center;padding:14px 24px;background:#111827;border-bottom:1px solid #1f2937;}"
-            ".grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:14px;padding:20px;}"
+            "header{display:flex;justify-content:space-between;align-items:center;gap:16px;padding:14px 24px;background:#111827;border-bottom:1px solid #1f2937;}"
+            "nav{display:flex;gap:6px;}nav button{background:none;border:1px solid transparent;border-radius:6px;color:#94a3b8;font:inherit;padding:5px 12px;cursor:pointer;}"
+            "nav button.on{border-color:#1f2937;background:#090d16;color:#38bdf8;}"
+            "section{padding:20px;}section[hidden]{display:none;}"
+            ".grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:14px;}"
             ".box{background:#111827;border:1px solid #1f2937;border-radius:10px;padding:16px;}"
             ".k{font-size:12px;color:#94a3b8;text-transform:uppercase;}.v{font-size:24px;font-weight:700;color:#38bdf8;margin-top:4px;}"
+            "table{border-collapse:collapse;width:100%%;}td,th{text-align:left;padding:6px 10px;border-bottom:1px solid #1f2937;}th{color:#94a3b8;font-weight:400;}"
+            ".err{color:#f87171;}"
             "</style></head><body>"
-            "<header><strong>Lyn Studio</strong><span>%s</span></header>"
-            "<div class=\"grid\">"
+            "<header><strong>Lyn Studio</strong>"
+            "<nav><button type=\"button\" class=\"on\" data-tab=\"overview\">Overview</button>"
+            "<button type=\"button\" data-tab=\"routes\">Routes</button>"
+            "<button type=\"button\" data-tab=\"graph\">Components</button></nav>"
+            "<span>%s</span></header>"
+            "<section id=\"tab-overview\"><div class=\"grid\">"
             "<div class=\"box\"><div class=\"k\">Page Routes</div><div class=\"v\">%zu</div></div>"
             "<div class=\"box\"><div class=\"k\">REST Endpoints</div><div class=\"v\">%zu</div></div>"
             "<div class=\"box\"><div class=\"k\">Components</div><div class=\"v\">%zu</div></div>"
             "<div class=\"box\"><div class=\"k\">RPC Functions</div><div class=\"v\">%zu</div></div>"
             "<div class=\"box\"><div class=\"k\">@Admin Views</div><div class=\"v\">%zu</div></div>"
             "<div class=\"box\"><div class=\"k\">Scheduled Jobs</div><div class=\"v\">%zu</div></div>"
-            "</div></body></html>",
+            "</div></section>"
+            "<section id=\"tab-routes\" hidden><table><tr><th>Address</th><th>Page</th><th>File</th></tr>",
             cver,
             app && app->routes ? lyn_arr_len(app->routes) : 0,
             app && app->endpoints ? lyn_arr_len(app->endpoints) : 0,
@@ -46,8 +60,60 @@ bool lyn_studio_handle(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
             app && app->functions ? app->functions->u.o.len : 0,
             app && app->admin_items ? lyn_arr_len(app->admin_items) : 0,
             app ? app->schedule.count : 0);
+        for (size_t i = 0; app && app->routes && i < lyn_arr_len(app->routes); i++) {
+            const LynVal *r = lyn_arr_get(app->routes, i);
+            const char *file = lyn_obj_get_str(r, "file", "");
+            size_t rl = app->root_dir ? strlen(app->root_dir) : 0;
+            if (rl && strncmp(file, app->root_dir, rl) == 0 && file[rl] == '/') file += rl + 1;
+            const char *cells[3] = {lyn_obj_get_str(r, "path", ""), lyn_obj_get_str(r, "component", ""), file};
+            lynbuf_puts(&b, "<tr>");
+            for (int c = 0; c < 3; c++) {
+                char *e = lyn_html_escape(cells[c]);
+                lynbuf_appendf(&b, "<td>%s</td>", e);
+                free(e);
+            }
+            lynbuf_puts(&b, "</tr>");
+        }
+        lynbuf_puts(&b, "</table></section>"
+            "<section id=\"tab-graph\" hidden><div id=\"lyn-graph\"></div></section>");
+        /* The component graph: the same view in every Lyn port (runtime/dev/studio-graph.js) */
+        const LynRuntimeFile *view = lyn_runtime_file("dev/studio-graph.js");
+        lynbuf_puts(&b, "<script>\n");
+        if (view) lynbuf_append(&b, (const char *)view->data, view->len);
+        lynbuf_puts(&b, "</script>\n<script>\n"
+            "(function () {\n"
+            "  let drawn = false;\n"
+            "  async function renderGraph() {\n"
+            "    const box = document.getElementById('lyn-graph');\n"
+            "    box.textContent = 'Reading the project...';\n"
+            "    try {\n"
+            "      const res = await fetch('/_lyn/studio/api/graph', { headers: { Accept: 'application/json' } });\n"
+            "      const data = await res.json();\n"
+            "      if (!res.ok || data.error) throw new Error(data.error || ('HTTP ' + res.status));\n"
+            "      box.textContent = '';\n"
+            "      LynGraph.mount(box, data);\n"
+            "      drawn = true;\n"
+            "    } catch (e) {\n"
+            "      box.innerHTML = '<p class=\"err\"></p>';\n"
+            "      box.firstChild.textContent = 'The component graph could not be read: ' + (e && e.message || e);\n"
+            "    }\n"
+            "  }\n"
+            "  for (const b of document.querySelectorAll('nav button[data-tab]')) b.addEventListener('click', () => {\n"
+            "    for (const o of document.querySelectorAll('nav button[data-tab]')) o.classList.toggle('on', o === b);\n"
+            "    for (const s of document.querySelectorAll('section[id^=\"tab-\"]')) s.hidden = s.id !== 'tab-' + b.dataset.tab;\n"
+            "    if (b.dataset.tab === 'graph' && !drawn) renderGraph();\n"
+            "  });\n"
+            "})();\n"
+            "</script></body></html>");
         lyn_http_resp_set_body(resp, 200, "text/html; charset=utf-8", b.data, b.len);
         lynbuf_free(&b);
+        return true;
+    }
+
+    if (strcmp(path, "/_lyn/studio/api/graph") == 0) {
+        /* From the sources as they are now: also while the app doesn't compile */
+        LynVal *g = app && app->root_dir ? lyn_project_graph(app->root_dir) : lyn_json_parse("{\"components\":[],\"contexts\":[],\"problems\":[]}", NULL, 0);
+        lyn_http_resp_set_json(resp, 200, g); lyn_free(g);
         return true;
     }
 
