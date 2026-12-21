@@ -1,0 +1,53 @@
+#ifndef LYN_DEVTOOLS_H
+#define LYN_DEVTOOLS_H
+
+/* What Lyn Studio and the Admin Console share: the pages every Lyn port serves (runtime/ui/, copied from lyn-php,
+ * never edited here), what differs in this port (name, version, texts and samples in COBOL), and the checks of
+ * Host, Origin and peer. docs/studio-api.md in lyn-php is the contract. */
+
+#include "lyn_http.h"
+#include <stdbool.h>
+#include <stddef.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* {name, id, lang, version, fileExt, runtime, runtimeVersion, componentsRepo, keywords} */
+LynVal *lyn_port_framework(void);
+LynVal *lyn_port_studio_features(void);
+LynVal *lyn_port_studio_text(void);
+LynVal *lyn_port_admin_features(void);
+LynVal *lyn_port_admin_text(void);
+/* {sections:[{id, label, icon, keywords, html}]}: the Admin Console's Docs tab */
+LynVal *lyn_port_admin_docs(void);
+
+#define LYN_COMPONENTS_REPO "lynjsx/cobol-components"
+#define LYN_COMPONENTS_NAMESPACE "App.Components"
+
+/* A shared page (runtime/ui/<file>) with its placeholders filled in one pass: keys[i] becomes vals[i] */
+char *lyn_ui_page(const char *file, const char *const *keys, const char *const *vals, size_t n, size_t *len_out);
+/* JSON that is safe inside <script>: < > & ' " as \u003C \u003E \u0026 \u0027 \u0022 */
+char *lyn_script_json(const LynVal *v);
+
+/* The Host's name: lowercased, without the port and IPv6 brackets ("" when there is no Host) */
+void lyn_host_name(const char *host, char *out, size_t cap);
+/* localhost, *.localhost or an IP address */
+bool lyn_host_is_local_name(const char *name);
+/* Is name in the comma-separated list of env_key (.env or the process environment)? */
+bool lyn_host_in_env_list(const LynApp *app, const char *env_key, const char *name);
+/* An Origin (other than "null") whose host:port isn't the Host's */
+bool lyn_origin_mismatch(const LynVal *req);
+/* The peer is this computer: 127.0.0.0/8 or ::1, and no proxy header says the request came from elsewhere */
+bool lyn_peer_is_loopback(const LynVal *req);
+
+/* The table of the app's accounts: lyn.json's auth.table, else "users" when there is one; false when none */
+bool lyn_accounts_table(const LynApp *app, char out[97]);
+/* Up to limit accounts, without secrets; [] without a table */
+LynVal *lyn_accounts_list(const LynApp *app, int limit);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* LYN_DEVTOOLS_H */

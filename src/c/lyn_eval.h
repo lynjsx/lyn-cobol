@@ -18,10 +18,39 @@ typedef struct {
     void *fn;
 } LynCobSym;
 
+/* Where the parts of a project are (docs/project-structure.md): every path is absolute. From lyn.json's keys,
+ * with the standard defaults (ui/pages, ui/components, public, .lyn-cache, database/migrations) and the old
+ * layout (src/, data/) still read. */
+#define LYN_MAX_SOURCES 8
+typedef struct {
+    char   root[4096];
+    char   sources[LYN_MAX_SOURCES][4096];
+    size_t nsources;
+    char   pages[4096];        /* "" when lyn.json says "pages": false */
+    char   components[4096];
+    char   public_dir[4096];
+    char   cache[4096];
+    char   migrations[4096];
+    char   database[4096];     /* "" for an in-memory database */
+    char   storage[4096];      /* uploaded files (lyn_disk) */
+    char   file_cache[4096];   /* CACHE_DRIVER=file */
+    char   mail_log[4096];     /* MAIL_DRIVER=log */
+    char   navigation[8];
+    int    port;
+} LynPaths;
+
+/* Fills p for the project in root (config: its lyn.json, or NULL to read it). notices: print, once, a line for
+ * each old key or folder that is still in use. */
+void    lyn_paths_resolve(const char *root, const LynVal *config, LynPaths *p, bool notices);
+/* A path below the project as the project shows it: "ui/pages/Index.lyncb" */
+const char *lyn_paths_rel(const LynPaths *p, const char *abs_path);
+
 /* Shared application runtime (lives across requests for a loaded project) */
 typedef struct {
     char           *root_dir;
     LynVal         *config;       /* parsed lyn.json */
+    LynPaths       *paths;        /* where pages, components, public files, migrations ... are */
+    LynVal         *last_compile; /* {durationMs, compiledFiles, totalFiles, time, timestamp} for Studio */
     LynEnv          env;
     LynDb          *db;
     LynPermissions *perms;

@@ -20,6 +20,7 @@ typedef struct {
     void           *hook_ud;
     LynVal         *query_log;     /* profiler ring buffer (dev) */
     bool            log_queries;
+    size_t          query_count;   /* every statement logged so far; query_log keeps the last ones */
     bool            quiet;         /* no log line for a failing statement (tests that mean it to fail) */
     char            last_err[512];
 } LynDb;
@@ -52,6 +53,13 @@ typedef struct {
 } LynMigration;
 
 bool    lyn_migrator_init(LynDb *db);
+/* Runs the .sql files of dir that haven't run (one batch), or with back undoes the last batch; the names, or NULL
+ * with the reason in db->last_err */
+LynVal *lyn_migrate_dir(LynDb *db, const char *dir, bool back);
+/* [{migration, status: "ran"|"pending", batch, ran_at}] */
+LynVal *lyn_migrate_dir_status(LynDb *db, const char *dir);
+/* One read-only statement (sqlite3_stmt_readonly), or NULL with why */
+LynVal *lyn_db_query_readonly(LynDb *db, const char *sql, char *why, size_t cap);
 int     lyn_migrator_run(LynDb *db, const LynMigration *migs, size_t count);
 bool    lyn_migrator_rollback(LynDb *db, const LynMigration *migs, size_t count);
 LynVal *lyn_migrator_status(LynDb *db, const LynMigration *migs, size_t count);

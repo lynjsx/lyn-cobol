@@ -346,7 +346,7 @@ static const char *static_mime(const char *name) {
 
 /* A file of public/. The path is the raw one of the URL: decoded once here, then checked, so "%2e%2e"
  * and "%2f" are caught and "%252e" is just a strange name. */
-static bool serve_public_file(const char *root_dir, const char *url_path, const LynVal *headers, LynHttpResponse *resp) {
+static bool serve_public_file(const char *public_dir, const char *url_path, const LynVal *headers, LynHttpResponse *resp) {
     while (*url_path == '/') url_path++;
     if (!*url_path || strstr(url_path, "%00")) return false;
     char *rel = lyn_path_decode(url_path, strlen(url_path));
@@ -354,7 +354,7 @@ static bool serve_public_file(const char *root_dir, const char *url_path, const 
     char base[PATH_MAX], root_rp[PATH_MAX], cand[PATH_MAX], file_rp[PATH_MAX];
     struct stat st;
     if (strchr(rel, '\\') || strstr(rel, "..") || lyn_path_has_dotfile(rel, strlen(rel))) goto out;
-    if ((size_t)snprintf(base, sizeof(base), "%s/public", root_dir) >= sizeof(base) || !realpath(base, root_rp)) goto out;
+    if ((size_t)snprintf(base, sizeof(base), "%s", public_dir) >= sizeof(base) || !realpath(base, root_rp)) goto out;
     if ((size_t)snprintf(cand, sizeof(cand), "%s/%s", root_rp, rel) >= sizeof(cand) || !realpath(cand, file_rp)) goto out;
     size_t rlen = strlen(root_rp);
     if (strncmp(file_rp, root_rp, rlen) != 0 || file_rp[rlen] != '/') goto out;
@@ -382,6 +382,9 @@ out:
 /* /_lyn/assets/lyn.js, also as /_lyn/lyn.js */
 static bool serve_runtime_file(const char *path, const LynVal *query, LynHttpResponse *resp) {
     const char *name = strncmp(path, "/_lyn/assets/", 13) == 0 ? path + 13 : path + 6;
+    /* Studio's and the Admin Console's pages, their texts and the files of a new project are served by
+     * their own routes, never as they are */
+    if (strncmp(name, "ui/", 3) == 0 || strncmp(name, "port/", 5) == 0 || strncmp(name, "new/", 4) == 0) return false;
     const LynRuntimeFile *f = lyn_runtime_file(name);
     if (!f) return false;
     /* with the current ?v= the address changes when the content does */
@@ -811,7 +814,7 @@ void lyn_http_handle(LynApp *app, LynVal *req, LynHttpResponse *resp) {
         goto done;
     }
     if (reads && strncmp(path, "/_lyn/", 6) != 0 && strcmp(path, "/") != 0 &&
-        serve_public_file(app->root_dir, path, headers, resp)) goto done;
+        serve_public_file(app->paths ? app->paths->public_dir : "public", path, headers, resp)) goto done;
 
     /* The app itself: one request at a time */
     lyn_cobol_lock();

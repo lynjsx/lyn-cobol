@@ -1,7 +1,7 @@
 .env
 .lyn-cache/
-data/
-*.sqlite
-*.sqlite-wal
-*.sqlite-shm
+storage/
+database/*.sqlite
+database/*.sqlite-wal
+database/*.sqlite-shm
 .DS_Store

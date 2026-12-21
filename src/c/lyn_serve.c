@@ -9,6 +9,7 @@
 #include "lyn_serve.h"
 #include "lyn_cobol_abi.h"
 #include "lyn_worker.h"
+#include "lyn_project.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -75,12 +76,17 @@ static uint64_t stamp(uint64_t h, const char *path, int depth) {
 }
 
 static uint64_t sources(const char *root) {
-    static const char *const W[] = {"src", "lyn.json", ".env", NULL};
+    static const char *const W[] = {"lyn.json", ".env", NULL};
     uint64_t h = 1469598103934665603ULL;
     for (int i = 0; W[i]; i++) {
         char p[PATH_MAX];
         if (snprintf(p, sizeof(p), "%s/%s", root, W[i]) < (int)sizeof(p)) h = stamp(h, p, 0);
     }
+    /* the source folders: ui/ (or lyn.json's "sources", or the old src/) */
+    LynPaths *pp = malloc(sizeof(LynPaths));
+    lyn_paths_resolve(root, NULL, pp, false);
+    for (size_t i = 0; i < pp->nsources; i++) h = stamp(h, pp->sources[i], 0);
+    free(pp);
     return h;
 }
 

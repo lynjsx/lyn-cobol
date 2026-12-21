@@ -54,6 +54,8 @@ bool    lyn_cache_set(LynCache *c, const char *key, const LynVal *val, int ttl_s
 LynVal *lyn_cache_get(LynCache *c, const char *key);
 bool    lyn_cache_del(LynCache *c, const char *key);
 void    lyn_cache_flush(LynCache *c);
+const char *lyn_cache_store_name(const LynCache *c);
+LynVal *lyn_cache_list(LynCache *c, size_t limit);
 
 /* ---------------- Storage (LocalDisk symlink containment H-10 + MIME H-11 + Signed URL + S3 SigV4) ---------------- */
 typedef struct {

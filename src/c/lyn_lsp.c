@@ -26,7 +26,8 @@ static char *path_of_uri(const char *uri) {
     return out;
 }
 
-/* The src folder of the app that the file is in: the nearest folder above it with a lyn.json */
+/* The source folder of the app that the file is in (ui/, or lyn.json's "sources"): the nearest folder above it
+ * with a lyn.json */
 static char *src_of_app(const char *file) {
     char *dir = lyn_strdup(file), *cut;
     while ((cut = strrchr(dir, '/')) != NULL && cut != dir) {
@@ -35,10 +36,18 @@ static char *src_of_app(const char *file) {
         char *p = malloc(n);
         snprintf(p, n, "%s/lyn.json", dir);
         bool here = access(p, F_OK) == 0;
-        snprintf(p, n, "%s/src", dir);
-        bool in = here && strncmp(file, p, strlen(p)) == 0 && file[strlen(p)] == '/';
-        if (here) { free(dir); if (in) return p; free(p); return NULL; }
         free(p);
+        if (!here) continue;
+        LynPaths *pp = malloc(sizeof(LynPaths));
+        lyn_paths_resolve(dir, NULL, pp, false);
+        char *found = NULL;
+        for (size_t i = 0; i < pp->nsources && !found; i++) {
+            size_t l = strlen(pp->sources[i]);
+            if (strncmp(file, pp->sources[i], l) == 0 && file[l] == '/') found = lyn_strdup(pp->sources[i]);
+        }
+        free(pp);
+        free(dir);
+        return found;
     }
     free(dir);
     return NULL;

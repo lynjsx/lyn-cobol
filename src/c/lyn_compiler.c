@@ -921,7 +921,7 @@ static void read_program(PS *ps, LynTok first) {
     size_t nv = LEN(lyn_obj_get(p, "views"));
     static const char *const FN[] = {"Public", "Rpc", "Auth", "Permission", "RateLimit", "Admin", "Scheduled", "Job", "Service", "Params", NULL};
     const char *kind = nv ? "component" : lyn_obj_has(anns, "Endpoint") ? "endpoint" : lyn_obj_has(anns, "Init") ? "init" : "helper";
-    if (nv && (lyn_obj_has(anns, "Route") || strstr(m->path, "/src/pages/"))) kind = "page";
+    if (nv && (lyn_obj_has(anns, "Route") || (strstr(m->path, "/ui/pages/") || strstr(m->path, "/src/pages/")))) kind = "page";
     for (int i = 0; FN[i] && strcmp(kind, "helper") == 0; i++) if (lyn_obj_has(anns, FN[i])) kind = "function";
     if (fn && strcmp(kind, "helper") != 0) ERR(m, INT(p, "pos"), "SYNTAX", "%s is a FUNCTION-ID: for use inside this file, without annotations or markup", name);
     lyn_obj_set_str(p, "kind", kind);

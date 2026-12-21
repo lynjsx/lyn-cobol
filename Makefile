@@ -13,7 +13,7 @@ CFLAGS    += $(shell echo 'int x;' | $(CC) -Werror -Wno-format-truncation -xc -c
 C_SRCS    := $(wildcard src/c/*.c)
 C_OBJS    := $(patsubst src/c/%.c,build/obj/%.o,$(C_SRCS)) build/obj/lyn_runtime_files.o
 C_HDRS    := $(wildcard src/c/*.h)
-RUNTIME   := $(sort $(shell find runtime/dist runtime/dev runtime/kit runtime/new -type f ! -name .DS_Store))
+RUNTIME   := $(sort $(shell find runtime/dist runtime/ui runtime/port runtime/kit runtime/new -type f ! -name .DS_Store))
 COB_LIBS  := cobol/lyn-core.cob cobol/lyn-finance.cob cobol/lyn-security.cob
 COB_OBJS  := $(patsubst cobol/%.cob,build/obj/cob_%.o,$(COB_LIBS))
 

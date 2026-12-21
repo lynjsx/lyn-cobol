@@ -287,7 +287,7 @@ static const AnnSpec ANN[] = {
     {"Permission", A_COMP | A_FN | A_EP, 1, 1, 's', "@Permission(\"loans.approve\")"},
     {"RateLimit", A_COMP | A_FN | A_EP, 2, 2, 'i', "@RateLimit(10, 60): 10 times in 60 seconds"},
     {"Params", A_FN | A_EP, 1, 32, 't', "@Params(email: string, amount: float)"},
-    {"Admin", A_FN, 0, 3, 'k', "@Admin(label=\"Members\", renderer=\"table\", group=\"People\")"},
+    {"Admin", A_FN | A_EP, 0, 14, 'k', "@Admin(title=\"Members\", type=\"table\", group=\"People\")"},
     {"Scheduled", A_FN, 1, 1, 's', "@Scheduled(\"30 8 * * 1-5\")"},
     {"Job", A_FN, 1, 1, 's', "@Job(\"send_digest\")"},
     {"Service", A_FN, 0, 0, 0, "@Service"},
@@ -391,14 +391,28 @@ static LynVal *ann_args(Cur *c, const AnnSpec *a, char *why, size_t cap) {
             LynVal *v = ann_value(c);
             const char *vs = lyn_as_str(v, "");
             static const char *const renderers[] = {"stats","table","cards","chart","timeline","kv","json","markdown","html",NULL};
-            bool ok = v && v->type == LYN_STR && !lyn_obj_has(val, k);
+            static const char *const types[] = {"table","stats","chart","log","detail","form","import","action","custom",NULL};
+            /* @Admin's keys: text, but order and groupOrder are numbers and danger and autoLoad true or false */
+            static const char *const keys[] = {"label","title","renderer","type","group","description","icon","order",
+                                               "groupOrder","confirm","danger","submitLabel","columns","autoLoad",NULL};
+            bool number = a->arg == 'k' && k && (strcmp(k, "order") == 0 || strcmp(k, "groupOrder") == 0);
+            bool flag = a->arg == 'k' && k && (strcmp(k, "danger") == 0 || strcmp(k, "autoLoad") == 0);
+            bool ok = v && (number ? v->type == LYN_INT : v->type == LYN_STR) && !lyn_obj_has(val, k);
+            if (ok && flag && strcmp(vs, "true") && strcmp(vs, "false")) { snprintf(why, cap, "%s= is true or false", k); ok = false; }
+            if (!ok && number && v && v->type == LYN_STR) snprintf(why, cap, "%s= is a whole number", k);
             if (ok && a->arg == 't' && !is_type_name(vs)) { snprintf(why, cap, "%s isn't a type (int, float, string, bool, array or object)", vs); ok = false; }
             if (ok && a->arg == 'k') {
-                if (strcmp(k, "label") && strcmp(k, "renderer") && strcmp(k, "group")) { snprintf(why, cap, "it has no %s=", k); ok = false; }
+                bool known = false;
+                for (int i = 0; keys[i]; i++) known = known || strcmp(keys[i], k) == 0;
+                if (!known) { snprintf(why, cap, "it has no %s=", k); ok = false; }
                 else if (strcmp(k, "renderer") == 0) {
                     ok = false;
                     for (int i = 0; renderers[i]; i++) ok = ok || strcmp(renderers[i], vs) == 0;
                     if (!ok) snprintf(why, cap, "there is no renderer \"%s\"", vs);
+                } else if (strcmp(k, "type") == 0) {
+                    ok = false;
+                    for (int i = 0; types[i]; i++) ok = ok || strcmp(types[i], vs) == 0;
+                    if (!ok) snprintf(why, cap, "there is no type \"%s\" (table, stats, chart, log, detail, form, import, action or custom)", vs);
                 }
             }
             if (!ok) { free(k); lyn_free(v); if (!*why) snprintf(why, cap, "it can't be read"); goto bad; }

@@ -44,15 +44,28 @@ static LynApp *open_app(int nargs, char **argv, int *rc) {
     return app;
 }
 
+static bool lyn_mkdir_p_parent(const char *file) {
+    char d[4200];
+    snprintf(d, sizeof(d), "%s", file);
+    char *slash = strrchr(d, '/');
+    if (!slash || slash == d) return true;
+    *slash = '\0';
+    return lyn_mkdir_p(d);
+}
+
 /* Copies a component of the kit into the app: from then on it is the app's own file */
 static int ui_add(int nargs, char **argv) {
     const char *name = nargs >= 2 ? argv[1] : "", *dir = nargs >= 3 ? argv[2] : ".";
     char *code = lyn_uikit_scaffold(name);
     if (!code) { fprintf(stderr, "There is no component \"%s\" in the kit. lyncb ui:list shows them all.\n", name); return 1; }
     char path[4200];
-    int n = snprintf(path, sizeof(path), "%s/src/components/%s.lyncb", dir, name), rc = 0;
+    LynPaths *pp = malloc(sizeof(LynPaths));
+    lyn_paths_resolve(dir, NULL, pp, true);
+    int n = snprintf(path, sizeof(path), "%s/%s.lyncb", pp->components, name), rc = 0;
+    free(pp);
     if (n >= (int)sizeof(path)) { fprintf(stderr, "The path is too long\n"); rc = 1; }
     else if (access(path, F_OK) == 0) { fprintf(stderr, "%s is already there\n", path); rc = 1; }
+    else if (!lyn_mkdir_p_parent(path)) { fprintf(stderr, "%s can't be written\n", path); rc = 1; }
     else if (!lyn_write_file_atomic(path, code, strlen(code), 0644)) { fprintf(stderr, "%s can't be written\n", path); rc = 1; }
     else printf("Added %s\nWrite *> @Use(\"App.Components\") above the first program of a page to use it there.\n", path);
     free(code);

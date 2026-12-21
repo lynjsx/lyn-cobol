@@ -424,6 +424,7 @@ bool lyn_cache_set(LynCache *c, const char *key, const LynVal *val, int ttl_sec)
         lyn_obj_set(c->mem, key, e);
     } else if (c->kind == LYN_CACHE_FILE) {
         LynVal *e = lyn_obj();
+        lyn_obj_set_str(e, "k", key); /* the name, for Studio's list */
         lyn_obj_set(e, "v", lyn_clone(val));
         lyn_obj_set_int(e, "exp", exp);
         char *js = lyn_json_stringify(e);
@@ -505,8 +506,74 @@ void lyn_cache_flush(LynCache *c) {
     if (c->kind == LYN_CACHE_MEM) {
         lyn_free(c->mem);
         c->mem = lyn_obj();
+    } else if (c->kind == LYN_CACHE_FILE) {
+        DIR *d = opendir(c->path_or_host);
+        for (struct dirent *e; d && (e = readdir(d)) != NULL;) {
+            size_t l = strlen(e->d_name);
+            if (l != 70 || strcmp(e->d_name + 64, ".cache") != 0) continue;
+            char p[PATH_MAX];
+            snprintf(p, sizeof(p), "%s/%s", c->path_or_host, e->d_name);
+            unlink(p);
+        }
+        if (d) closedir(d);
+    } else if (c->kind == LYN_CACHE_REDIS) {
+        const char *args[] = {"FLUSHDB"};
+        free(redis(c, args, 1));
     }
     pthread_mutex_unlock(&c->mu);
+}
+
+const char *lyn_cache_store_name(const LynCache *c) {
+    return !c ? "none" : c->kind == LYN_CACHE_FILE ? "file" : c->kind == LYN_CACHE_REDIS ? "redis" : "memory";
+}
+
+/* Names, sizes and ends of what is cached, never the values; NULL when the store can't list (Redis) */
+LynVal *lyn_cache_list(LynCache *c, size_t limit) {
+    if (!c || c->kind == LYN_CACHE_REDIS) return NULL;
+    LynVal *out = lyn_arr();
+    int64_t now = (int64_t)time(NULL);
+    pthread_mutex_lock(&c->mu);
+    if (c->kind == LYN_CACHE_MEM) {
+        for (size_t i = 0; c->mem && i < c->mem->u.o.len && lyn_arr_len(out) < limit; i++) {
+            const LynKV *kv = &c->mem->u.o.entries[i];
+            int64_t exp = lyn_obj_get_int(kv->val, "exp", 0);
+            if (exp > 0 && now >= exp) continue;
+            char *js = lyn_json_stringify(lyn_obj_get(kv->val, "v"));
+            LynVal *o = lyn_obj();
+            lyn_obj_set_str(o, "key", kv->key);
+            lyn_obj_set_int(o, "bytes", js ? (int64_t)strlen(js) : 0);
+            lyn_obj_set(o, "expiresAt", exp > 0 ? lyn_int(exp) : lyn_null());
+            free(js);
+            lyn_arr_push(out, o);
+        }
+    } else {
+        DIR *d = opendir(c->path_or_host);
+        for (struct dirent *e; d && (e = readdir(d)) != NULL && lyn_arr_len(out) < limit;) {
+            size_t l = strlen(e->d_name);
+            if (l != 70 || strcmp(e->d_name + 64, ".cache") != 0) continue;
+            char p[PATH_MAX];
+            snprintf(p, sizeof(p), "%s/%s", c->path_or_host, e->d_name);
+            size_t n = 0;
+            char *raw = lyn_read_file_alloc(p, &n);
+            LynVal *en = raw ? lyn_json_parse_ex(raw, n, 16 * 1024 * 1024, 64, NULL, 0) : NULL;
+            free(raw);
+            int64_t exp = lyn_obj_get_int(en, "exp", 0);
+            if (en && !(exp > 0 && now >= exp)) {
+                char *js = lyn_json_stringify(lyn_obj_get(en, "v"));
+                LynVal *o = lyn_obj();
+                /* an entry written before names were kept shows its file name */
+                lyn_obj_set_str(o, "key", lyn_obj_get_str(en, "k", e->d_name));
+                lyn_obj_set_int(o, "bytes", js ? (int64_t)strlen(js) : 0);
+                lyn_obj_set(o, "expiresAt", exp > 0 ? lyn_int(exp) : lyn_null());
+                free(js);
+                lyn_arr_push(out, o);
+            }
+            lyn_free(en);
+        }
+        if (d) closedir(d);
+    }
+    pthread_mutex_unlock(&c->mu);
+    return out;
 }
 
 /* =========================================================================
