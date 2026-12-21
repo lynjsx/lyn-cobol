@@ -2550,6 +2550,7 @@ static LynCompileResult **compile_all(const char *const *paths, const char *cons
         const char *text = sources && sources[i] ? sources[i] : file;
         out[i]->mod = L.mods[i] = module_new(text ? text : "", paths[i], out[i]->errors);
         if (!text) ERR(L.mods[i], 0, "FILE", "This file can't be read");
+        out[i]->parse_errors = LEN(out[i]->errors);
         free(file);
     }
     for (size_t i = 0; i < n; i++) for (size_t j = 0; j < LEN(L.mods[i]->progs); j++) add_name(&L, i, j);
@@ -2617,6 +2618,238 @@ void lyn_compile_free(LynCompileResult *res) {
 LynVal *lyn_browser_code(const LynCompileResult *res, const char *component, const LynVal *choices, int view, const char *reg_name) {
     const LynVal *p = res && res->mod ? lyn_find_prog(res->mod, component, false) : NULL;
     return p ? lyn_emit_component(res->mod, p, choices, view, reg_name) : NULL;
+}
+
+/* ================= Studio's component graph ================= */
+
+static int line_no_at(const LynModule *m, size_t pos) { return m->src.nlines ? m->src.line_no[lyn_src_line(&m->src, pos)] : 1; }
+
+/* The clauses of a data entry as written, `PIC X(60)  VALUE "Untitled" IS STATE.`, as its type (`PIC X(60)`)
+ * and its VALUE (`"Untitled"`; NULL without one) */
+static void clause_parts(const char *cl, char **type, char **def) {
+    char *tok[64];
+    int n = 0;
+    for (const char *s = cl ? cl : ""; *s && n < 64;) {
+        while (*s && isspace((unsigned char)*s)) s++;
+        if (!*s) break;
+        if (s[0] == '*' && s[1] == '>') { while (*s && *s != '\n') s++; continue; }
+        const char *b = s;
+        if (*s == '"' || *s == '\'') {
+            char q = *s++;
+            while (*s) { if (*s == q) { if (s[1] == q) { s += 2; continue; } s++; break; } s++; }
+        } else while (*s && !isspace((unsigned char)*s)) s++;
+        tok[n++] = lyn_strndup(b, (size_t)(s - b));
+    }
+    if (n) { /* the period of the entry */
+        size_t l = strlen(tok[n - 1]);
+        if (l && tok[n - 1][l - 1] == '.') tok[n - 1][l - 1] = '\0';
+        if (!*tok[n - 1]) free(tok[--n]);
+    }
+    LynBuf t;
+    lynbuf_init(&t);
+    lynbuf_puts(&t, "");
+    *def = NULL;
+    for (int i = 0; i < n; i++) {
+        const char *w = tok[i];
+        if (!lyn_strcasecmp(w, "VALUE") || !lyn_strcasecmp(w, "VALUES")) {
+            int j = i + 1;
+            if (j < n && (!lyn_strcasecmp(tok[j], "IS") || !lyn_strcasecmp(tok[j], "ARE"))) j++;
+            if (j + 1 < n && !lyn_strcasecmp(tok[j], "ALL")) {
+                LynBuf d;
+                lynbuf_init(&d);
+                lynbuf_appendf(&d, "%s %s", tok[j], tok[j + 1]);
+                free(*def);
+                *def = lynbuf_steal(&d);
+                j++;
+            } else if (j < n) { free(*def); *def = lyn_strdup(tok[j]); }
+            i = j;
+            continue;
+        }
+        int j = !lyn_strcasecmp(w, "IS") ? i + 1 : i;
+        if (j < n && (!lyn_strcasecmp(tok[j], "STATE") || !lyn_strcasecmp(tok[j], "JSON") || !lyn_strcasecmp(tok[j], "CONTEXT") || !lyn_strcasecmp(tok[j], "LIVE"))) {
+            if ((!lyn_strcasecmp(tok[j], "CONTEXT") || !lyn_strcasecmp(tok[j], "LIVE")) && j + 1 < n && (tok[j + 1][0] == '"' || tok[j + 1][0] == '\'')) j++;
+            i = j;
+            continue;
+        }
+        lynbuf_appendf(&t, "%s%s", t.len ? " " : "", w);
+    }
+    for (int i = 0; i < n; i++) free(tok[i]);
+    *type = lynbuf_steal(&t);
+}
+
+static LynVal *opt_str(char *s) { LynVal *v = s ? lyn_str(s) : lyn_null(); free(s); return v; }
+
+/* CALL "LYN-PROP-GET" USING "title" WS-TITLE: the tag's attribute title goes into WS-TITLE */
+static LynVal *outline_props(const LynVal *p) {
+    LynVal *out = lyn_arr(), *seen = lyn_obj();
+    const LynVal *calls = lyn_obj_get(p, "calls");
+    for (size_t i = 0; i < LEN(calls); i++) {
+        const LynVal *c = AT(calls, i), *args = lyn_obj_get(c, "args");
+        if (lyn_strcasecmp(STR(c, "name"), "LYN-PROP-GET") && lyn_strcasecmp(STR(c, "name"), "LYN-PROP-INT")) continue;
+        if (!LEN(args) || strcmp(KIND(AT(args, 0)), "text")) continue;
+        const char *name = STR(AT(args, 0), "text");
+        if (!*name || lyn_obj_has(seen, name)) continue;
+        lyn_obj_set_bool(seen, name, true);
+        const LynVal *f = LEN(args) > 1 ? lyn_field(p, STR(AT(args, 1), "name")) : NULL;
+        char *type = NULL, *def = NULL;
+        clause_parts(f ? STR(f, "clauses") : "", &type, &def);
+        LynVal *o = lyn_obj();
+        lyn_obj_set_str(o, "name", name);
+        lyn_obj_set_str(o, "type", type);
+        lyn_obj_set_bool(o, "required", false); /* what the tag doesn't give stays at the field's VALUE */
+        lyn_obj_set(o, "default", opt_str(def));
+        free(type);
+        lyn_arr_push(out, o);
+    }
+    lyn_free(seen);
+    return out;
+}
+
+static bool has_content(const LynVal *children) {
+    for (size_t i = 0; i < LEN(children); i++) {
+        const LynVal *c = AT(children, i);
+        if (!IS(c, "jsx_text")) return true;
+        for (const char *t = STR(c, "text"); *t; t++) if (!isspace((unsigned char)*t)) return true;
+    }
+    return false;
+}
+
+/* Every component tag in markup, also in {...}, in attribute values and in .map((r) => (...)) */
+static void outline_renders(const LynModule *m, const LynVal *n, LynVal *out) {
+    if (!n) return;
+    if (n->type == LYN_ARR) { for (size_t i = 0; i < LEN(n); i++) outline_renders(m, AT(n, i), out); return; }
+    if (n->type != LYN_OBJ) return;
+    const char *tag = STR(n, "tag");
+    if (IS(n, "jsx") && (isupper((unsigned char)tag[0]) || strchr(tag, '.'))) {
+        LynVal *o = lyn_obj(), *props = lyn_arr();
+        const LynVal *attrs = lyn_obj_get(n, "attrs");
+        for (size_t i = 0; i < LEN(attrs); i++) lyn_arr_push(props, lyn_str(STR(AT(attrs, i), "name")));
+        if (has_content(lyn_obj_get(n, "children"))) lyn_arr_push(props, lyn_str("children"));
+        lyn_obj_set_str(o, "comp", STR(n, "comp")); /* the linker's answer: the qualified name, or the tag when it found nothing */
+        lyn_obj_set_str(o, "tag", tag);
+        lyn_obj_set(o, "props", props);
+        lyn_obj_set_int(o, "line", line_no_at(m, (size_t)INT(n, "pos")));
+        lyn_arr_push(out, o);
+    }
+    for (size_t i = 0; i < n->u.o.len; i++) outline_renders(m, n->u.o.entries[i].val, out);
+}
+
+static void context_write(const LynVal *p, const char *name, LynVal *writes) {
+    const LynVal *f = lyn_field(p, name);
+    if (!f || strcmp(STR(f, "kind"), "context")) return;
+    char *u = lyn_upper(name);
+    lyn_obj_set_bool(writes, u, true);
+    free(u);
+}
+
+/* onClick={ADD 1 TO WS-PACKS}: what the statements of an event change */
+static void event_writes(const LynVal *p, const LynVal *n, bool event, LynVal *writes) {
+    if (!n) return;
+    if (n->type == LYN_ARR) { for (size_t i = 0; i < LEN(n); i++) event_writes(p, AT(n, i), event, writes); return; }
+    if (n->type != LYN_OBJ || IS(n, "lit")) return;
+    event = event || IS(n, "cob_action");
+    static const char *const T[] = {"target", "var", "giving", NULL};
+    for (int i = 0; event && T[i]; i++) {
+        const LynVal *x = lyn_obj_get(n, T[i]);
+        while (x && (IS(x, "member") || IS(x, "index"))) x = lyn_obj_get(x, "obj");
+        if (x && IS(x, "id")) context_write(p, STR(x, "name"), writes);
+    }
+    for (size_t i = 0; i < n->u.o.len; i++) event_writes(p, n->u.o.entries[i].val, event, writes);
+}
+
+/* The COBOL of the PROCEDURE DIVISION outside the markup and the CALLs: as helper_writes, a field named after
+ * TO, INTO, GIVING, COMPUTE, FROM, BY, SET, ... is taken as changed. The values of a CALL count as changed when
+ * the call can write them: an answer of LYN-..., or any value of a program of the app (BY REFERENCE). */
+static void code_writes(const LynModule *m, const LynVal *p, LynVal *writes) {
+    const LynVal *views = lyn_obj_get(p, "views"), *calls = lyn_obj_get(p, "calls");
+    size_t end = (size_t)INT(p, "body_end");
+    for (size_t s = (size_t)INT(p, "body"); s < end;) {
+        LynTok k = lyn_next_token(&m->src, s, end, false);
+        if (k.type == LYN_T_EOF) break;
+        s = k.end;
+        bool skip = false;
+        for (size_t i = 0; !skip && i < LEN(views); i++) {
+            const LynVal *v = AT(views, i);
+            size_t a = (size_t)INT(v, "pos"), b = lyn_obj_has(v, "end") ? (size_t)INT(v, "end") : end;
+            if (k.start >= a && k.start < b) { skip = true; if (b > s) s = b; }
+        }
+        for (size_t i = 0; !skip && i < LEN(calls); i++) {
+            const LynVal *c = AT(calls, i);
+            if (lyn_obj_has(c, "us") && k.start >= (size_t)INT(c, "us") && k.start < (size_t)INT(c, "ue")) skip = true;
+        }
+        if (skip || k.type != LYN_T_WORD) continue;
+        char *x = lyn_tok_text(&m->src, k);
+        const LynVal *f = lyn_field(p, x);
+        if (f && !strcmp(STR(f, "kind"), "context")) {
+            size_t b = k.start;
+            while (b && isspace((unsigned char)m->src.text[b - 1])) b--;
+            size_t a = b;
+            while (a && (isalnum((unsigned char)m->src.text[a - 1]) || m->src.text[a - 1] == '-')) a--;
+            char *prev = lyn_strndup(m->src.text + a, b - a);
+            static const char *const C[] = {"TO", "INTO", "GIVING", "COMPUTE", "FROM", "BY", "SET", "ROUNDED", "INITIALIZE", "INSPECT", "VARYING", "ACCEPT", NULL};
+            bool hit = false;
+            for (int j = 0; C[j]; j++) hit = hit || lyn_strcasecmp(prev, C[j]) == 0;
+            if (!hit && *prev && lyn_field(p, prev)) hit = true; /* MOVE 1 TO A B */
+            if (hit) context_write(p, x, writes);
+            free(prev);
+        }
+        free(x);
+    }
+    for (size_t i = 0; i < LEN(calls); i++) {
+        const LynVal *c = AT(calls, i), *args = lyn_obj_get(c, "args");
+        const HostCall *h = host_call(STR(c, "name"));
+        if (!h && (lyn_strncasecmp(STR(c, "name"), "LYN-", 4) == 0 || outside_program(STR(c, "name")))) continue;
+        for (size_t j = 0; j < LEN(args); j++) {
+            const LynVal *a = AT(args, j);
+            const char *k = KIND(a);
+            if (strcmp(k, "field") && strcmp(k, "element") && strcmp(k, "part")) continue;
+            if (h && !(j < strlen(h->sig) && host_out(h->sig[j]))) continue;
+            context_write(p, STR(a, "name"), writes);
+        }
+    }
+}
+
+static LynVal *outline_contexts(const LynModule *m, const LynVal *p) {
+    LynVal *out = lyn_arr(), *writes = lyn_obj();
+    const LynVal *views = lyn_obj_get(p, "views"), *fields = lyn_obj_get(p, "fields");
+    for (size_t i = 0; i < LEN(views); i++) event_writes(p, lyn_obj_get(AT(views, i), "markup"), false, writes);
+    code_writes(m, p, writes);
+    for (size_t i = 0; i < fields->u.o.len; i++) {
+        const LynVal *f = fields->u.o.entries[i].val;
+        if (strcmp(STR(f, "kind"), "context")) continue;
+        char *type = NULL, *def = NULL;
+        clause_parts(STR(f, "clauses"), &type, &def);
+        LynVal *o = lyn_obj();
+        lyn_obj_set_str(o, "key", STR(f, "key"));
+        lyn_obj_set_str(o, "variable", STR(f, "name"));
+        lyn_obj_set_str(o, "access", lyn_obj_has(writes, fields->u.o.entries[i].key) ? "write" : "read");
+        lyn_obj_set(o, "default", opt_str(def));
+        free(type);
+        lyn_arr_push(out, o);
+    }
+    lyn_free(writes);
+    return out;
+}
+
+LynVal *lyn_component_outline(const LynCompileResult *res) {
+    LynVal *out = lyn_arr();
+    const LynModule *m = res ? res->mod : NULL;
+    for (size_t i = 0; m && i < LEN(m->progs); i++) {
+        const LynVal *p = AT(m->progs, i), *views = lyn_obj_get(p, "views");
+        if (BOOL(p, "isfn") || !LEN(views)) continue;
+        LynVal *o = lyn_obj(), *renders = lyn_arr();
+        lyn_obj_set_str(o, "name", STR(p, "qname"));
+        lyn_obj_set_str(o, "short", STR(p, "name"));
+        lyn_obj_set_int(o, "line", line_no_at(m, (size_t)INT(p, "pos")));
+        lyn_obj_set_str(o, "kind", KIND(p));
+        lyn_obj_set(o, "annotations", lyn_clone(lyn_obj_get(p, "anns")));
+        lyn_obj_set(o, "props", outline_props(p));
+        for (size_t j = 0; j < LEN(views); j++) outline_renders(m, lyn_obj_get(AT(views, j), "markup"), renders);
+        lyn_obj_set(o, "renders", renders);
+        lyn_obj_set(o, "contexts", outline_contexts(m, p));
+        lyn_arr_push(out, o);
+    }
+    return out;
 }
 
 /* ================= cobc ================= */

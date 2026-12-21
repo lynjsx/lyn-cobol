@@ -23,6 +23,7 @@ typedef struct {
     char      *js_src;     /* browser code; "" for a page without interactive parts */
     bool       ok;
     LynVal    *errors;     /* array of { file, line, col, code, message } */
+    size_t     parse_errors; /* the first errors[] that came from reading the file, before linking */
     LynModule *mod;
 } LynCompileResult;
 
@@ -34,6 +35,13 @@ void              lyn_compile_free(LynCompileResult *res);
 /* The files of one app, linked: here an unknown component, function, program or permission is an error.
  * sources[i] may be NULL: then the file is read. */
 LynCompileResult **lyn_compile_files(const char *const *paths, const char *const *sources, size_t n);
+
+/* For Studio's component graph: every component (program with markup) of one compiled file, as the compiler
+ * parsed and linked it. Gives [{ name (qualified), short, line, kind ("page" or "component"), annotations,
+ *   props: [{ name, type, required, default }]  (CALL "LYN-PROP-GET"/"LYN-PROP-INT" USING "name" field),
+ *   renders: [{ comp (qualified name, "" when it didn't resolve), tag, props[], line }],
+ *   contexts: [{ key, variable, access ("read" or "write"), default }] (IS CONTEXT "key") }] */
+LynVal *lyn_component_outline(const LynCompileResult *res);
 
 /* The browser code for what the server drew. choices: { "c3": 1, "p:board.edit": 0, "k1": 2 }, the server's
  * answers to conditions the browser doesn't decide; a branch it didn't take isn't sent. view: which of the

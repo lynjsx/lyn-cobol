@@ -236,15 +236,39 @@ static void register_functions(LynApp *app, const LynVal *ast, const char *file)
     }
 }
 
-static void register_components(LynApp *app, const LynVal *ast, const char *file, size_t index, const char *pages_dir, LynVal *errors) {
+/* src/pages/About.lyncb -> About */
+static void file_stem(const char *file, char *stem, size_t cap) {
     const char *base = strrchr(file, '/');
     base = base ? base + 1 : file;
+    size_t bl = strlen(base);
+    snprintf(stem, cap, "%.*s", (int)(bl > 6 ? bl - 6 : bl), base); /* without .lyncb */
+}
+
+/* The page of a file in src/pages: the program named like the file, else the last one without @Route.
+ * *named: it is named like the file. comps: the components of the file, with short and annotations. */
+static const LynVal *file_page(const LynVal *comps, const char *stem, bool *named) {
+    const LynVal *page = NULL;
+    for (size_t j = 0; j < lyn_arr_len(comps); j++) {
+        const LynVal *c = lyn_arr_get(comps, j);
+        if (lyn_obj_has(lyn_obj_get(c, "annotations"), "Route")) continue;
+        if (!page || lyn_strcasecmp(lyn_obj_get_str(page, "short", ""), stem) != 0) page = c;
+    }
+    *named = page && lyn_strcasecmp(lyn_obj_get_str(page, "short", ""), stem) == 0;
+    return page;
+}
+
+static bool any_route(const LynVal *comps) {
+    for (size_t j = 0; j < lyn_arr_len(comps); j++) if (lyn_obj_has(lyn_obj_get(lyn_arr_get(comps, j), "annotations"), "Route")) return true;
+    return false;
+}
+
+static void register_components(LynApp *app, const LynVal *ast, const char *file, size_t index, const char *pages_dir, LynVal *errors) {
     char stem[256];
-    snprintf(stem, sizeof(stem), "%.*s", (int)(strlen(base) - 6), base); /* without .lyncb */
+    file_stem(file, stem, sizeof(stem));
     size_t pl = strlen(pages_dir);
     bool in_pages = strncmp(file, pages_dir, pl) == 0 && file[pl] == '/';
 
-    LynVal *comps = lyn_obj_get(ast, "components"), *page = NULL;
+    LynVal *comps = lyn_obj_get(ast, "components");
     for (size_t j = 0; j < lyn_arr_len(comps); j++) {
         LynVal *c = lyn_arr_get(comps, j), *mine = lyn_clone(c), *anns = lyn_obj_get(c, "annotations"), *calls = lyn_obj_get(c, "calls");
         const char *name = lyn_obj_get_str(c, "name", "");
@@ -259,16 +283,14 @@ static void register_components(LynApp *app, const LynVal *ast, const char *file
             lyn_free(code);
         }
         if (lyn_obj_has(anns, "Route")) add_route(app, errors, first_arg(anns, "Route", "/"), c, file);
-        /* The page of a file in src/pages: the program named like the file, else the last one without @Route */
-        else if (!page || lyn_strcasecmp(lyn_obj_get_str(page, "short", ""), stem) != 0) page = c;
     }
+    bool named;
+    const LynVal *page = file_page(comps, stem, &named);
     if (!in_pages || !page) return;
     const char *name = lyn_obj_get_str(page, "name", "");
     if (lyn_strcasecmp(stem, "Layout") == 0 && strrchr(file, '/') == file + pl) { free(app->layout_comp); app->layout_comp = lyn_strdup(name); return; }
     if (lyn_strcasecmp(stem, "NotFound") == 0 && strrchr(file, '/') == file + pl) { free(app->notfound_comp); app->notfound_comp = lyn_strdup(name); return; }
-    bool named = lyn_strcasecmp(lyn_obj_get_str(page, "short", ""), stem) == 0;
-    for (size_t j = 0; !named && j < lyn_arr_len(comps); j++) /* a file with @Route pages may keep other components beside them */
-        if (lyn_obj_has(lyn_obj_get(lyn_arr_get(comps, j), "annotations"), "Route")) return;
+    if (!named && any_route(comps)) return; /* a file with @Route pages may keep other components beside them */
     char path[512];
     file_to_route(pages_dir, file, path, sizeof(path));
     add_route(app, errors, path, page, file);
@@ -365,6 +387,168 @@ static bool compile_app(LynApp *app, LynVal *errors) {
     free(paths);
     lyn_free(files);
     return ok;
+}
+
+/* ================= Studio's component graph ================= */
+
+static const char *shown_path(const char *root_dir, const char *path) {
+    size_t rl = strlen(root_dir);
+    while (rl > 1 && root_dir[rl - 1] == '/') rl--;
+    return strncmp(path, root_dir, rl) == 0 && path[rl] == '/' ? path + rl + 1 : path;
+}
+
+static void add_unique(LynVal *arr, const char *s) {
+    for (size_t i = 0; i < lyn_arr_len(arr); i++) if (strcmp(lyn_as_str(lyn_arr_get(arr, i), ""), s) == 0) return;
+    lyn_arr_push(arr, lyn_str(s));
+}
+
+static int cmp_component(const void *a, const void *b) {
+    const LynVal *x = *(const LynVal *const *)a, *y = *(const LynVal *const *)b;
+    int c = strcmp(lyn_obj_get_str(x, "file", ""), lyn_obj_get_str(y, "file", ""));
+    if (c) return c;
+    int64_t lx = lyn_obj_get_int(x, "line", 0), ly = lyn_obj_get_int(y, "line", 0);
+    return lx < ly ? -1 : lx > ly;
+}
+
+static int cmp_context(const void *a, const void *b) {
+    return strcmp(lyn_obj_get_str(*(const LynVal *const *)a, "id", ""), lyn_obj_get_str(*(const LynVal *const *)b, "id", ""));
+}
+
+LynVal *lyn_project_graph(const char *root_dir) {
+    char src_dir[PATH_MAX], pages_dir[PATH_MAX];
+    snprintf(src_dir, sizeof(src_dir), "%s/src", root_dir);
+    snprintf(pages_dir, sizeof(pages_dir), "%s/src/pages", root_dir);
+    LynVal *files = lyn_arr();
+    lyn_source_files(src_dir, files);
+    size_t n = lyn_arr_len(files);
+    if (n > 1) qsort(files->u.a.items, n, sizeof(LynVal *), cmp_str_ptr);
+    const char **paths = calloc(n + 1, sizeof(char *));
+    for (size_t i = 0; i < n; i++) paths[i] = lyn_as_str(lyn_arr_get(files, i), "");
+    /* The same compile as the server's, without cobc: parse, then link the names of every file */
+    LynCompileResult **res = n ? lyn_compile_files(paths, NULL, n) : NULL;
+
+    LynVal *outlines = lyn_arr(), *routes = lyn_obj(), *ids = lyn_obj(), *problems = lyn_arr();
+    char *layout = NULL, *notfound = NULL;
+    size_t pl = strlen(pages_dir);
+    for (size_t i = 0; i < n; i++) {
+        const char *file = paths[i];
+        for (size_t e = 0; e < res[i]->parse_errors; e++) {
+            const LynVal *err = lyn_arr_get(res[i]->errors, e);
+            LynVal *pr = lyn_obj();
+            lyn_obj_set_str(pr, "file", shown_path(root_dir, lyn_obj_get_str(err, "file", file)));
+            lyn_obj_set_int(pr, "line", lyn_obj_get_int(err, "line", 0));
+            lyn_obj_set_str(pr, "message", lyn_obj_get_str(err, "message", ""));
+            lyn_arr_push(problems, pr);
+        }
+        LynVal *comps = lyn_component_outline(res[i]);
+        /* Which of them are pages, and at what address: the rules of register_components */
+        for (size_t j = 0; j < lyn_arr_len(comps); j++) {
+            const LynVal *c = lyn_arr_get(comps, j), *anns = lyn_obj_get(c, "annotations");
+            lyn_obj_set_bool(ids, lyn_obj_get_str(c, "name", ""), true);
+            if (lyn_obj_has(anns, "Route")) lyn_obj_set_str(routes, lyn_obj_get_str(c, "name", ""), first_arg(anns, "Route", "/"));
+        }
+        char stem[256];
+        file_stem(file, stem, sizeof(stem));
+        bool named, in_pages = strncmp(file, pages_dir, pl) == 0 && file[pl] == '/', top = strrchr(file, '/') == file + pl;
+        const LynVal *page = file_page(comps, stem, &named);
+        if (in_pages && page) {
+            const char *name = lyn_obj_get_str(page, "name", "");
+            if (lyn_strcasecmp(stem, "Layout") == 0 && top) { free(layout); layout = lyn_strdup(name); }
+            else if (lyn_strcasecmp(stem, "NotFound") == 0 && top) { free(notfound); notfound = lyn_strdup(name); }
+            else if (named || !any_route(comps)) {
+                char path[512];
+                file_to_route(pages_dir, file, path, sizeof(path));
+                if (!lyn_obj_has(routes, name)) lyn_obj_set_str(routes, name, path);
+            }
+        }
+        for (size_t j = 0; j < lyn_arr_len(comps); j++) {
+            LynVal *c = lyn_arr_get(comps, j);
+            lyn_obj_set_str(c, "file", shown_path(root_dir, file));
+            lyn_arr_push(outlines, lyn_clone(c));
+        }
+        lyn_free(comps);
+    }
+
+    LynVal *components = lyn_arr(), *contexts = lyn_obj();
+    for (size_t i = 0; i < lyn_arr_len(outlines); i++) {
+        const LynVal *o = lyn_arr_get(outlines, i), *anns = lyn_obj_get(o, "annotations");
+        const char *id = lyn_obj_get_str(o, "name", "");
+        const char *route = lyn_obj_get_str(routes, id, NULL);
+        bool is_layout = layout && strcmp(layout, id) == 0, is_notfound = notfound && strcmp(notfound, id) == 0;
+        LynVal *c = lyn_obj(), *layouts = lyn_arr(), *renders = lyn_arr(), *uses = lyn_arr();
+        lyn_obj_set_str(c, "id", id);
+        lyn_obj_set_str(c, "name", lyn_obj_get_str(o, "short", ""));
+        lyn_obj_set_str(c, "file", lyn_obj_get_str(o, "file", ""));
+        lyn_obj_set_int(c, "line", lyn_obj_get_int(o, "line", 1));
+        /* NotFound is the page of every address that has none */
+        lyn_obj_set_str(c, "kind", route || is_notfound ? "page" : is_layout ? "layout" : "component");
+        lyn_obj_set(c, "route", route ? lyn_str(route) : lyn_null());
+        if ((route || is_notfound) && layout && !lyn_obj_has(anns, "NoLayout")) lyn_arr_push(layouts, lyn_str(layout));
+        lyn_obj_set(c, "layouts", layouts);
+        lyn_obj_set(c, "props", lyn_clone(lyn_obj_get(o, "props")));
+        const LynVal *rs = lyn_obj_get(o, "renders");
+        for (size_t j = 0; j < lyn_arr_len(rs); j++) {
+            const LynVal *r = lyn_arr_get(rs, j);
+            const char *to = lyn_obj_get_str(r, "comp", "");
+            LynVal *x = lyn_obj();
+            lyn_obj_set(x, "component", *to && lyn_obj_has(ids, to) ? lyn_str(to) : lyn_null());
+            lyn_obj_set_str(x, "tag", lyn_obj_get_str(r, "tag", ""));
+            lyn_obj_set(x, "props", lyn_clone(lyn_obj_get(r, "props")));
+            lyn_obj_set_int(x, "line", lyn_obj_get_int(r, "line", 0));
+            lyn_arr_push(renders, x);
+        }
+        lyn_obj_set(c, "renders", renders);
+        const LynVal *cs = lyn_obj_get(o, "contexts");
+        for (size_t j = 0; j < lyn_arr_len(cs); j++) {
+            const LynVal *u = lyn_arr_get(cs, j), *def = lyn_obj_get(u, "default");
+            const char *key = lyn_obj_get_str(u, "key", ""), *access = lyn_obj_get_str(u, "access", "read");
+            char cid[600];
+            snprintf(cid, sizeof(cid), "client:%s", key);
+            LynVal *x = lyn_obj();
+            lyn_obj_set_str(x, "id", cid);
+            lyn_obj_set_str(x, "key", key);
+            lyn_obj_set_str(x, "kind", "client");
+            lyn_obj_set_str(x, "access", access);
+            lyn_obj_set_str(x, "variable", lyn_obj_get_str(u, "variable", ""));
+            lyn_arr_push(uses, x);
+            LynVal *ctx = lyn_obj_get(contexts, cid);
+            if (!ctx) {
+                ctx = lyn_obj();
+                lyn_obj_set_str(ctx, "id", cid);
+                lyn_obj_set_str(ctx, "key", key);
+                lyn_obj_set_str(ctx, "kind", "client");
+                lyn_obj_set(ctx, "default", lyn_null());
+                lyn_obj_set(ctx, "readers", lyn_arr());
+                lyn_obj_set(ctx, "writers", lyn_arr());
+                lyn_obj_set(contexts, cid, ctx);
+            }
+            if (def && def->type == LYN_STR && lyn_obj_get(ctx, "default")->type == LYN_NULL) lyn_obj_set(ctx, "default", lyn_clone(def));
+            add_unique(lyn_obj_get(ctx, "readers"), id);
+            if (strcmp(access, "write") == 0) add_unique(lyn_obj_get(ctx, "writers"), id);
+        }
+        lyn_obj_set(c, "contexts", uses);
+        lyn_arr_push(components, c);
+    }
+    if (lyn_arr_len(components) > 1) qsort(components->u.a.items, lyn_arr_len(components), sizeof(LynVal *), cmp_component);
+    LynVal *ctx_list = lyn_arr();
+    for (size_t i = 0; i < contexts->u.o.len; i++) lyn_arr_push(ctx_list, lyn_clone(contexts->u.o.entries[i].val));
+    if (lyn_arr_len(ctx_list) > 1) qsort(ctx_list->u.a.items, lyn_arr_len(ctx_list), sizeof(LynVal *), cmp_context);
+
+    LynVal *g = lyn_obj();
+    lyn_obj_set(g, "components", components);
+    lyn_obj_set(g, "contexts", ctx_list);
+    lyn_obj_set(g, "problems", problems);
+    lyn_free(contexts);
+    lyn_free(outlines);
+    lyn_free(routes);
+    lyn_free(ids);
+    free(layout);
+    free(notfound);
+    for (size_t i = 0; i < n; i++) lyn_compile_free(res[i]);
+    free(res);
+    free(paths);
+    lyn_free(files);
+    return g;
 }
 
 static void open_mailer(LynApp *app) {
