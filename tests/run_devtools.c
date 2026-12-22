@@ -1626,7 +1626,13 @@ static const char *DEMO_QUIT = DEMO_PAGE("", "           CALL \"SYSTEM\" USING \
 static const char *DEMO_ORPHAN = DEMO_PAGE("", "           CALL \"SYSTEM\" USING \"sleep 97 &\"\n           RETURN ( <p>left a program behind</p> ).\n");
 
 static int fake_fetch(const char *url, LynBuf *out) {
-    g_fetches++;
+    __atomic_add_fetch(&g_fetches, 1, __ATOMIC_SEQ_CST);
+    if (strstr(url, "/repos/t/slow/")) { /* GitHub taking its time */
+        struct timespec slow = {1, 500000000L};
+        nanosleep(&slow, NULL);
+        lynbuf_puts(out, "{}");
+        return 404;
+    }
     struct { const char *url; int status; const char *body; } T[] = {
         {"https://api.github.com/repos/t/reg/commits/main", 200, "{\"sha\":\"" SHA "\"}"},
         {"https://raw.githubusercontent.com/t/reg/" SHA "/registry.json", 200,
@@ -1812,6 +1818,25 @@ static void test_studio_remote(LynApp *app) {
     char cmd[300];
     snprintf(cmd, sizeof(cmd), "rm -f %s/app/.lyn-cache/remote-ui-*.json", TMP);
     if (system(cmd) != 0) fprintf(stderr, "can't clear the cache\n");
+
+    /* GitHub taking seconds keeps nobody else waiting: the app answers meanwhile */
+    {
+        Job slow = {app, "GET", "/_lyn/studio/api/ui/remote?repo=t/slow&refresh=1", NULL, NULL, STUDIO, 0, NULL};
+        pthread_t th;
+        struct timespec t0, t1, t2, little = {0, 200000000L};
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        pthread_create(&th, NULL, job_run, &slow);
+        nanosleep(&little, NULL);
+        R page = go(app, "GET", "/", NULL, NULL, NULL);
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        pthread_join(th, NULL);
+        clock_gettime(CLOCK_MONOTONIC, &t2);
+        double page_ms = (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6, all_ms = (t2.tv_sec - t0.tv_sec) * 1e3 + (t2.tv_nsec - t0.tv_nsec) / 1e6;
+        CHECK(page.status == 200 && page_ms < 1200 && all_ms >= 1500 && slow.status == 200, "a page while ui/remote waits for GitHub: %.0f ms (the listing %.0f ms, %d)",
+              page_ms, all_ms, slow.status);
+        done(&page);
+        free(slow.out);
+    }
 
     /* registry.json */
     g_fetches = 0;

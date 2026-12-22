@@ -54,7 +54,8 @@ DROP TABLE suppliers;
   does, with `*> @Namespace("App.Components")`.
 - **Online**: components of a GitHub repository, `lynjsx/cobol-components` unless you name another, with their demo
   and docs. An install reads every file at one commit and writes it down in `lyn-ui.lock.json` with the file's
-  hashes: commit that file. Installing again at that commit must give the same file, or nothing is written.
+  hashes: commit that file. Installing again at that commit must give the same file, or nothing is written. While
+  Studio waits for GitHub (8 seconds at most a request), the app answers others.
   A demo is someone else's code: for a repository other than `lynjsx/cobol-components` the page asks before it runs
   one. It is compiled and drawn by a process of its own (`lyncb studio:demo`, which only Studio starts), never by the
   server: in a folder of its own as its home and working folder, with only what cobc and the C compiler need of the

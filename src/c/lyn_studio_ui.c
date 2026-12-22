@@ -697,6 +697,9 @@ LynFetcher lyn_remote_fetcher(void) { return g_fetch; }
 static int curl_fetch(const char *url, LynBuf *out) {
     int fd[2];
     if (pipe(fd) != 0) return 0;
+    /* another fetch at the same time (the lock is let go meanwhile) mustn't hold this pipe open */
+    fcntl(fd[0], F_SETFD, FD_CLOEXEC);
+    fcntl(fd[1], F_SETFD, FD_CLOEXEC);
     pid_t pid = fork();
     if (pid < 0) { close(fd[0]); close(fd[1]); return 0; }
     if (pid == 0) {
@@ -737,14 +740,18 @@ static int curl_fetch(const char *url, LynBuf *out) {
     return code;
 }
 
+/* GitHub may take seconds: meanwhile the app answers others (the lock is let go; what is read or written of the project
+ * comes before or after, with the lock) */
 static int fetch(const char *url, LynBuf *out) {
     int code = 0;
+    bool let_go = lyn_cobol_let_go();
     for (int attempt = 1; attempt <= 3; attempt++) {
         lynbuf_clear(out);
         code = g_fetch(url, out);
         if (code != 0 && code != 502 && code != 503 && code != 504) break;
         if (attempt < 3) { struct timespec t = {0, 150000000L * attempt}; nanosleep(&t, NULL); }
     }
+    if (let_go) lyn_cobol_lock();
     return code;
 }
 

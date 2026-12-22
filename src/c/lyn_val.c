@@ -49,6 +49,12 @@ void lyn_cobol_lock(void) {
 
 void lyn_cobol_unlock(void) { pthread_mutex_unlock(&g_cobol_mu); }
 
+/* A recursive lock refuses (EPERM) to be let go by a thread that doesn't hold it */
+bool lyn_cobol_let_go(void) {
+    pthread_once(&g_cobol_once, cobol_mu_init);
+    return pthread_mutex_unlock(&g_cobol_mu) == 0;
+}
+
 static int cobol_enter(int nparams) {
     lyn_cobol_lock();
     cob_global *g = cob_get_global_ptr();
