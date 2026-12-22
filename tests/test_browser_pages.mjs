@@ -85,7 +85,8 @@ else {
       await page.js(`switchTab('docs', '${sec}')`);
       await page.until(`${text}.length > 200`, `the docs: ${sec}`);
       const doc = await page.js(text);
-      check(!/PHP|Admin::|\$\w|<\?|undefined|\bNaN\b/.test(doc), `the docs' page "${sec}", in COBOL`, doc.slice(0, 300));
+      // ($lyn-pbkdf2-sha256$... and $LYN_ADMIN_TOKEN in the shell examples are fine; a PHP $variable isn't)
+      check(!/PHP|Admin::|\$(?!lyn-pbkdf2|LYN_)\w|<\?|undefined|\bNaN\b/.test(doc), `the docs' page "${sec}", in COBOL`, doc.slice(0, 300));
     }
     await page.js(`switchTab('docs', 'quickstart')`);
     await page.until(`${text}.includes('IDENTIFICATION DIVISION')`, 'the docs, in COBOL');

@@ -604,6 +604,7 @@ static int curl_fetch(const char *url, LynBuf *out);
 static LynFetcher g_fetch = curl_fetch;
 
 void lyn_remote_set_fetcher(LynFetcher f) { g_fetch = f ? f : curl_fetch; }
+LynFetcher lyn_remote_fetcher(void) { return g_fetch; }
 
 /* GET url with curl (https only, no redirects: a file and its commit come from GitHub itself or not at all); the
  * HTTP status, 0 when there was no answer */

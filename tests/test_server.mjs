@@ -63,6 +63,12 @@ try {
   // C1
   for (const kb of [1, 7, 8, 9, 64, 150]) same((await rpc(s, 'size', ['b'.repeat(kb * 1024)])).json, { ok: true, result: String(kb * 1024) }, `C1: a body of ${kb} KB arrives whole`);
   same((await rpc(s, 'size', ['b'.repeat(1100 * 1024)])).status, 413, 'C1: more than 1 MB is refused');
+  // the same limit before Studio and the Admin Console read anything
+  for (const url of ['/_lyn/studio/api/db/query', '/_lyn/studio/api/ui/install', '/_lyn/admin/api/invoke', '/_lyn/admin/api/login']) {
+    const big = JSON.stringify({ sql: 'x'.repeat(1100 * 1024), bundle: 'x', id: 'x' });
+    const r = await ask(s, url, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Lyn-Studio': '1', 'X-Lyn-Admin': '1' }, body: big }).catch(e => ({ status: e.code }));
+    same(r.status, 413, `C1: more than 1 MB to ${url} is refused`);
+  }
   // S9: chunks, limits
   const body = JSON.stringify({ fn: 'size', args: ['b'.repeat(20000)] });
   const chunks = body.match(/.{1,777}/gs).map(c => `${c.length.toString(16)};x=y\r\n${c}\r\n`).join('') + '0\r\nTrailer: x\r\n\r\n';

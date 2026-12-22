@@ -33,3 +33,20 @@ jobs:
       - run: make
       - run: make check-demos
       - run: make test
+
+  # Line coverage (gcov) of the C library while all the tests run; fails when it drops.
+  # The minimums are just under what this job measured (gcc counts lines a little differently than clang).
+  coverage:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y gnucobol3 libsqlite3-dev sqlite3 build-essential
+      - run: make coverage COVERAGE_ARGS="--list --min-library 80 --min-devtools 93"

@@ -50,7 +50,8 @@ void lyn_studio_ui(LynApp *app, LynReqCtx *rc, const char *action, LynHttpRespon
 
 /* How the Online Explorer GETs a URL (curl by default; tests set their own): the HTTP status, 0 without an answer */
 typedef int (*LynFetcher)(const char *url, LynBuf *out);
-void lyn_remote_set_fetcher(LynFetcher f);
+void lyn_remote_set_fetcher(LynFetcher f);   /* NULL: curl again */
+LynFetcher lyn_remote_fetcher(void);
 
 /* The table of the app's accounts: lyn.json's auth.table, else "users" when there is one; false when none */
 bool lyn_accounts_table(const LynApp *app, char out[97]);

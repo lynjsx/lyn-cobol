@@ -243,6 +243,10 @@ static const char *CARD_SRC =
     "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. Card.\n       PROCEDURE DIVISION.\n"
     "           RETURN ( <div class=\"card\">card</div> ).\n       END PROGRAM Card.\n";
 
+static const char *HELLO_SRC =
+    "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. Index.\n       PROCEDURE DIVISION.\n"
+    "           RETURN ( <p>hello</p> ).\n       END PROGRAM Index.\n";
+
 static const char *LYN_JSON =
     "{\n    \"name\": \"Dev </script> \\\"Tools\\\"\",\n    \"sources\": [\"ui\"],\n    \"pages\": \"ui/pages\",\n"
     "    \"components\": \"ui/components\",\n    \"public\": \"public\",\n    \"cache\": \".lyn-cache\",\n    \"navigation\": \"mpa\",\n"
@@ -1051,6 +1055,42 @@ static void test_studio_db(LynApp *app) {
         CHECK(r.status == 400 && strcmp(err_of(&r), "SQL query is required") == 0, "db/query with %s: 400 (%d %s)", EMPTY[i], r.status, r.body);
         done(&r);
     }
+    /* nested deeper than the parser takes, and bytes that aren't UTF-8: as if there were no body */
+    LynBuf deep;
+    lynbuf_init(&deep);
+    lynbuf_puts(&deep, "{\"sql\":");
+    for (int i = 0; i < 5000; i++) lynbuf_putc(&deep, '[');
+    for (int i = 0; i < 5000; i++) lynbuf_putc(&deep, ']');
+    lynbuf_putc(&deep, '}');
+    CHECK(status_of(app, "POST", "/_lyn/studio/api/db/query", deep.data, NULL, STUDIO) == 400, "a body nested 5000 deep: 400, no crash");
+    lynbuf_free(&deep);
+    r = go(app, "POST", "/_lyn/studio/api/db/query", "{\"sql\":\"SELECT '\xff\xfe' AS x\"}", NULL, STUDIO);
+    CHECK(r.status == 200 && strcmp(lyn_obj_get_str(lyn_arr_get(lyn_obj_get(r.json, "rows"), 0), "x", ""), "\xef\xbf\xbd\xef\xbf\xbd") == 0,
+          "bytes that aren't UTF-8 come back as U+FFFD, valid JSON: %s", r.body);
+    done(&r);
+    /* every kind of sequence: kept when it is UTF-8, U+FFFD for each byte that isn't */
+    static const struct { const char *in, *out; } U8[] = {
+        {"caf\xc3\xa9 \xe2\x82\xac \xf0\x9f\x98\x80", "\"caf\xc3\xa9 \xe2\x82\xac \xf0\x9f\x98\x80\""}, /* é € 😀 */
+        {"\xf0\x9f\x98", "\"\\ufffd\\ufffd\\ufffd\""},          /* an emoji cut short (a PIC X field too small) */
+        {"\xc0\xaf", "\"\\ufffd\\ufffd\""},                     /* overlong / */
+        {"\xe0\x80\xaf", "\"\\ufffd\\ufffd\\ufffd\""},          /* overlong, 3 bytes */
+        {"\xed\xa0\x80", "\"\\ufffd\\ufffd\\ufffd\""},          /* a surrogate */
+        {"\xf4\x90\x80\x80", "\"\\ufffd\\ufffd\\ufffd\\ufffd\""}, /* above U+10FFFF */
+        {"\xf0\x80\x80\x80", "\"\\ufffd\\ufffd\\ufffd\\ufffd\""}, /* overlong, 4 bytes */
+        {"\xe2\x82x", "\"\\ufffd\\ufffdx\""},                    /* a sequence broken by an ASCII byte */
+        {"\xf4\x8f\xbf\xbf\xed\x9f\xbf", "\"\xf4\x8f\xbf\xbf\xed\x9f\xbf\""}, /* U+10FFFF and U+D7FF are fine */
+        {"\xe9t\xe9", "\"\\ufffdt\\ufffd\""},                    /* Latin-1 */
+    };
+    for (size_t i = 0; i < sizeof(U8) / sizeof(U8[0]); i++) {
+        LynVal *v = lyn_str(U8[i].in);
+        char *j = lyn_json_stringify(v);
+        CHECK(strcmp(j, U8[i].out) == 0, "UTF-8 case %zu: %s", i, j);
+        LynVal *back = lyn_json_parse(j, NULL, 0);
+        CHECK(back && back->type == LYN_STR, "and it parses back");
+        lyn_free(back);
+        free(j);
+        lyn_free(v);
+    }
     r = go(app, "POST", "/_lyn/studio/api/db/query", "{\"sql\":\"SELECT FROM\"}", NULL, STUDIO);
     CHECK(r.status == 400 && strstr(err_of(&r), "syntax error"), "SQL that doesn't parse: 400 with SQLite's reason: %s", r.body);
     done(&r);
@@ -1072,6 +1112,12 @@ static void test_studio_db(LynApp *app) {
     r = go(app, "POST", "/_lyn/studio/api/db/query", "{\"sql\":\"DELETE FROM teas\",\"allowWrite\":0}", NULL, STUDIO);
     CHECK(r.status == 403, "allowWrite 0 is no");
     done(&r);
+    static const char *const NOT_YES[] = {"[true]", "{\"a\":1}", "1.5", "null", "\"\"", NULL};
+    for (int i = 0; NOT_YES[i]; i++) {
+        char b[200];
+        snprintf(b, sizeof(b), "{\"sql\":\"DELETE FROM teas\",\"allowWrite\":%s}", NOT_YES[i]);
+        CHECK(status_of(app, "POST", "/_lyn/studio/api/db/query", b, NULL, STUDIO) == 403, "allowWrite %s is no", NOT_YES[i]);
+    }
     LynVal *n = lyn_db_query_one(app->db, "SELECT COUNT(*) AS n FROM teas", NULL);
     CHECK(lyn_obj_get_int(n, "n", 0) == 2, "teas are all still there");
     lyn_free(n);
@@ -1209,6 +1255,9 @@ static void test_studio_queue(LynApp *app) {
     r = go(app, "POST", "/_lyn/studio/api/queue/work", "{\"maxJobs\":-3}", NULL, STUDIO);
     CHECK(r.status == 200 && lyn_obj_get_int(r.json, "processed", 0) == 1, "work with maxJobs below 1 does one");
     done(&r);
+    r = go(app, "POST", "/_lyn/studio/api/queue/work", "{\"maxJobs\":[\"abc\"]}", NULL, STUDIO);
+    CHECK(r.status == 200 && lyn_obj_get_int(r.json, "processed", -1) >= 0, "maxJobs as a list: as if not given");
+    done(&r);
     r = go(app, "POST", "/_lyn/studio/api/queue/forget", body, NULL, STUDIO);
     CHECK(r.status == 200 && lyn_obj_get_bool(r.json, "ok", false) && lyn_obj_get_int(r.json, "removed", 0) == 1, "forget it: %s", r.body);
     done(&r);
@@ -1306,6 +1355,7 @@ static void test_studio_ui(LynApp *app) {
     char *src = slurp(TMP "/app/ui/components/Badge.lyncb");
     CHECK(src && strncmp(src, "*> @Namespace(\"App.Components\")\n", 32) == 0, "with the components namespace");
     free(src);
+    CHECK(status_of(app, "POST", "/_lyn/studio/api/ui/add", "{\"name\":\"Badge\",\"force\":[true]}", NULL, STUDIO) == 409, "force [true] isn't yes: 409");
     r = go(app, "POST", "/_lyn/studio/api/ui/add", "{\"name\":\"Badge\",\"force\":true}", NULL, STUDIO);
     CHECK(r.status == 200, "force: replaced");
     done(&r);
@@ -1333,6 +1383,7 @@ static void test_studio_ui(LynApp *app) {
     put(TMP "/app/ui/components/With Space.lyncb", "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. WithSpace.\n       PROCEDURE DIVISION.\n           RETURN ( <i>s</i> ).\n       END PROGRAM WithSpace.\n");
     put(TMP "/app/ui/components/Broken.lyncb", "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. Broken.\n       PROCEDURE DIVISION.\n           RETURN ( <i>s</b> ).\n       END PROGRAM Broken.\n");
     put(TMP "/app/ui/components/Nothing.lyncb", "*> nothing here\n");
+    put(TMP "/app/ui/components/Crlf.lyncb", "       IDENTIFICATION DIVISION.\r\n       PROGRAM-ID. Crlf.\r\n       PROCEDURE DIVISION.\r\n           RETURN ( <i>w</i> ).\r\n       END PROGRAM Crlf.\r\n");
     static const char *const NOEXPORT[] = {"{}", "{\"file\":\"../outside.lyncb\"}", "{\"file\":\"ui/../../outside.lyncb\"}", "{\"file\":\"/etc/hosts\"}",
                                            "{\"file\":\"lyn.json\"}", "{\"file\":\".env\"}", "{\"file\":\"ui/components/Missing.lyncb\"}",
                                            "{\"file\":\"ui/components/Outside.lyncb\"}", "{\"file\":\"ui/components/Linked.lyncb\"}", "{\"file\":5}", NULL};
@@ -1354,7 +1405,11 @@ static void test_studio_ui(LynApp *app) {
     unlink(TMP "/app/ui/components/Linked.lyncb");
     unlink(TMP "/app/ui/components/With Space.lyncb");
     unlink(TMP "/app/ui/components/Broken.lyncb");
+    r = go(app, "POST", "/_lyn/studio/api/ui/export", "{\"file\":\"ui/components/Crlf.lyncb\"}", NULL, STUDIO);
+    CHECK(r.status == 200 && strcmp(lyn_as_str(lyn_arr_get(lyn_obj_get(lyn_obj_get(r.json, "bundle"), "components"), 0), ""), "Crlf") == 0, "a file with Windows line endings: %s", r.body);
+    done(&r);
     unlink(TMP "/app/ui/components/Nothing.lyncb");
+    unlink(TMP "/app/ui/components/Crlf.lyncb");
 
     /* ui/install */
     static const char *const NOBUNDLE[] = {"{}", "{\"bundle\":\"\"}", "{\"bundle\":\"   \"}", "{\"bundle\":{}}", NULL};
@@ -1586,6 +1641,22 @@ static void test_studio_remote(LynApp *app) {
     r = go(app, "GET", "/_lyn/studio/api/ui/remote?repo=t/reg&refresh=1", NULL, NULL, STUDIO);
     CHECK(r.status == 200 && !lyn_obj_get_bool(r.json, "cached", true) && g_fetches > before, "refresh=1: fetched again");
     done(&r);
+    /* a cache file that was cut short or is something else: fetched again, and written again */
+    char key_hex[65], cache_file[PATH_MAX];
+    lyn_sha256_hex((const uint8_t *)"t/reg@main", 10, key_hex);
+    snprintf(cache_file, sizeof(cache_file), TMP "/app/.lyn-cache/remote-ui-%s.json", key_hex);
+    static const char *const SPOILED[] = {"{\"items\":[", "{\"repo\":\"t/reg\"}", "", NULL};
+    for (int i = 0; SPOILED[i]; i++) {
+        CHECK(exists(cache_file), "the cache file is there");
+        put(cache_file, SPOILED[i]);
+        before = g_fetches;
+        r = go(app, "GET", "/_lyn/studio/api/ui/remote?repo=t/reg", NULL, NULL, STUDIO);
+        CHECK(r.status == 200 && !lyn_obj_get_bool(r.json, "cached", true) && g_fetches > before && lyn_arr_len(lyn_obj_get(r.json, "items")) == 2,
+              "a spoiled cache file (%s): fetched again", SPOILED[i]);
+        done(&r);
+    }
+    CHECK(status_of(app, "GET", "/_lyn/studio/api/ui/nope", NULL, NULL, STUDIO) == 404, "ui/<unknown>: 404");
+    CHECK(status_of(app, "POST", "/_lyn/studio/api/ui/remote/nope", "{}", NULL, STUDIO) == 404, "ui/remote/<unknown>: 404");
 
     /* the folders of the tree when there is no registry.json */
     r = go(app, "GET", "/_lyn/studio/api/ui/remote?repo=t/tree", NULL, NULL, STUDIO);
@@ -2275,6 +2346,27 @@ static void test_admin_rbac(LynApp *app, const char *cookie) {
     r = go(app, "POST", "/_lyn/admin/api/rbac/roles", body, cookie, ADMIN);
     CHECK(r.status == 422 && strstr(err_of(&r), "already in use"), "renamed to a slug that is taken: 422: %s", r.body);
     done(&r);
+    /* a new slug: the accounts that have the role keep it; a permission taken away from one account wins over its roles */
+    lyn_db_exec(app->db, "INSERT INTO lyn_user_roles (user_id, role_name) VALUES ('3', 'editors')", NULL);
+    lyn_db_exec(app->db, "INSERT INTO lyn_user_permissions (user_id, permission_name, effect) VALUES ('3', 'reports.see', 'deny')", NULL);
+    snprintf(body, sizeof(body), "{\"id\":%lld,\"name\":\"Writers\",\"slug\":\"Writers Room\",\"permissions\":[\"reports.see\",\"tasks.delete\"]}", (long long)rid);
+    r = go(app, "POST", "/_lyn/admin/api/rbac/roles", body, cookie, ADMIN);
+    CHECK(r.status == 200 && strcmp(lyn_obj_get_str(lyn_obj_get(r.json, "role"), "slug", ""), "writers_room") == 0, "a role given a new slug: %s", r.body);
+    done(&r);
+    LynVal *held = lyn_db_query_one(app->db, "SELECT role_name FROM lyn_user_roles WHERE user_id = '3'", NULL);
+    CHECK(strcmp(lyn_obj_get_str(held, "role_name", ""), "writers_room") == 0, "Mia still has it, under the new slug");
+    lyn_free(held);
+    r = go(app, "GET", "/_lyn/admin/api/rbac/inspect?userId=3&check=reports.see", NULL, cookie, ADMIN);
+    const LynVal *eff = lyn_obj_get(r.json, "permissions");
+    bool has_del = false, has_see = false;
+    for (size_t i = 0; i < lyn_arr_len(eff); i++) {
+        has_del |= strcmp(lyn_as_str(lyn_arr_get(eff, i), ""), "tasks.delete") == 0;
+        has_see |= strcmp(lyn_as_str(lyn_arr_get(eff, i), ""), "reports.see") == 0;
+    }
+    CHECK(r.status == 200 && has_del && !has_see && strstr(r.body, "direct assignment"), "inspect Mia: tasks.delete from the role, reports.see taken away: %s", r.body);
+    done(&r);
+    lyn_db_exec(app->db, "DELETE FROM lyn_user_roles WHERE user_id = '3'", NULL);
+    lyn_db_exec(app->db, "DELETE FROM lyn_user_permissions WHERE user_id = '3'", NULL);
     /* groups */
     for (int i = 0; NONAME[i]; i++) CHECK(status_of(app, "POST", "/_lyn/admin/api/rbac/groups", NONAME[i], cookie, ADMIN) == 422, "group %s: 422", NONAME[i]);
     snprintf(body, sizeof(body), "{\"name\":\"Night shift\",\"roleIds\":[%lld, \"x\", 99999],\"memberIds\":[1, \"2\", 9007199254740993, null]}", (long long)rid);
@@ -2284,6 +2376,26 @@ static void test_admin_rbac(LynApp *app, const char *cookie) {
     CHECK(r.status == 200 && gid > 0 && strcmp(lyn_obj_get_str(grp, "slug", ""), "night_shift") == 0, "a group with odd role and member ids: %s", r.body);
     done(&r);
     CHECK(status_of(app, "POST", "/_lyn/admin/api/rbac/groups", "{\"name\":\"Night Shift\"}", cookie, ADMIN) == 422, "the same slug: 422");
+    /* inspect a member of the group: the group's roles, and where they come from */
+    r = go(app, "GET", "/_lyn/admin/api/rbac/inspect?userId=2", NULL, cookie, ADMIN);
+    CHECK(r.status == 200 && strstr(r.body, "\"night_shift\"") && strstr(r.body, "group: Night shift"), "inspect Sam, in Night shift: %.400s", r.body);
+    done(&r);
+    /* another group, then slugs: its own again is fine, the other's isn't, a new one is */
+    r = go(app, "POST", "/_lyn/admin/api/rbac/groups", "{\"name\":\"Evening\"}", cookie, ADMIN);
+    int64_t gid2 = lyn_obj_get_int(lyn_obj_get(r.json, "group"), "id", 0);
+    done(&r);
+    snprintf(body, sizeof(body), "{\"id\":%lld,\"name\":\"Evening\",\"slug\":\"Night Shift\"}", (long long)gid2);
+    r = go(app, "POST", "/_lyn/admin/api/rbac/groups", body, cookie, ADMIN);
+    CHECK(r.status == 422 && strstr(err_of(&r), "already in use"), "a group given another group's slug: 422: %s", r.body);
+    done(&r);
+    snprintf(body, sizeof(body), "{\"id\":%lld,\"name\":\"Evening\",\"slug\":\"evening\"}", (long long)gid2);
+    CHECK(status_of(app, "POST", "/_lyn/admin/api/rbac/groups", body, cookie, ADMIN) == 200, "its own slug again: 200");
+    snprintf(body, sizeof(body), "{\"id\":%lld,\"name\":\"Evening\",\"slug\":\"Late \u00c9quipe\"}", (long long)gid2);
+    r = go(app, "POST", "/_lyn/admin/api/rbac/groups", body, cookie, ADMIN);
+    CHECK(r.status == 200 && strncmp(lyn_obj_get_str(lyn_obj_get(r.json, "group"), "slug", ""), "late", 4) == 0, "a new slug: %s", r.body);
+    done(&r);
+    snprintf(body, sizeof(body), "/_lyn/admin/api/rbac/groups?id=%lld", (long long)gid2);
+    CHECK(status_of(app, "DELETE", body, NULL, cookie, ADMIN) == 200, "and gone");
     CHECK(status_of(app, "POST", "/_lyn/admin/api/rbac/groups", "{\"id\":99999,\"name\":\"Y\"}", cookie, ADMIN) == 422, "a group that isn't there: 422");
     snprintf(body, sizeof(body), "{\"id\":%lld,\"name\":\"Day shift\",\"roleIds\":[],\"memberIds\":[]}", (long long)gid);
     r = go(app, "POST", "/_lyn/admin/api/rbac/groups", body, cookie, ADMIN);
@@ -2499,6 +2611,367 @@ static void test_admin_production(LynApp *app) {
     lyn_obj_del(auth, "id");
 }
 
+/* Apps with little in them: no source folder, no pages, no admin items; no .env */
+static void test_small_apps(void) {
+    printf("[22] an app with nothing in it, and one without .env\n");
+    rm_rf(TMP "/bare");
+    put(TMP "/bare/lyn.json", "{\"name\": \"Bare\", \"database\": \":memory:\"}");
+    put(TMP "/bare/.env", "APP_KEY=0123456789abcdef0123456789abcdef0123456789abcdef\r\n");
+    LynVal *errs = NULL;
+    LynApp *a = lyn_app_load(TMP "/bare", &errs);
+    const LynVal *e = lyn_arr_get(errs, 0);
+    CHECK(!a && strcmp(lyn_obj_get_str(e, "code", ""), "FILE") == 0 && strstr(lyn_obj_get_str(e, "message", ""), "no .lyncb files in ui") &&
+          strstr(lyn_obj_get_str(e, "message", ""), "lyncb new"), "no ui/ folder at all: not an app, and the error says what to do: %s", errs ? lyn_json_stringify(errs) : "");
+    if (a) lyn_app_free(a);
+    lyn_free(errs);
+    /* one file in ui/, nothing else */
+    put(TMP "/bare/ui/pages/Index.lyncb", HELLO_SRC);
+    errs = NULL;
+    a = lyn_app_load(TMP "/bare", &errs);
+    CHECK(a != NULL, "only ui/pages/Index.lyncb: the app loads: %s", errs ? lyn_json_stringify(errs) : "");
+    lyn_free(errs);
+    if (a) {
+        R r = go(a, "GET", "/_lyn/studio/api/overview", NULL, NULL, NULL);
+        CHECK(r.status == 200 && lyn_obj_get_int(r.json, "pagesCount", -1) == 1 && lyn_obj_get_int(r.json, "endpointsCount", -1) == 0 &&
+              lyn_obj_get_int(r.json, "tablesCount", -1) >= 0, "overview of nothing: %s", r.body);
+        done(&r);
+        static const char *const READS[] = {"routes", "graph", "services", "middlewares", "impersonation", "db/tables", "migrations", "queue", "cache", "profiler", "diagnostics", "ui/catalog", NULL};
+        for (int i = 0; READS[i]; i++) {
+            char url[100];
+            snprintf(url, sizeof(url), "/_lyn/studio/api/%s", READS[i]);
+            r = go(a, "GET", url, NULL, NULL, NULL);
+            CHECK(r.status == 200 && r.json, "%s of an empty app: 200", READS[i]);
+            done(&r);
+        }
+        r = go(a, "POST", "/_lyn/studio/api/migrations/run", "{}", NULL, STUDIO);
+        CHECK(r.status == 200 && lyn_arr_len(lyn_obj_get(r.json, "applied")) == 0, "no migrations folder: nothing to run");
+        done(&r);
+        r = go(a, "GET", "/_lyn/admin/api/schema", NULL, NULL, ADMIN);
+        CHECK(r.status == 200 && lyn_arr_len(lyn_obj_get(r.json, "items")) == 0 && lyn_arr_len(lyn_obj_get(r.json, "groups")) == 0 &&
+              strcmp(lyn_obj_get_str(r.json, "title", ""), "Bare Admin") == 0, "the console of an app without admin items: %s", r.body);
+        done(&r);
+        CHECK(lyn_admin_count(a) == 0, "lyncb list counts 0 admin views");
+        r = go(a, "GET", "/_lyn/admin/login", NULL, NULL, NULL);
+        CHECK(r.status == 200 && strstr(r.body, "\"devAccounts\":[]"), "no users table: nobody for the quick sign-in");
+        done(&r);
+        CHECK(status_of(a, "POST", "/_lyn/admin/api/dev-login", "{\"id\":1}", NULL, ADMIN) == 403, "and dev-login finds nobody");
+        r = go(a, "POST", "/_lyn/studio/api/ui/crud", "{\"model\":\"Note\",\"fields\":\"body:text\"}", NULL, STUDIO);
+        CHECK(r.status == 200 && exists(TMP "/bare/ui/pages/Notes.lyncb"), "ui/crud makes ui/pages when there is none: %s", r.body);
+        done(&r);
+        /* accounts tables of other shapes: the name from full_name, username or email, else #id */
+        static const char *const SHAPES[][3] = {{"p_full", "full_name", "Ann Lee"}, {"p_user", "username", "ann"}, {"p_mail", "email", "ann@example.com"},
+                                                {"p_none", "nickname", "#1"}};
+        LynVal *auth = lyn_obj();
+        lyn_obj_set(a->config, "auth", auth);
+        for (int i = 0; i < 4; i++) {
+            char sql[200];
+            snprintf(sql, sizeof(sql), "CREATE TABLE %s (id INTEGER PRIMARY KEY, %s TEXT); INSERT INTO %s VALUES (1, '%s')", SHAPES[i][0], SHAPES[i][1], SHAPES[i][0],
+                     i == 3 ? "x" : SHAPES[i][2]);
+            lyn_db_exec_script(a->db, sql);
+            lyn_obj_set_str(auth, "table", SHAPES[i][0]);
+            LynVal *list = lyn_accounts_list(a, 10);
+            const char *nm = lyn_obj_get_str(lyn_arr_get(list, 0), "name", "");
+            CHECK(i == 3 ? !*nm : strcmp(nm, SHAPES[i][2]) == 0, "accounts of %s: name %s", SHAPES[i][0], nm);
+            lyn_free(list);
+            LynVal *users = lyn_rbac_users(a);
+            const LynVal *u0 = lyn_arr_get(users, 0);
+            CHECK(strcmp(lyn_obj_get_str(u0, "name", ""), SHAPES[i][2]) == 0 && strcmp(lyn_obj_get_str(u0, "id", ""), "1") == 0, "Access Control lists %s", SHAPES[i][2]);
+            lyn_free(users);
+        }
+        /* a user name with quotes, a backslash and </script>: the sign-in page keeps it inside its script */
+        lyn_db_exec_script(a->db, "CREATE TABLE users (id INTEGER PRIMARY KEY, username TEXT, role TEXT); "
+                                  "INSERT INTO users VALUES (1, 'Al \"The\" \\ Pal </script><script>alert(1)</script>', 'admin')");
+        lyn_obj_set_str(auth, "table", "users");
+        r = go(a, "GET", "/_lyn/admin/login", NULL, NULL, NULL);
+        CHECK(r.status == 200 && !strstr(r.body, "</script><script>alert") && strstr(r.body, "Al \\u0022The\\u0022 \\\\ Pal \\u003C/script\\u003E"),
+              "a user name with quotes and </script> on the sign-in page: escaped");
+        done(&r);
+        lyn_app_free(a);
+    }
+    /* @Admin of older apps: renderer=, groupOrder= on more than one item, a parameter of a type there is no input for
+     * (an unknown renderer= doesn't compile: see the annotation tests) */
+    rm_rf(TMP "/odd");
+    put(TMP "/odd/lyn.json", "{\"name\": \"Odd\", \"database\": \":memory:\"}");
+    put(TMP "/odd/ui/pages/Index.lyncb",
+        "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. Index.\n       DATA DIVISION.\n       WORKING-STORAGE SECTION.\n"
+        "       01 WS-A               PIC X(20)   VALUE \"none\" IS STATE.\n       PROCEDURE DIVISION.\n"
+        "           RETURN ( <main><p>{WS-A}</p><button onClick={CALL \"ODD-STAFF\" GIVING WS-A}>s</button></main> ).\n       END PROGRAM Index.\n");
+    put(TMP "/odd/ui/Odd.lyncb",
+        PROG("ODD-A", "*> @Endpoint(GET, \"/api/odd/a\")\n*> @Admin(title=\"A\", group=\"Misc\", groupOrder=9)\n*> @Params(x: object, n: int)\n", NOFIELDS,
+             "           CALL \"LYN-RES-JSON\" USING \"[]\"\n           GOBACK.\n")
+        PROG("ODD-B", "*> @Endpoint(POST, \"/api/odd/b\")\n*> @Admin(title=\"B\", group=\"Misc\", groupOrder=3, renderer=\"kv\")\n", NOFIELDS,
+             "           CALL \"LYN-RES-JSON\" USING \"{}\"\n           GOBACK.\n")
+        PROG("ODD-STAFF", "*> @Auth(\"staff\", \"night\")\n", NOFIELDS, TEXTOUT("s"))
+        PROG("ODD-C", "*> @Endpoint(POST, \"/api/odd/c\")\n*> @Admin(title=\"C\", group=\"Misc\", groupOrder=7)\n", NOFIELDS,
+             "           CALL \"LYN-RES-JSON\" USING \"{}\"\n           GOBACK.\n"));
+    errs = NULL;
+    a = lyn_app_load(TMP "/odd", &errs);
+    CHECK(a != NULL, "the odd app loads: %s", errs ? lyn_json_stringify(errs) : "");
+    lyn_free(errs);
+    if (a) {
+        R r = go(a, "GET", "/_lyn/admin/api/schema", NULL, NULL, ADMIN);
+        const LynVal *items = lyn_obj_get(r.json, "items"), *ia = find_by(items, "title", "A"), *ib = find_by(items, "title", "B");
+        const LynVal *misc = find_by(lyn_obj_get(r.json, "groups"), "name", "Misc");
+        const LynVal *px = find_by(lyn_obj_get(ia, "params"), "name", "x"), *pn = find_by(lyn_obj_get(ia, "params"), "name", "n");
+        CHECK(r.status == 200 && lyn_arr_len(items) == 3 && !strstr(r.body, "ODD-STAFF") && !strstr(r.body, "Odd Staff"), "three items; a browser function for staff isn't one: %.300s", r.body);
+        CHECK(strcmp(lyn_obj_get_str(ia, "type", ""), "table") == 0, "no type: guessed (GET: table): %s", lyn_obj_get_str(ia, "type", ""));
+        CHECK(strcmp(lyn_obj_get_str(ib, "type", ""), "detail") == 0, "renderer=\"kv\": detail");
+        CHECK(strcmp(lyn_obj_get_str(px, "valueType", ""), "mixed") == 0 && strcmp(lyn_obj_get_str(px, "input", ""), "json") == 0, "x: object: mixed, a JSON input");
+        CHECK(strcmp(lyn_obj_get_str(pn, "input", ""), "number") == 0, "n: int: a number input");
+        CHECK(misc && lyn_obj_get_int(misc, "order", 0) == 3 && lyn_obj_get_int(misc, "count", 0) == 3, "the group's order is the smallest groupOrder of its items: %s", misc ? lyn_json_stringify(misc) : "");
+        done(&r);
+        lyn_app_free(a);
+    }
+    rm_rf(TMP "/odd");
+    /* no .env in development: a random key, kept in .lyn-cache/dev-key (only for this account) and used again */
+    rm_rf(TMP "/noenv");
+    put(TMP "/noenv/lyn.json", "{\"name\": \"No env\"}");
+    put(TMP "/noenv/ui/pages/Index.lyncb", HELLO_SRC);
+    errs = NULL;
+    a = lyn_app_load(TMP "/noenv", &errs);
+    CHECK(a != NULL, "no .env in development: the app loads: %s", errs ? lyn_json_stringify(errs) : "");
+    lyn_free(errs);
+    char *key1 = slurp(TMP "/noenv/.lyn-cache/dev-key");
+    struct stat st;
+    CHECK(key1 && strlen(key1) == 64 && stat(TMP "/noenv/.lyn-cache/dev-key", &st) == 0 && (st.st_mode & 0777) == 0600, "a random dev key, 0600");
+    if (a) {
+        R r = go(a, "GET", "/_lyn/studio/api/overview", NULL, NULL, NULL);
+        CHECK(r.status == 200 && lyn_arr_len(lyn_obj_get(r.json, "env")) == 0, "Studio shows an empty .env: %s", r.status == 200 ? "" : r.body);
+        done(&r);
+        lyn_app_free(a);
+    }
+    errs = NULL;
+    a = lyn_app_load(TMP "/noenv", &errs);
+    char *key2 = slurp(TMP "/noenv/.lyn-cache/dev-key");
+    CHECK(a && key1 && key2 && strcmp(key1, key2) == 0, "a restart keeps the same dev key (nobody is signed out)");
+    free(key1);
+    free(key2);
+    if (a) lyn_app_free(a);
+    lyn_free(errs);
+    /* production without APP_KEY: H-05, and nothing runs */
+    put(TMP "/noenv/.env", "APP_ENV=production\r\n");
+    errs = NULL;
+    a = lyn_app_load(TMP "/noenv", &errs);
+    const LynVal *e2 = lyn_arr_get(errs, 0);
+    CHECK(!a && strcmp(lyn_obj_get_str(e2, "code", ""), "H-05") == 0 && strstr(lyn_obj_get_str(e2, "message", ""), "APP_KEY"), "production without APP_KEY: H-05: %s", errs ? lyn_json_stringify(errs) : "");
+    if (a) lyn_app_free(a);
+    LynApp *b = lyn_app_broken(TMP "/noenv", errs);
+    CHECK(status_of(b, "GET", "/_lyn/studio/api/overview", NULL, NULL, NULL) == 404, "and no Studio in production, also when broken");
+    lyn_app_free(b);
+    lyn_free(errs);
+    rm_rf(TMP "/bare");
+    rm_rf(TMP "/noenv");
+}
+
+/* Projects that are odd in other ways: two components at one address, a database that can't be opened,
+ * mail and cache drivers, a source folder inside another, contexts, the CSS version */
+static void test_project_odds(void) {
+    printf("[24] odd projects\n");
+    static const char *KEY = "APP_KEY=0123456789abcdef0123456789abcdef0123456789abcdef\n";
+    /* two components with the same @Route */
+    rm_rf(TMP "/dup");
+    put(TMP "/dup/.env", KEY);
+    put(TMP "/dup/ui/pages/Index.lyncb", HELLO_SRC);
+    put(TMP "/dup/ui/pages/Same.lyncb",
+        "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. Same.\n       PROCEDURE DIVISION.\n           RETURN ( <p>1</p> ).\n       END PROGRAM Same.\n");
+    put(TMP "/dup/ui/Two.lyncb",
+        "*> @Route(\"/same\")\n       IDENTIFICATION DIVISION.\n       PROGRAM-ID. P-TWO.\n       PROCEDURE DIVISION.\n           RETURN ( <p>2</p> ).\n       END PROGRAM P-TWO.\n");
+    LynVal *errs = NULL;
+    LynApp *a = lyn_app_load(TMP "/dup", &errs);
+    const LynVal *e = lyn_arr_get(errs, 0);
+    CHECK(!a && strcmp(lyn_obj_get_str(e, "code", ""), "ROUTE") == 0 && strstr(lyn_obj_get_str(e, "message", ""), "already has the address /same") &&
+          strstr(lyn_obj_get_str(e, "file", ""), "Same.lyncb"), "ui/pages/Same.lyncb and a @Route(\"/same\"): a ROUTE error: %s", errs ? lyn_json_stringify(errs) : "");
+    if (a) lyn_app_free(a);
+    lyn_free(errs);
+    rm_rf(TMP "/dup");
+    /* the database is a folder */
+    rm_rf(TMP "/nodb");
+    put(TMP "/nodb/.env", KEY);
+    put(TMP "/nodb/lyn.json", "{\"database\": \"ui/pages\"}");
+    put(TMP "/nodb/ui/pages/Index.lyncb", HELLO_SRC);
+    errs = NULL;
+    stderr_to(TMP "/nodb.err");
+    a = lyn_app_load(TMP "/nodb", &errs);
+    free(stderr_back(TMP "/nodb.err"));
+    e = lyn_arr_get(errs, 0);
+    CHECK(!a && strcmp(lyn_obj_get_str(e, "code", ""), "DB") == 0 && strstr(lyn_obj_get_str(e, "message", ""), "can't be opened"), "a database that is a folder: a DB error: %s",
+          errs ? lyn_json_stringify(errs) : "");
+    if (a) lyn_app_free(a);
+    lyn_free(errs);
+    rm_rf(TMP "/nodb");
+    /* mail and cache drivers, a source folder inside another, two contexts, the CSS version */
+    rm_rf(TMP "/drv");
+    put(TMP "/drv/lyn.json", "{\"sources\": [\"ui\", \"ui/pages\"], \"database\": \":memory:\"}");
+    put(TMP "/drv/ui/pages/Index.lyncb",
+        "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. Index.\n       DATA DIVISION.\n       WORKING-STORAGE SECTION.\n"
+        "       01 WS-THEME           PIC X(16)   VALUE \"light\" IS CONTEXT \"theme\".\n"
+        "       01 WS-CART            PIC X(64)   VALUE \"{}\" IS CONTEXT \"cart\".\n"
+        "       PROCEDURE DIVISION.\n           RETURN ( <p>{WS-THEME}</p> ).\n       END PROGRAM Index.\n");
+    put(TMP "/drv/public/app.css", "body { color: red }\n");
+    static const struct { const char *env, *store, *notice; } D[] = {
+        {"MAIL_DRIVER=smtp\nSMTP_PORT=1\nCACHE_DRIVER=file\n", "file", NULL},
+        {"MAIL_DRIVER=pigeon\nCACHE_DRIVER=redis\nREDIS_PORT=1\n", "redis", "MAIL_DRIVER=pigeon isn't log, smtp or none"},
+        {"MAIL_DRIVER=none\nCACHE_DRIVER=disk\n", "memory", "CACHE_DRIVER=disk isn't memory, file or redis"},
+    };
+    for (size_t i = 0; i < 3; i++) {
+        char env[400];
+        snprintf(env, sizeof(env), "%s%s", KEY, D[i].env);
+        put(TMP "/drv/.env", env);
+        errs = NULL;
+        stderr_to(TMP "/drv.err");
+        a = lyn_app_load(TMP "/drv", &errs);
+        char *notes = stderr_back(TMP "/drv.err");
+        CHECK(a != NULL, "drivers %zu: the app loads: %s", i, errs ? lyn_json_stringify(errs) : "");
+        CHECK(!D[i].notice || strstr(notes, D[i].notice), "and says what it does instead: %s", notes);
+        free(notes);
+        lyn_free(errs);
+        if (!a) continue;
+        R r = go(a, "GET", "/_lyn/studio/api/cache", NULL, NULL, NULL);
+        CHECK(r.status == 200 && strcmp(lyn_obj_get_str(r.json, "store", ""), D[i].store) == 0 && lyn_obj_get_bool(r.json, "listed", true) == (strcmp(D[i].store, "redis") != 0),
+              "Studio's cache tab: %s", r.body);
+        done(&r);
+        if (i == 0) {
+            r = go(a, "GET", "/_lyn/studio/api/graph", NULL, NULL, NULL);
+            const LynVal *ctx = lyn_obj_get(r.json, "contexts");
+            CHECK(r.status == 200 && lyn_arr_len(ctx) == 2 && strcmp(lyn_obj_get_str(lyn_arr_get(ctx, 0), "id", ""), "client:cart") == 0 &&
+                  strcmp(lyn_obj_get_str(lyn_arr_get(ctx, 1), "id", ""), "client:theme") == 0, "two contexts, in order: %s", r.body);
+            done(&r);
+            r = go(a, "GET", "/_lyn/studio/api/ui/catalog", NULL, NULL, NULL);
+            CHECK(r.status == 200 && strstr(r.body, "Index") && !strstr(strstr(r.body, "Index") + 5, "\"Index\""), "ui/pages inside ui: each file once: %.300s", r.body);
+            done(&r);
+            char *cob = slurp(TMP "/drv/.lyn-cache/gen/00_Index.cob"), prog[64] = "";
+            const char *pid = cob ? strstr(cob, "PROGRAM-ID. ") : NULL;
+            if (pid) sscanf(pid + 12, "%63[A-Za-z0-9-]", prog);
+            free(cob);
+            void *fn = lyn_app_find_cobol_fn(a, prog);
+            CHECK(*prog && fn && lyn_app_find_cobol_fn(a, prog) == fn, "the entry of %s, found once and remembered", prog);
+            for (char *c = prog; *c; c++) *c = (char)tolower((unsigned char)*c);
+            CHECK(!lyn_app_find_cobol_fn(a, prog) && !lyn_app_find_cobol_fn(a, "NO-SUCH-PROGRAM") && !lyn_app_find_cobol_fn(a, "") && !lyn_app_find_cobol_fn(a, NULL),
+                  "a program that isn't there (also %s, in other case): NULL", prog);
+            char *v1 = lyn_app_css_version(a);
+            sleep(1);
+            put(TMP "/drv/public/app.css", "body { color: blue }\n");
+            char *v2 = lyn_app_css_version(a);
+            CHECK(strlen(v1) == 16 && strlen(v2) == 16 && strcmp(v1, v2) != 0, "the CSS version changes with public/: %s %s", v1, v2);
+            free(v1);
+            free(v2);
+        }
+        lyn_app_free(a);
+    }
+    /* the compiled app in .lyn-cache/bin is junk (a disk that filled up): a COBC error, the file is removed, the next start makes it again */
+    rm_rf(TMP "/drv2");
+    put(TMP "/drv/.env", KEY);
+    if (system("cp -R " TMP "/drv " TMP "/drv2 && for f in " TMP "/drv2/.lyn-cache/bin/app_v3_*; do printf junk > \"$f\"; done") != 0) printf("  (can't copy the app)\n");
+    errs = NULL;
+    a = lyn_app_load(TMP "/drv2", &errs);
+    e = lyn_arr_get(errs, 0);
+    CHECK(!a && strcmp(lyn_obj_get_str(e, "code", ""), "COBC") == 0, "a compiled app that is junk: a COBC error: %s", errs ? lyn_json_stringify(errs) : "");
+    if (a) lyn_app_free(a);
+    lyn_free(errs);
+    CHECK(system("ls " TMP "/drv2/.lyn-cache/bin/app_v3_* > /dev/null 2>&1") != 0, "and it is removed");
+    errs = NULL;
+    a = lyn_app_load(TMP "/drv2", &errs);
+    CHECK(a != NULL, "the next start compiles it again: %s", errs ? lyn_json_stringify(errs) : "");
+    if (a) lyn_app_free(a);
+    lyn_free(errs);
+    rm_rf(TMP "/drv2");
+    /* a "cache" folder whose path is nearly PATH_MAX long: the generated files fit, the compiled app wouldn't */
+    char rel[PATH_MAX], cfg[PATH_MAX + 100], abs_dir[PATH_MAX];
+    if (!realpath(TMP "/drv", abs_dir)) snprintf(abs_dir, sizeof(abs_dir), "%s", TMP "/drv");
+    size_t want = PATH_MAX - 60 - strlen(abs_dir) - 1, n = 0;
+    while (n < want) {
+        size_t part = want - n > 201 ? 200 : want - n;
+        if (n) rel[n++] = '/', part = part > 1 ? part - 1 : 1;
+        memset(rel + n, 'c', part);
+        n += part;
+    }
+    rel[n] = '\0';
+    snprintf(cfg, sizeof(cfg), "{\"sources\": [\"ui\"], \"database\": \":memory:\", \"cache\": \"%s\"}", rel);
+    put(TMP "/drv/lyn.json", cfg);
+    errs = NULL;
+    a = lyn_app_load(TMP "/drv", &errs);
+    e = lyn_arr_get(errs, 0);
+    CHECK(!a && errs && strstr(lyn_obj_get_str(e, "message", ""), "too long"), "a cache path of %zu characters: too long: %.300s", strlen(rel), errs ? lyn_json_stringify(errs) : "");
+    if (a) lyn_app_free(a);
+    lyn_free(errs);
+    rm_rf(TMP "/drv");
+}
+
+/* Helpers the guards use, on their own */
+static void test_units(void) {
+    printf("[23] the guards' helpers\n");
+    static const struct { const char *origin, *host; bool mismatch; } O[] = {
+        {NULL, "127.0.0.1:8080", false},
+        {"", "127.0.0.1:8080", false},
+        {"null", "127.0.0.1:8080", false},
+        {"http://127.0.0.1:8080", "127.0.0.1:8080", false},
+        {"http://127.0.0.1:8080/x?y#z", "127.0.0.1:8080", false},
+        {"http://127.0.0.1:8081", "127.0.0.1:8080", true},
+        {"HTTP://LOCALHOST:8080", "localhost:8080", false},
+        {"https://example.com", "example.com", false},
+        {"http://example.com", "example.com:80", false},
+        {"https://example.com", "example.com:80", true},
+        {"https://example.com:443", "example.com", false},
+        {"http://evil.example", "example.com", true},
+        {"http://example.com.evil.example", "example.com", true},
+        {"ftp://example.com", "example.com", true},
+        {"javascript://example.com", "example.com", true},
+        {"example.com", "example.com", true},
+        {"http://", "example.com", true},
+        {"http://[::1]:8080", "[::1]:8080", false},
+        {"http://[::1]:8080", "[::1]:9090", true},
+        {"http://[::1]", "[::1]", false},
+        {"http://127.0.0.1:8080", NULL, true},
+        {"http://127.0.0.1:8080", "", true},
+    };
+    for (size_t i = 0; i < sizeof(O) / sizeof(O[0]); i++) {
+        LynVal *req = lyn_obj(), *h = lyn_obj();
+        if (O[i].origin) lyn_obj_set_str(h, "Origin", O[i].origin);
+        if (O[i].host) lyn_obj_set_str(h, "Host", O[i].host);
+        lyn_obj_set(req, "headers", h);
+        CHECK(lyn_origin_mismatch(req) == O[i].mismatch, "Origin %s, Host %s: %s", O[i].origin ? O[i].origin : "(none)", O[i].host ? O[i].host : "(none)",
+              O[i].mismatch ? "refused" : "fine");
+        lyn_free(req);
+    }
+    char longo[600] = "http://";
+    memset(longo + 7, 'a', 400);
+    longo[407] = '\0';
+    LynVal *req = lyn_obj(), *h = lyn_obj();
+    lyn_obj_set_str(h, "Origin", longo);
+    lyn_obj_set_str(h, "Host", "aaaa");
+    lyn_obj_set(req, "headers", h);
+    CHECK(lyn_origin_mismatch(req), "an Origin of 400 letters: refused");
+    lyn_free(req);
+    /* JSON inside a <script>: no way out of the string or the element */
+    LynVal *v = lyn_obj();
+    lyn_obj_set_str(v, "n", "a \"q\" \\ </script><!-- \xe2\x80\xa8");
+    lyn_obj_set_str(v, "k\"<", "x");
+    char *js = lyn_script_json(v);
+    CHECK(!strstr(js, "</") && !strstr(js, "<!--") && !strstr(js, "\\\"") && strstr(js, "\\u0022q\\u0022"), "script JSON: %s", js);
+    LynVal *back = lyn_json_parse(js, NULL, 0);
+    CHECK(back && strcmp(lyn_obj_get_str(back, "n", ""), lyn_obj_get_str(v, "n", "-")) == 0 && strcmp(lyn_obj_get_str(back, "k\"<", ""), "x") == 0, "and it reads back the same");
+    lyn_free(back);
+    free(js);
+    lyn_free(v);
+    /* the real fetcher: curl, https only; no answer is 0 */
+    lyn_remote_set_fetcher(NULL);
+    LynFetcher curl = lyn_remote_fetcher();
+    static const char *const NOWHERE[] = {"http://127.0.0.1:1/", "file:///etc/passwd", "https://127.0.0.1:1/", NULL};
+    for (int i = 0; NOWHERE[i]; i++) {
+        LynBuf b;
+        lynbuf_init(&b);
+        int code = curl(NOWHERE[i], &b);
+        CHECK(code == 0 && (!b.data || !strstr(b.data, "root:")), "curl %s: no answer (%d)", NOWHERE[i], code);
+        lynbuf_free(&b);
+    }
+    lyn_remote_set_fetcher(fake_fetch);
+    CHECK(lyn_remote_fetcher() == fake_fetch, "the fetcher can be replaced (tests)");
+    /* the Admin Docs: nine sections */
+    LynVal *docs = lyn_port_admin_docs();
+    CHECK(lyn_arr_len(lyn_obj_get(docs, "sections")) == 9, "Admin Docs: 9 sections");
+    lyn_free(docs);
+}
+
 /* A port that is taken, and a "port" in lyn.json that isn't one: lyncb serve says so and stops */
 static void test_ports(void) {
     printf("[21] ports\n");
@@ -2553,6 +3026,9 @@ int main(void) {
     test_scaffold();
     test_broken_config();
     test_ports();
+    test_small_apps();
+    test_units();
+    test_project_odds();
     LynApp *app = load_fixture(TMP "/app");
     test_shared_pages(app);
     test_studio_guards(app);
