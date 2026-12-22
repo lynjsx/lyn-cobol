@@ -1691,9 +1691,14 @@ static void test_demos(LynApp *app) {
     r = demo_of(app, "demo/Orphan.lyncb");
     CHECK(r.status == 200 && strstr(r.body, "left a program behind"), "a demo that starts a program and leaves it: drawn: %.200s", r.body);
     done(&r);
-    struct timespec pause = {0, 300000000L};
-    nanosleep(&pause, NULL);
-    CHECK(system("pgrep -f 'sleep 97' >/dev/null 2>&1") != 0, "and what it started is stopped with it (its process group)");
+    /* "slee[p] 97": the shell that runs pgrep has the pattern in its own arguments, which "sleep 97" would match (Linux) */
+    struct timespec pause = {0, 100000000L};
+    bool left = true;
+    for (int i = 0; i < 50 && left; i++) {
+        nanosleep(&pause, NULL);
+        left = system("pgrep -f 'slee[p] 97' >/dev/null 2>&1") == 0;
+    }
+    CHECK(!left, "and what it started is stopped with it (its process group)");
     /* the server's own state is untouched: the app still answers */
     CHECK(status_of(app, "GET", "/_lyn/studio/api/overview", NULL, NULL, NULL) == 200, "the app goes on after all of these");
     /* one run of a demo at a time: two at once both get the page (the second waits, then finds it compiled) */
