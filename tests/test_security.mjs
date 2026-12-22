@@ -173,7 +173,7 @@ try {
   // S3 and S8, development
   const admin = (url, headers = {}, more = {}) => ask(s, url, { headers, ...more });
   same((await admin('/_lyn/admin')).status, 200, 'S3: in development the console is open to this computer');
-  const strangers = [['a foreign Host', { Host: 'evil.example' }], ['a Host that only begins right', { Host: '127.0.0.1.evil.example' }], ...CROSS, ['through a proxy', { 'X-Forwarded-For': '127.0.0.1' }]];
+  const strangers = [['a foreign Host', { Host: 'evil.example' }], ['a Host that only begins right', { Host: '127.0.0.1.evil.example' }], ...CROSS, ['through a tunnel', { 'X-Forwarded-For': '203.0.113.7' }]];
   for (const url of ['/_lyn/admin', '/_lyn/admin/api/export.csv?table=users', '/_lyn/admin/api/schema', '/_lyn/admin/api/rbac', '/_lyn/studio', '/_lyn/studio/api/db?table=users', '/_lyn/studio/api/overview', '/_lyn/hmr'])
     for (const [what, h] of strangers) same((await admin(url, h)).status, 403, `S3: ${url} with ${what}`);
   for (const [what, h] of strangers) {

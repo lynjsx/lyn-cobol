@@ -4,6 +4,7 @@
 
 #include "lyn_crypto.h"
 #include "lyn_runtime_files.h"
+#include "lyn_visitor.h"
 
 #include <ctype.h>
 #include <limits.h>
@@ -87,25 +88,6 @@ const char *lyn_http_header(const LynVal *headers, const char *name) {
     return NULL;
 }
 
-static bool is_loopback_ip(const char *ip) {
-    if (!ip) return false;
-    return strncmp(ip, "127.", 4) == 0 || strcmp(ip, "::1") == 0 || strcmp(ip, "::ffff:127.0.0.1") == 0;
-}
-
-/* "localhost:8080", "127.0.0.1", "[::1]:8080" */
-static bool host_is_local(const char *host) {
-    char h[64];
-    size_t n = 0;
-    if (!host) return false;
-    if (host[0] == '[') return strncmp(host, "[::1]", 5) == 0 && (host[5] == '\0' || host[5] == ':');
-    for (; host[n] && host[n] != ':'; n++) {
-        if (n + 1 >= sizeof(h)) return false;
-        h[n] = (char)tolower((unsigned char)host[n]);
-    }
-    h[n] = '\0';
-    return strcmp(h, "localhost") == 0 || strcmp(h, "127.0.0.1") == 0;
-}
-
 /* True when the browser says the request comes from another site, or the Origin is not the host that
  * was asked. A request with neither header is no browser's: cross-site forgery needs a browser. */
 bool lyn_http_is_cross_site(const LynVal *req) {
@@ -121,20 +103,17 @@ bool lyn_http_is_cross_site(const LynVal *req) {
 }
 
 /* Development tools (Studio, reload, the open console): never in production, only for a browser on
- * this computer that asked for this computer by name, and not on another site's behalf. */
-bool lyn_http_dev_allowed(const LynApp *app, const LynVal *req, const char **why) {
-    const char *dummy;
-    if (!why) why = &dummy;
-    LynVal *hdrs = lyn_obj_get(req, "headers");
-    if (!app || lyn_env_is_prod(&app->env)) { *why = "off in production"; return false; }
-    if (!is_loopback_ip(lyn_obj_get_str(req, "peer", lyn_obj_get_str(req, "ip", ""))) ||
-        !is_loopback_ip(lyn_obj_get_str(req, "ip", ""))) { *why = "only for this computer"; return false; }
-    if (lyn_http_header(hdrs, "X-Forwarded-For") || lyn_http_header(hdrs, "X_Forwarded_For") ||
-        lyn_http_header(hdrs, "Forwarded") || lyn_http_header(hdrs, "X-Real-IP") ||
-        lyn_http_header(hdrs, "X-Forwarded-Host") || lyn_http_header(hdrs, "Via")) { *why = "not through a proxy"; return false; }
-    if (!host_is_local(lyn_http_header(hdrs, "Host"))) { *why = "only as localhost"; return false; }
-    if (lyn_http_is_cross_site(req)) { *why = "not from another site"; return false; }
-    return true;
+ * this computer (lyn_visitor.c) that asked for this computer by name, and not on another site's behalf. */
+bool lyn_http_dev_allowed(const LynApp *app, const LynVal *req, char *why, size_t cap) {
+    char header[200] = "";
+    const char *no = !app || lyn_env_is_prod(&app->env) ? "off in production"
+                   : lyn_remote_header(req, header, sizeof(header)) ? "not through a proxy or tunnel"
+                   : !lyn_local_visitor(req) ? "only for this computer"
+                   : !lyn_is_local_host(lyn_http_header(lyn_obj_get(req, "headers"), "Host")) ? "only as localhost"
+                   : lyn_http_is_cross_site(req) ? "not from another site" : NULL;
+    if (no && why && *header) snprintf(why, cap, "%s (%s): open it at localhost, on the port that lyncb serve shows", no, header);
+    else if (no && why) snprintf(why, cap, "%s", no);
+    return !no;
 }
 
 /* =========================================================================
@@ -790,8 +769,8 @@ void lyn_http_handle(LynApp *app, LynVal *req, LynHttpResponse *resp) {
         goto done;
     }
     if (strcmp(path, "/_lyn/hmr") == 0) {
-        const char *why = "";
-        if (!lyn_http_dev_allowed(app, req, &why)) { json_error(resp, 403, why); goto done; }
+        char why[320];
+        if (!lyn_http_dev_allowed(app, req, why, sizeof(why))) { json_error(resp, 403, why); goto done; }
         lyn_obj_set_str(resp->headers, "Cache-Control", "no-store");
         resp->stream = LYN_STREAM_HMR;
         goto done;
@@ -818,7 +797,7 @@ void lyn_http_handle(LynApp *app, LynVal *req, LynHttpResponse *resp) {
     {
         LynReqCtx rc;
         lyn_req_init(&rc, app, req);
-        rc.dev = reads && lyn_http_dev_allowed(app, req, NULL);
+        rc.dev = reads && lyn_http_dev_allowed(app, req, NULL, 0);
         handle_app_request(&rc, resp);
         if (app->db && lyn_db_end_request(app->db))
             fprintf(stderr, "[lyn] %s %s left a transaction open: rolled back\n", method, path);

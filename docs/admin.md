@@ -29,7 +29,7 @@
 
 Accounts with the role `admin` or `superadmin` or the permission `admin.access`, and requests with the header
 `X-Lyn-Admin-Token` when `LYN_ADMIN_TOKEN` has 32 characters or more. **In development also every browser on this
-computer**, without signing in.
+computer**, without signing in. Visitors who come [through a tunnel or proxy](security.md#in-development) have to sign in.
 
 An account for the console alone, also for an app without users:
 

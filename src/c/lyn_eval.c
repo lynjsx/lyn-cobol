@@ -3,8 +3,10 @@
 #include "lyn_cobol_rt.h"
 #include "lyn_crypto.h"
 #include "lyn_cobol_abi.h"
+#include "lyn_http.h"
 #include "lyn_markup.h"
 #include "lyn_runtime_files.h"
+#include "lyn_visitor.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -16,6 +18,7 @@
  * ========================================================================= */
 
 static void refresh_user(LynReqCtx *rc);
+static bool session_counts(LynReqCtx *rc, const LynVal *user);
 
 void lyn_req_init(LynReqCtx *rc, LynApp *app, LynVal *req_obj) {
     memset(rc, 0, sizeof(*rc));
@@ -37,7 +40,7 @@ void lyn_req_init(LynReqCtx *rc, LynApp *app, LynVal *req_obj) {
         if (cval && *cval) lyn_session_load(&rc->session, cval);
     }
     LynVal *su = lyn_session_get(&rc->session, "_user");
-    if (su && su->type == LYN_OBJ) {
+    if (su && su->type == LYN_OBJ && session_counts(rc, su)) {
         rc->user = lyn_clone(su);
         refresh_user(rc);
     }
@@ -63,10 +66,11 @@ static LynVal *user_row(LynReqCtx *rc, const LynVal *id) {
     return row;
 }
 
-static bool has_user_table(const LynReqCtx *rc) {
-    LynVal *cfg = rc->app && rc->app->config ? lyn_obj_get(rc->app->config, "auth") : NULL;
+static bool app_has_users(const LynApp *app) {
+    LynVal *cfg = app && app->config ? lyn_obj_get(app->config, "auth") : NULL;
     return *lyn_obj_get_str(cfg, "table", "") != '\0';
 }
+static bool has_user_table(const LynReqCtx *rc) { return app_has_users(rc->app); }
 
 static void password_mark(const LynVal *row, char out[17]) {
     out[0] = '\0';
@@ -112,6 +116,7 @@ bool lyn_req_login(LynReqCtx *rc, const LynVal *user) {
         lyn_session_set(&rc->session, "_pwm", lyn_str(mark));
         lyn_free(row);
     }
+    lyn_session_set(&rc->session, "_quick", lyn_bool(false));
     lyn_session_set(&rc->session, "_user", lyn_clone(u));
     lyn_free(rc->user);
     rc->user = u;
@@ -121,9 +126,41 @@ bool lyn_req_login(LynReqCtx *rc, const LynVal *user) {
 void lyn_req_logout(LynReqCtx *rc) {
     lyn_session_del(&rc->session, "_user");
     lyn_session_del(&rc->session, "_pwm");
+    lyn_session_del(&rc->session, "_quick");
     lyn_session_regenerate(&rc->session);
     lyn_free(rc->user);
     rc->user = NULL;
+}
+
+/* ---------------- The quick sign-in of the Admin Console ---------------- */
+
+static const char QUICK_ID[] = "admin", QUICK_NAME[] = "Dev Admin";
+
+bool lyn_quick_possible(const LynApp *app) {
+    return app && !lyn_env_is_prod(&app->env) && !app_has_users(app) &&
+           !*lyn_env_get(&app->env, "LYN_ADMIN_PASSWORD", "") && !*lyn_env_get(&app->env, "LYN_ADMIN_TOKEN", "");
+}
+
+bool lyn_req_login_quick(LynReqCtx *rc) {
+    LynVal *u = lyn_obj();
+    lyn_obj_set_str(u, "id", QUICK_ID);
+    lyn_obj_set_str(u, "name", QUICK_NAME);
+    lyn_obj_set_str(u, "role", "admin");
+    bool in = lyn_quick_possible(rc->app) && lyn_req_login(rc, u);
+    lyn_free(u);
+    if (in) lyn_session_set(&rc->session, "_quick", lyn_bool(true));
+    return in;
+}
+
+/* A session with a password behind it counts everywhere. One of the quick sign-in counts at this computer, and ends
+ * when there is no quick sign-in any more. Sessions of 0.2.0 and earlier don't say which they are, and a tunnel's
+ * visitor could have made one: those with the quick sign-in's account end too. */
+static bool session_counts(LynReqCtx *rc, const LynVal *user) {
+    const LynVal *quick = lyn_session_get(&rc->session, "_quick");
+    bool old = !quick && strcmp(lyn_obj_get_str(user, "id", ""), QUICK_ID) == 0 && strcmp(lyn_obj_get_str(user, "name", ""), QUICK_NAME) == 0;
+    if (!old && !lyn_is_truthy(quick)) return true;
+    if (old || !lyn_quick_possible(rc->app)) { lyn_req_logout(rc); return false; }
+    return lyn_local_visitor(rc->req) && lyn_is_local_host(lyn_http_header(lyn_obj_get(rc->req, "headers"), "Host"));
 }
 
 /* ---------------- Guards ----------------

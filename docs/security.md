@@ -61,6 +61,33 @@ end after 12 hours without a visit, or after 7 days.
 Use `LYN-AUTH-HASH` and `LYN-AUTH-VERIFY` for passwords (600,000 rounds of PBKDF2), and `LYN-AUTH-DUMMY-VERIFY` when the
 account doesn't exist, so that both take as long.
 
+## In development
+
+Studio, reloading, and the Admin Console without signing in answer only a browser on this computer, at `localhost`, a
+name that ends in `.localhost`, or `127.0.0.1`. A tunnel or proxy on this computer connects from here for people
+anywhere, so Lyn reads the headers that say for whom: `X-Forwarded-For`, `X-Real-IP`, `CF-Connecting-IP`,
+`True-Client-IP`, `X-Client-IP`, `X-Cluster-Client-IP`, `Fly-Client-IP`, `Forwarded` and `X-Forwarded-Host`. One that
+names another computer closes them, and so does any `Via`. `TRUSTED_PROXIES` changes nothing about that.
+
+**Lyn can't detect what passes on no address**, and takes its visitors for you:
+
+- **Raw TCP forwards:** `ssh -R`, `ngrok tcp`.
+- **Proxies that aren't set to pass the address on**, such as nginx with only `proxy_pass`.
+
+Never put one of these in front of a development server that others can reach. A proxy on this computer has to send:
+
+```nginx
+proxy_set_header Host $http_host;
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+```
+
+Apache sends `X-Forwarded-For` by itself, and needs `ProxyPreserveHost On`. With an HTTP tunnel such as ngrok or
+cloudflared others see the app but none of these tools. To show them the Admin Console, set `LYN_ADMIN_PASSWORD`.
+
+`POST /_lyn/admin/api/dev-login` with the header `X-Lyn-Admin: 1` signs you in as an administrator without a password,
+while the app has no `auth.table`, no `LYN_ADMIN_PASSWORD` and no `LYN_ADMIN_TOKEN`. The session works only on this
+computer, and ends when one of them is set.
+
 ## In production
 
 ```ini

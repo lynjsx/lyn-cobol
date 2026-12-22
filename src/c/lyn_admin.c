@@ -45,7 +45,7 @@ static bool admin_authorized(LynApp *app, LynReqCtx *rc) {
     const char *tok = lyn_env_get(&app->env, "LYN_ADMIN_TOKEN", "");
     const char *got = lyn_http_header(lyn_obj_get(rc->req, "headers"), "X-Lyn-Admin-Token");
     if (got && strlen(tok) >= 32 && lyn_ct_equal(got, strlen(got), tok, strlen(tok))) return true;
-    return lyn_http_dev_allowed(app, rc->req, NULL);
+    return lyn_http_dev_allowed(app, rc->req, NULL, 0);
 }
 
 static bool require_admin_hdr(LynReqCtx *rc, LynHttpResponse *resp) {
@@ -166,21 +166,15 @@ bool lyn_admin_handle(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
 
     /* Dev-only quick login (blocked in prod) */
     if (strcmp(path, "/_lyn/admin/api/dev-login") == 0 && strcmp(method, "POST") == 0) {
-        if (!lyn_http_dev_allowed(app, rc->req, NULL)) {
-            LynVal *e = lyn_obj(); lyn_obj_set_str(e, "error", "Quick sign-in is for development, on this computer");
-            lyn_http_resp_set_json(resp, 403, e); lyn_free(e); return true;
+        char why[320], msg[400];
+        if (!lyn_http_dev_allowed(app, rc->req, why, sizeof(why))) {
+            snprintf(msg, sizeof(msg), "Quick sign-in is for development, on this computer: %s", why);
+            answer(resp, 403, msg);
+            return true;
         }
         if (!require_admin_hdr(rc, resp)) return true;
-        /* Only for an app without accounts of its own: with a users table, sign in as one of them */
-        LynVal *u = lyn_obj();
-        lyn_obj_set_str(u, "id", "admin");
-        lyn_obj_set_str(u, "name", "Dev Admin");
-        lyn_obj_set_str(u, "role", "admin");
-        bool in = lyn_req_login(rc, u);
-        lyn_free(u);
-        LynVal *ok = lyn_obj(); lyn_obj_set_bool(ok, "ok", in);
-        if (!in) lyn_obj_set_str(ok, "error", "This app has its own accounts: sign in with one of them");
-        lyn_http_resp_set_json(resp, in ? 200 : 409, ok); lyn_free(ok);
+        bool in = lyn_req_login_quick(rc);
+        answer(resp, in ? 200 : 409, in ? NULL : "Quick sign-in is only there while the app has no accounts, no LYN_ADMIN_PASSWORD and no LYN_ADMIN_TOKEN: sign in with those");
         return true;
     }
 
@@ -202,9 +196,10 @@ bool lyn_admin_handle(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
             free(html);
             return true;
         }
-        LynVal *e = lyn_obj(); lyn_obj_set_bool(e, "ok", false);
-        lyn_obj_set_str(e, "error", "Admin Console access denied");
-        lyn_http_resp_set_json(resp, 403, e); lyn_free(e);
+        char why[320], msg[440];
+        lyn_http_dev_allowed(app, rc->req, why, sizeof(why));
+        snprintf(msg, sizeof(msg), "Admin Console access denied. It opens without signing in only in development, on this computer: %s", why);
+        answer(resp, 403, !app || lyn_env_is_prod(&app->env) ? "Admin Console access denied" : msg);
         return true;
     }
 
