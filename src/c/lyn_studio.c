@@ -11,8 +11,8 @@
 #include <string.h>
 
 bool lyn_studio_handle(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
-    const char *reason = "";
-    if (!lyn_http_dev_allowed(app, rc->req, &reason)) {
+    char reason[320];
+    if (!lyn_http_dev_allowed(app, rc->req, reason, sizeof(reason))) {
         LynVal *e = lyn_obj(); lyn_obj_set_bool(e, "ok", false); lyn_obj_set_str(e, "error", reason);
         lyn_http_resp_set_json(resp, 403, e); lyn_free(e);
         return true;

@@ -46,7 +46,7 @@ const running = new Set();
 process.on('exit', () => running.forEach(p => p.kill()));
 
 export async function serve(dir, port, options = {}) {
-  const p = spawn(options.bin || LYNCB, ['serve', dir, '--port', String(port)], { cwd: options.cwd || ROOT, env: { ...process.env, ...options.env } });
+  const p = spawn(options.bin || LYNCB, ['serve', dir, '--port', String(port), ...(options.args || [])], { cwd: options.cwd || ROOT, env: { ...process.env, ...options.env } });
   running.add(p);
   const s = { port, base: `http://127.0.0.1:${port}`, log: '', process: p, ended: null };
   p.stdout.on('data', d => s.log += d);

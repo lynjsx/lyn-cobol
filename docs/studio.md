@@ -12,8 +12,9 @@ The rest is JSON:
 | `/_lyn/studio/api/queue` | jobs |
 | `/_lyn/studio/api/profiler` | the last 100 requests, and queries |
 
-It is for development, for a browser on this computer that asks for `localhost` or `127.0.0.1`. It is off in
-production, behind a proxy, and for requests from another site.
+It is for development, and only for you: a browser on this computer that asks for `localhost`, a name that ends in
+`.localhost`, or `127.0.0.1`. It is off in production, for requests from another site, and for visitors who come
+[through a tunnel or proxy](security.md#in-development).
 
 ## Components: the component graph
 

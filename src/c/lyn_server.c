@@ -520,6 +520,11 @@ static void *connection_thread(void *arg) {
     return NULL;
 }
 
+/* accept() may give no address for a connection that is over already (len 0): what is in *from then says nothing */
+bool lyn_server_peer(const struct sockaddr_in *from, socklen_t len, char *out, size_t cap) {
+    return len >= sizeof(*from) && from->sin_family == AF_INET && inet_ntop(AF_INET, &from->sin_addr, out, (socklen_t)cap) != NULL;
+}
+
 static void *accept_loop(void *arg) {
     LynServer *srv = (LynServer *)arg;
     pthread_attr_t at;
@@ -537,6 +542,8 @@ static void *accept_loop(void *arg) {
             if (errno == EMFILE || errno == ENFILE) nap_ms(50);
             continue;
         }
+        char from[INET_ADDRSTRLEN];
+        if (!lyn_server_peer(&cli, clen, from, sizeof(from))) { close(fd); continue; }
         fcntl(fd, F_SETFD, FD_CLOEXEC);
         fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
         if (atomic_fetch_add(&srv->connections, 1) >= MAX_CONNECTIONS) {
@@ -552,7 +559,7 @@ static void *accept_loop(void *arg) {
         if (c) {
             c->srv = srv;
             c->fd = fd;
-            inet_ntop(AF_INET, &cli.sin_addr, c->remote_ip, sizeof(c->remote_ip));
+            snprintf(c->remote_ip, sizeof(c->remote_ip), "%s", from);
         }
         if (!c || pthread_create(&th, &at, connection_thread, c) != 0) {
             close(fd);
