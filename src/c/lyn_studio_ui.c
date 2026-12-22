@@ -495,11 +495,13 @@ static char *crud_source(const char *comp, const char *table, const CrudField *f
     lynbuf_puts(&b, auth ? "*> @Auth\n" : "*> @Public\n");
     lynbuf_appendf(&b, "*> @Params(id: int)\n       IDENTIFICATION DIVISION.\n       PROGRAM-ID. %s-DELETE.\n\n"
                        "       DATA DIVISION.\n       WORKING-STORAGE SECTION.\n"
-                       "       01 WS-ID              BINARY-DOUBLE VALUE 0.\n"
+                       "       01 WS-ID              BINARY-LONG   VALUE 0.\n"
+                       "       01 WS-ROW-ID          BINARY-DOUBLE VALUE 0.\n"
                        "       01 WS-VALUES          PIC X(64)    VALUE \"[]\".\n\n"
                        "       PROCEDURE DIVISION.\n"
                        "           CALL \"LYN-RPC-ARG-INT\" USING 1 WS-ID\n"
-                       "           CALL \"LYN-JSON-ADD-INT\" USING WS-VALUES WS-ID\n"
+                       "           MOVE WS-ID TO WS-ROW-ID\n"
+                       "           CALL \"LYN-JSON-ADD-INT\" USING WS-VALUES WS-ROW-ID\n"
                        "           CALL \"LYN-DB-EXEC\" USING \"DELETE FROM %s WHERE id = ?\" WS-VALUES\n"
                        "           CALL \"LYN-RPC-RETURN-TEXT\" USING \"Deleted\"\n"
                        "           GOBACK.\n       END PROGRAM %s-DELETE.\n", up, table, up);
