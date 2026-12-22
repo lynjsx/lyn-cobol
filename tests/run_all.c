@@ -46,6 +46,7 @@ static LynVal *mk_req(const char *method, const char *path, const char *qs, cons
     lyn_obj_set(req, "cookies", lyn_parse_cookies(cookie_hdr ? cookie_hdr : ""));
     lyn_obj_set_str(req, "raw_body", body ? body : "");
     lyn_obj_set_str(req, "ip", ip ? ip : "127.0.0.1");
+    lyn_obj_set_str(req, "peer", ip ? ip : "127.0.0.1"); /* the address that connected: the server sets both */
     if (ctype && strstr(ctype, "application/json") && body && *body) {
         LynVal *jb = lyn_json_parse(body, NULL, 0);
         lyn_obj_set(req, "body", jb ? jb : lyn_obj());

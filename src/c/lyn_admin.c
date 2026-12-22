@@ -14,6 +14,7 @@
 #include "lyn_cobol_abi.h"
 #include "lyn_crypto.h"
 #include "lyn_devtools.h"
+#include "lyn_batteries.h"
 
 #include <ctype.h>
 #include <limits.h>
@@ -1448,6 +1449,33 @@ static void api_rbac_inspect(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) 
     free(check);
 }
 
+/* A table as CSV, for scripts (the page makes its CSV itself): up to 5,000 rows, without passwords, tokens and other
+ * secrets; a cell that a spreadsheet would take for a formula starts with ' */
+static void api_export_csv(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
+    if (!is_method(rc, "GET")) { not_allowed(resp, "GET"); return; }
+    if (!app->db) { fail(resp, 400, "Database is not connected"); return; }
+    const char *t = lyn_obj_get_str(lyn_obj_get(rc->req, "query"), "table", "");
+    bool valid = *t && strlen(t) <= 64 && strcmp(t, "lyn_sessions") != 0;
+    for (const char *p = t; *p && valid; p++) valid = isalnum((unsigned char)*p) || *p == '_';
+    if (!valid) { fail(resp, 400, "Invalid table"); return; }
+    LynVal *p = lyn_arr();
+    lyn_arr_push(p, lyn_str(t));
+    LynVal *there = lyn_db_query_one(app->db, "SELECT 1 AS x FROM sqlite_master WHERE type IN ('table', 'view') AND name = ?", p);
+    lyn_free(p);
+    bool known = there != NULL;
+    lyn_free(there);
+    if (!known) { fail(resp, 404, "Unknown table"); return; }
+    char sql[128];
+    snprintf(sql, sizeof(sql), "SELECT * FROM \"%s\" LIMIT 5000", t);
+    LynVal *rows = lyn_db_query(app->db, sql, NULL);
+    lyn_db_drop_secrets(rows);
+    char *csv = lyn_csv_from_rows(rows);
+    lyn_free(rows);
+    lyn_obj_set_str(resp->headers, "Content-Disposition", "attachment; filename=\"export.csv\"");
+    lyn_http_resp_set_body(resp, 200, "text/csv; charset=utf-8", csv, strlen(csv));
+    free(csv);
+}
+
 static void api(LynApp *app, LynReqCtx *rc, const char *action, LynHttpResponse *resp) {
     if ((strcmp(action, "rbac") == 0 || strncmp(action, "rbac/", 5) == 0) && !may_use_rbac(app, rc)) {
         fail(resp, 403, "Access Control is for administrators and accounts with the 'admin.rbac' permission.");
@@ -1461,7 +1489,8 @@ static void api(LynApp *app, LynReqCtx *rc, const char *action, LynHttpResponse 
         lyn_obj_set(o, "sections", lyn_clone(lyn_obj_get(d, "sections")));
         lyn_free(d);
         reply(resp, 200, o);
-    } else if (strcmp(action, "invoke") == 0) api_invoke(app, rc, resp);
+    } else if (strcmp(action, "export.csv") == 0) api_export_csv(app, rc, resp);
+    else if (strcmp(action, "invoke") == 0) api_invoke(app, rc, resp);
     else if (strcmp(action, "rbac") == 0) api_rbac(app, rc, resp);
     else if (strcmp(action, "rbac/permissions") == 0) api_rbac_permissions(app, rc, resp);
     else if (strcmp(action, "rbac/roles") == 0) api_rbac_roles(app, rc, resp);

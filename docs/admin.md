@@ -190,7 +190,11 @@ LYN_ADMIN_HOSTS=admin.example.com
 
 ```bash
 curl -H 'X-Lyn-Admin: 1' -H "X-Lyn-Admin-Token: $LYN_ADMIN_TOKEN" https://admin.example.com/_lyn/admin/api/schema
+curl -H 'X-Lyn-Admin: 1' -H "X-Lyn-Admin-Token: $LYN_ADMIN_TOKEN" 'https://admin.example.com/_lyn/admin/api/export.csv?table=members'
 ```
+
+`api/export.csv` gives up to 5,000 rows of a table, without the columns of passwords, tokens and other secrets; a cell
+a spreadsheet would read as a formula (`=`, `+`, `-`, `@`) starts with `'`.
 
 - Ten tries to sign in a minute from one address, and 20 in five minutes at one account from addresses that haven't
   signed in to it in the last 30 days. Then 429.

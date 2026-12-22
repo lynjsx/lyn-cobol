@@ -27,6 +27,7 @@ page sends.
 - **Impersonation**: up to 50 accounts of the users table (`auth.table`, else `users`). Picking one signs you in as
   it; **Stop impersonating** signs you in as you were.
 - **Rows**: 25 a page, without the columns of passwords, tokens and other secrets. `lyn_sessions` isn't shown.
+  For scripts, `/_lyn/studio/api/db?table=users` still gives the tables and the first 100 rows of one, the same way.
 - **SQL**: one statement that only reads runs read-only, and shows its first 200 rows. Anything else runs only with
   **Allow write queries** ticked.
 - **Migrations**: the `.sql` files of `database/migrations` (lyn.json's `migrations`), in file-name order. **Run** does

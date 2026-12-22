@@ -596,6 +596,25 @@ static void api_db_rows(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
     reply(resp, 200, o);
 }
 
+/* The older api/db?table=: the tables, and the first 100 rows of one (as before Studio's shared page; for scripts) */
+static void api_db_first_rows(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
+    if (!app->db) { fail(resp, 400, "Database is not connected"); return; }
+    const char *t = lyn_obj_get_str(lyn_obj_get(rc->req, "query"), "table", "");
+    LynVal *o = lyn_obj();
+    lyn_obj_set(o, "tables", lyn_db_tables(app->db));
+    if (*t) {
+        if (!good_table(app, t) || strcmp(t, "lyn_sessions") == 0) { lyn_free(o); fail(resp, 404, "Unknown table"); return; }
+        char *qt = ident(t), sql[300];
+        snprintf(sql, sizeof(sql), "SELECT * FROM %s LIMIT 100", qt);
+        free(qt);
+        LynVal *rows = lyn_db_query(app->db, sql, NULL);
+        lyn_db_drop_secrets(rows);
+        lyn_obj_set(o, "columns", columns_of(app, t));
+        lyn_obj_set(o, "rows", rows);
+    }
+    reply(resp, 200, o);
+}
+
 static void api_db_query(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
     if (!app->db) { fail(resp, 400, "Database is not connected"); return; }
     const LynVal *b = body_of(rc);
@@ -908,6 +927,7 @@ bool lyn_studio_handle(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
             else { LynVal *o = lyn_obj(); lyn_obj_set_str(o, "key", key); lyn_obj_set(o, "value", lyn_clone(v)); reply(resp, 200, o); }
         }
     }
+    else if (IS("db")) api_db_first_rows(app, rc, resp);
     else if (IS("db/tables")) api_db_tables(app, resp);
     else if (IS("db/rows")) api_db_rows(app, rc, resp);
     else if (IS("db/query")) { if (mutation(rc, resp)) api_db_query(app, rc, resp); }

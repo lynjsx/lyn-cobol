@@ -1031,6 +1031,19 @@ static void test_studio_db(LynApp *app) {
           "users without password hashes and tokens");
     done(&r);
     CHECK(status_of(app, "GET", "/_lyn/studio/api/db/rows?table=lyn_sessions", NULL, NULL, NULL) == 403, "lyn_sessions isn't shown");
+    /* the older api/db (before the shared page), kept for scripts */
+    r = go(app, "GET", "/_lyn/studio/api/db?table=users", NULL, NULL, NULL);
+    CHECK(r.status == 200 && lyn_arr_len(lyn_obj_get(r.json, "rows")) == 3 && lyn_arr_len(lyn_obj_get(r.json, "tables")) >= 5 && lyn_obj_get(r.json, "columns") &&
+          !strstr(r.body, "pbkdf2") && !strstr(r.body, "TOKEN-ANN"), "api/db?table=users: the first rows, without secrets: %.200s", r.body);
+    done(&r);
+    r = go(app, "GET", "/_lyn/studio/api/db?table=big", NULL, NULL, NULL);
+    CHECK(r.status == 200 && lyn_arr_len(lyn_obj_get(r.json, "rows")) == 100, "api/db: 100 rows at most");
+    done(&r);
+    r = go(app, "GET", "/_lyn/studio/api/db", NULL, NULL, NULL);
+    CHECK(r.status == 200 && lyn_obj_get(r.json, "tables") && !lyn_obj_has(r.json, "rows"), "api/db without a table: the tables");
+    done(&r);
+    CHECK(status_of(app, "GET", "/_lyn/studio/api/db?table=lyn_sessions", NULL, NULL, NULL) == 404 && status_of(app, "GET", "/_lyn/studio/api/db?table=nope", NULL, NULL, NULL) == 404 &&
+          status_of(app, "GET", "/_lyn/studio/api/db?table=teas%3BDROP", NULL, NULL, NULL) == 404, "api/db: lyn_sessions, unknown and odd tables: 404");
     static const char *const BADT[] = {"", "nope", "teas;DROP%20TABLE%20teas", "..%2Fteas", "we%20ird", "%22teas%22", "TEAS", NULL};
     for (int i = 0; BADT[i]; i++) {
         char url[200];
@@ -2421,8 +2434,35 @@ static void test_admin_invoke(LynApp *app, const char *cookie) {
     jobs_free(j, 2);
 }
 
+/* A table as CSV for scripts (the page makes its own): what main had, kept */
+static void test_admin_csv(LynApp *app, const char *cookie) {
+    lyn_db_exec_script(app->db, "CREATE TABLE IF NOT EXISTS cells (id INTEGER PRIMARY KEY, body TEXT); DELETE FROM cells;"
+                                "INSERT INTO cells (body) VALUES ('=HYPERLINK(1)'),('+cmd'),('-cmd'),('@SUM(1)'),('fine'),('a \"quoted\" one');");
+    R r = go(app, "GET", "/_lyn/admin/api/export.csv?table=cells", NULL, cookie, ADMIN);
+    CHECK(r.status == 200 && strstr(hdr(&r, "Content-Disposition"), "export.csv") &&
+          strstr(r.body, "'=HYPERLINK(1)") && strstr(r.body, "'+cmd") && strstr(r.body, "'-cmd") && strstr(r.body, "'@SUM(1)") && strstr(r.body, "\"a \"\"quoted\"\" one\""),
+          "export.csv: formulas made text, quotes doubled: %.300s", r.body);
+    done(&r);
+    r = go(app, "GET", "/_lyn/admin/api/export.csv?table=users", NULL, cookie, ADMIN);
+    CHECK(r.status == 200 && strstr(r.body, "Ann") && !strstr(r.body, "pbkdf2") && !strstr(r.body, "TOKEN-ANN") && !strstr(r.body, "password_hash"),
+          "export.csv of users: no hashes, no tokens");
+    done(&r);
+    static const char *const BAD[] = {"lyn_sessions", "users%22--", "", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", NULL};
+    for (int i = 0; BAD[i]; i++) {
+        char url[200];
+        snprintf(url, sizeof(url), "/_lyn/admin/api/export.csv?table=%s", BAD[i]);
+        CHECK(status_of(app, "GET", url, NULL, cookie, ADMIN) == 400, "no export of '%.20s': 400", BAD[i]);
+    }
+    CHECK(status_of(app, "GET", "/_lyn/admin/api/export.csv?table=nope", NULL, cookie, ADMIN) == 404, "export.csv of a table that isn't there: 404");
+    CHECK(status_of(app, "POST", "/_lyn/admin/api/export.csv?table=cells", "{}", cookie, ADMIN) == 405, "export.csv: GET only");
+    CHECK(status_of(app, "GET", "/_lyn/admin/api/export.csv?table=cells", NULL, NULL, ADMIN) == 401, "export.csv: not without signing in");
+    CHECK(status_of(app, "GET", "/_lyn/admin/api/export.csv?table=cells", NULL, cookie, NULL) == 403, "export.csv: not without X-Lyn-Admin");
+    lyn_db_exec_script(app->db, "DROP TABLE cells;");
+}
+
 static void test_admin_rbac(LynApp *app, const char *cookie) {
     printf("[18] Admin: Access Control and Docs\n");
+    test_admin_csv(app, cookie);
     R r = go(app, "GET", "/_lyn/admin/api/rbac", NULL, cookie, ADMIN);
     CHECK(r.status == 200 && lyn_obj_get_bool(r.json, "dbAvailable", false) && has_keys(r.json, "permissions,roles,groups,users"), "rbac: %.300s", r.body);
     const LynVal *perms = lyn_obj_get(r.json, "permissions"), *see = find_by(perms, "key", "reports.see");
