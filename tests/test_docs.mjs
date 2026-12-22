@@ -105,6 +105,9 @@ for (const section of guide.sections) {
   for (const [, frag] of section.html.matchAll(/<code>([^<]*)<\/code>/g)) fragment(frag, where);
 }
 check(samples >= 18, 'the guide\'s samples were found', samples);
+/* the hash in the guides is the one lyncb admin:hash prints, cut short */
+const printed = spawnSync(LYNCB, ['admin:hash'], { input: 'a long and secret passphrase\n', encoding: 'utf8' }).stdout.trim();
+for (const f of docs) for (const [, shown] of read(f).matchAll(/LYN_ADMIN_PASSWORD_HASH='([^']*)\.\.\.'/g)) check(printed.startsWith(`LYN_ADMIN_PASSWORD_HASH='${shown}`), `${f}: the hash ${shown}... is what lyncb admin:hash prints`, printed);
 /* what the guide counts: "All 10 settings", "12 keys + 2 old names" */
 const attributes = guide.sections.find(s => s.id === 'attributes').html;
 const tableAfter = (html, title) => html.slice(html.indexOf(title)).split('</table>')[0];
