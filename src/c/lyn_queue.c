@@ -372,6 +372,61 @@ LynVal *lyn_queue_list(LynQueue *q, int limit) {
     return out;
 }
 
+/* A job that failed for good ("dead") runs again: once more from the start. id 0: every one of them.
+ * The number that runs again. */
+int64_t lyn_queue_retry(LynQueue *q, int64_t job_id) {
+    if (!q) return 0;
+    int64_t n = 0, now = now_s();
+    pthread_mutex_lock(&q->mu);
+    if (q->db) {
+        LynVal *a = lyn_arr();
+        lyn_arr_push(a, lyn_int(now));
+        lyn_arr_push(a, lyn_int(now));
+        if (job_id > 0) lyn_arr_push(a, lyn_int(job_id));
+        n = lyn_db_exec(q->db, job_id > 0
+            ? "UPDATE lyn_jobs SET status='pending', attempts=0, last_error='', lease='', lease_until=0, available_at=?, updated_at=? WHERE status='dead' AND id=?"
+            : "UPDATE lyn_jobs SET status='pending', attempts=0, last_error='', lease='', lease_until=0, available_at=?, updated_at=? WHERE status='dead'", a);
+        lyn_free(a);
+    } else {
+        for (size_t i = 0; i < lyn_arr_len(q->mem_jobs); i++) {
+            LynVal *j = lyn_arr_get(q->mem_jobs, i);
+            if (strcmp(lyn_obj_get_str(j, "status", ""), "dead") != 0 || (job_id > 0 && lyn_obj_get_int(j, "id", 0) != job_id)) continue;
+            lyn_obj_set_str(j, "status", "pending");
+            lyn_obj_set_int(j, "attempts", 0);
+            lyn_obj_set_str(j, "last_error", "");
+            lyn_obj_set_int(j, "available_at", now);
+            n++;
+        }
+    }
+    pthread_mutex_unlock(&q->mu);
+    return n < 0 ? 0 : n;
+}
+
+/* Removes a job that failed for good; id 0: all of them. The number removed. */
+int64_t lyn_queue_forget(LynQueue *q, int64_t job_id) {
+    if (!q) return 0;
+    int64_t n = 0;
+    pthread_mutex_lock(&q->mu);
+    if (q->db) {
+        LynVal *a = lyn_arr();
+        if (job_id > 0) lyn_arr_push(a, lyn_int(job_id));
+        n = lyn_db_exec(q->db, job_id > 0 ? "DELETE FROM lyn_jobs WHERE status='dead' AND id=?" : "DELETE FROM lyn_jobs WHERE status='dead'", a);
+        lyn_free(a);
+    } else {
+        LynVal *keep = lyn_arr();
+        for (size_t i = 0; i < lyn_arr_len(q->mem_jobs); i++) {
+            LynVal *j = lyn_arr_get(q->mem_jobs, i);
+            bool gone = strcmp(lyn_obj_get_str(j, "status", ""), "dead") == 0 && (job_id <= 0 || lyn_obj_get_int(j, "id", 0) == job_id);
+            if (gone) n++;
+            else lyn_arr_push(keep, lyn_clone(j));
+        }
+        lyn_free(q->mem_jobs);
+        q->mem_jobs = keep;
+    }
+    pthread_mutex_unlock(&q->mu);
+    return n < 0 ? 0 : n;
+}
+
 /* ================= By the clock (lyn_cron.c reads the five fields) ================= */
 
 void lyn_schedule_init(LynSchedule *s) {

@@ -733,7 +733,8 @@ static void test_demo_site(void) {
     q = mk_req("GET", "/_lyn/studio", NULL, NULL, NULL, NULL, "127.0.0.1");
     lyn_http_handle(app, q, &r);
     CHECK(r.status == 200 && strstr(r.body, "data-tab=\"graph\"") != NULL && strstr(r.body, "window.LynGraph = { mount, layout };") != NULL &&
-          strstr(r.body, "/_lyn/studio/api/graph") != NULL, "Studio has the Components tab and the graph view");
+          strstr(r.body, "const API = '/_lyn/studio/api/';") != NULL && strstr(r.body, "__STUDIO_GRAPH_JS__") == NULL,
+          "Studio has the Components tab and the graph view");
     lyn_http_resp_free(&r); lyn_free(q);
     q = mk_req("GET", "/_lyn/studio/api/graph", NULL, NULL, NULL, NULL, "127.0.0.1");
     lyn_http_handle(app, q, &r);

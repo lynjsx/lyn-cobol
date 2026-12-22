@@ -555,6 +555,54 @@ static int cmp_context(const void *a, const void *b) {
     return strcmp(lyn_obj_get_str(*(const LynVal *const *)a, "id", ""), lyn_obj_get_str(*(const LynVal *const *)b, "id", ""));
 }
 
+/* Every .lyncb file of the project, sorted (also those of more than one source folder, once) */
+static LynVal *project_files(const char *root_dir) {
+    LynPaths *pp = malloc(sizeof(LynPaths));
+    lyn_paths_resolve(root_dir, NULL, pp, false);
+    LynVal *files = lyn_arr();
+    for (size_t s = 0; s < pp->nsources; s++) lyn_source_files(pp->sources[s], files);
+    free(pp);
+    size_t n = lyn_arr_len(files);
+    if (n > 1) qsort(files->u.a.items, n, sizeof(LynVal *), cmp_str_ptr);
+    for (size_t i = 1; i < n; i++)
+        if (strcmp(lyn_as_str(lyn_arr_get(files, i - 1), ""), lyn_as_str(lyn_arr_get(files, i), "")) == 0) {
+            lyn_free(files->u.a.items[i]);
+            memmove(&files->u.a.items[i], &files->u.a.items[i + 1], (n - i - 1) * sizeof(LynVal *));
+            files->u.a.len = --n;
+            i--;
+        }
+    return files;
+}
+
+LynVal *lyn_project_files(const char *root_dir) { return project_files(root_dir); }
+
+LynVal *lyn_project_check(const char *root_dir) {
+    LynVal *files = project_files(root_dir), *problems = lyn_arr();
+    size_t n = lyn_arr_len(files);
+    const char **paths = calloc(n + 1, sizeof(char *));
+    for (size_t i = 0; i < n; i++) paths[i] = lyn_as_str(lyn_arr_get(files, i), "");
+    LynCompileResult **res = n ? lyn_compile_files(paths, NULL, n) : NULL;
+    for (size_t i = 0; i < n; i++) {
+        for (size_t e = 0; res[i] && e < lyn_arr_len(res[i]->errors); e++) {
+            const LynVal *err = lyn_arr_get(res[i]->errors, e);
+            LynVal *pr = lyn_obj();
+            lyn_obj_set_str(pr, "message", lyn_obj_get_str(err, "message", ""));
+            lyn_obj_set_str(pr, "file", shown_path(root_dir, lyn_obj_get_str(err, "file", paths[i])));
+            lyn_obj_set_int(pr, "line", lyn_obj_get_int(err, "line", 0));
+            lyn_obj_set_int(pr, "column", lyn_obj_get_int(err, "col", 0));
+            lyn_arr_push(problems, pr);
+        }
+        if (res[i]) lyn_compile_free(res[i]);
+    }
+    free(res);
+    free(paths);
+    LynVal *out = lyn_obj();
+    lyn_obj_set_int(out, "files", (int64_t)n);
+    lyn_obj_set(out, "problems", problems);
+    lyn_free(files);
+    return out;
+}
+
 LynVal *lyn_project_graph(const char *root_dir) {
     LynPaths *pp = malloc(sizeof(LynPaths));
     lyn_paths_resolve(root_dir, NULL, pp, false);
@@ -802,6 +850,7 @@ static LynApp *load(const char *root_dir, bool check, LynVal **errors_out) {
         }
     }
     if (app->db) lyn_session_ensure_schema(app->db);
+    if (app->db) app->db->log_queries = !lyn_env_is_prod(&app->env); /* Studio's profiler, in development */
     if (app->db) lyn_db_set_hook(app->db, db_table_live_hook, app);
 
     app->perms = lyn_perms_create(app->db);

@@ -612,9 +612,32 @@ LynVal *lyn_migrate_dir_status(LynDb *db, const char *dir) {
     return out;
 }
 
-/* A statement that must not change anything: sqlite3_stmt_readonly says so before it runs */
-LynVal *lyn_db_query_readonly(LynDb *db, const char *sql, char *why, size_t cap) {
+/* The first word of a statement, after blanks and comments, in capitals */
+static void first_word(const char *sql, char *out, size_t cap) {
+    const char *p = sql;
+    for (;;) {
+        while (*p && isspace((unsigned char)*p)) p++;
+        if (p[0] == '-' && p[1] == '-') { while (*p && *p != '\n') p++; continue; }
+        if (p[0] == '/' && p[1] == '*') { const char *e = strstr(p + 2, "*/"); p = e ? e + 2 : p + strlen(p); continue; }
+        break;
+    }
+    size_t n = 0;
+    while (isalpha((unsigned char)p[n]) && n + 1 < cap) { out[n] = (char)toupper((unsigned char)p[n]); n++; }
+    out[n] = '\0';
+}
+
+/* A statement that must not change anything: one statement, a SELECT (WITH, VALUES, EXPLAIN, or a PRAGMA that
+ * only reads), and sqlite3_stmt_readonly says so before it runs. ATTACH and BEGIN count as read-only for SQLite
+ * (they change no table), but ATTACH can make a file: only the statements above are let through. NULL with why;
+ * *refused tells "not read-only" (run it with Allow write) from a mistake in the SQL. */
+LynVal *lyn_db_query_readonly(LynDb *db, const char *sql, char *why, size_t cap, bool *refused) {
+    *refused = false;
     if (!db || !db->sqlite_handle || !sql) { snprintf(why, cap, "no database"); return NULL; }
+    char kw[16];
+    first_word(sql, kw, sizeof(kw));
+    bool reading = strcmp(kw, "SELECT") == 0 || strcmp(kw, "WITH") == 0 || strcmp(kw, "VALUES") == 0 || strcmp(kw, "EXPLAIN") == 0;
+    if (strcmp(kw, "PRAGMA") == 0) reading = !strchr(sql, '='); /* PRAGMA x = y changes a setting */
+    if (!reading) { *refused = true; snprintf(why, cap, *kw ? "%s isn't a query that only reads" : "it is empty", kw); return NULL; }
     pthread_mutex_lock(&db->mu);
     sqlite3 *h = (sqlite3 *)db->sqlite_handle;
     sqlite3_stmt *stmt = NULL;
@@ -622,9 +645,9 @@ LynVal *lyn_db_query_readonly(LynDb *db, const char *sql, char *why, size_t cap)
     LynVal *rows = NULL;
     if (sqlite3_prepare_v2(h, sql, -1, &stmt, &tail) != SQLITE_OK) { snprintf(why, cap, "%s", sqlite3_errmsg(h)); goto out; }
     while (tail && *tail && (isspace((unsigned char)*tail) || *tail == ';')) tail++;
-    if (tail && *tail) { snprintf(why, cap, "it is more than one statement"); goto out; }
-    if (!stmt) { snprintf(why, cap, "it is empty"); goto out; }
-    if (!sqlite3_stmt_readonly(stmt)) { snprintf(why, cap, "it isn't read-only"); goto out; }
+    if (tail && *tail) { *refused = true; snprintf(why, cap, "it is more than one statement"); goto out; }
+    if (!stmt) { *refused = true; snprintf(why, cap, "it is empty"); goto out; }
+    if (!sqlite3_stmt_readonly(stmt)) { *refused = true; snprintf(why, cap, "it isn't read-only"); goto out; }
     rows = lyn_arr();
     int ncols = sqlite3_column_count(stmt), step;
     while ((step = sqlite3_step(stmt)) == SQLITE_ROW) {
@@ -647,4 +670,20 @@ out:
     if (stmt) sqlite3_finalize(stmt);
     pthread_mutex_unlock(&db->mu);
     return rows;
+}
+
+/* Any SQL, one statement or more (Studio's SQL Runner with "Allow write queries"); the rows it changed */
+bool lyn_db_run_sql(LynDb *db, const char *sql, int64_t *affected, char *why, size_t cap) {
+    *affected = 0;
+    if (!db || !db->sqlite_handle || !sql) { snprintf(why, cap, "no database"); return false; }
+    pthread_mutex_lock(&db->mu);
+    sqlite3 *h = (sqlite3 *)db->sqlite_handle;
+    int64_t before = sqlite3_total_changes64(h);
+    char *msg = NULL;
+    bool ok = sqlite3_exec(h, sql, NULL, NULL, &msg) == SQLITE_OK;
+    if (!ok) snprintf(why, cap, "%s", msg ? msg : sqlite3_errmsg(h));
+    sqlite3_free(msg);
+    *affected = sqlite3_total_changes64(h) - before;
+    pthread_mutex_unlock(&db->mu);
+    return ok;
 }

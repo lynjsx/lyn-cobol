@@ -58,8 +58,11 @@ bool    lyn_migrator_init(LynDb *db);
 LynVal *lyn_migrate_dir(LynDb *db, const char *dir, bool back);
 /* [{migration, status: "ran"|"pending", batch, ran_at}] */
 LynVal *lyn_migrate_dir_status(LynDb *db, const char *dir);
-/* One read-only statement (sqlite3_stmt_readonly), or NULL with why */
-LynVal *lyn_db_query_readonly(LynDb *db, const char *sql, char *why, size_t cap);
+/* One statement that only reads (SELECT, WITH, VALUES, EXPLAIN, PRAGMA without =), or NULL with why; *refused
+ * when it was refused for being more than that, rather than for a mistake */
+LynVal *lyn_db_query_readonly(LynDb *db, const char *sql, char *why, size_t cap, bool *refused);
+/* Any SQL (one or more statements); the rows it changed */
+bool    lyn_db_run_sql(LynDb *db, const char *sql, int64_t *affected, char *why, size_t cap);
 int     lyn_migrator_run(LynDb *db, const LynMigration *migs, size_t count);
 bool    lyn_migrator_rollback(LynDb *db, const LynMigration *migs, size_t count);
 LynVal *lyn_migrator_status(LynDb *db, const LynMigration *migs, size_t count);

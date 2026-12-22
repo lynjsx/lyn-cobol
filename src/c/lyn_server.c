@@ -358,6 +358,7 @@ static int read_request(Conn *c, LynVal **out) {
         lyn_obj_set_str(req, "method", method);
         lyn_obj_set(req, "path", lyn_strn(target, qmark ? (size_t)(qmark - target) : strlen(target)));
         lyn_obj_set(req, "query", lyn_parse_query(qmark ? qmark + 1 : ""));
+        lyn_obj_set_str(req, "query_string", qmark ? qmark + 1 : "");
         lyn_obj_set(req, "params", lyn_obj());
         lyn_obj_set(req, "cookies", lyn_parse_cookies(lyn_http_header(headers, "Cookie")));
         lyn_obj_set(req, "raw_body", lyn_strn(body.data, body.len));

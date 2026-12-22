@@ -183,6 +183,7 @@ void lyn_req_free(LynReqCtx *rc) {
     lyn_ctx_free(&rc->ctx);
     lyn_free(rc->user);
     lyn_free(rc->used_comps);
+    lyn_free(rc->route_info);
     memset(rc, 0, sizeof(*rc));
 }
 

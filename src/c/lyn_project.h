@@ -20,6 +20,10 @@ void    lyn_source_files(const char *dir, LynVal *out_paths); /* every .lyncb fi
  * { components: [{ id, name, file, line, kind, route, layouts, props, renders, contexts }],
  *   contexts: [{ id, key, kind, default, readers, writers }], problems: [{ file, line, message }] } */
 LynVal *lyn_project_graph(const char *root_dir);
+/* `lyncb check` without cobc, for Studio's Diagnostics: {files, problems: [{message, file, line, column}]} */
+LynVal *lyn_project_check(const char *root_dir);
+/* Every .lyncb file of the project (absolute paths, sorted) */
+LynVal *lyn_project_files(const char *root_dir);
 bool    lyn_app_scaffold_new(const char *target_dir, char *err, size_t cap);
 
 /* Main CLI bridge invoked directly by GnuCOBOL cobol/lyn-cli.cob */

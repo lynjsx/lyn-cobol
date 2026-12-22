@@ -1,3 +1,5 @@
+#define _DEFAULT_SOURCE
+#define _DARWIN_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #include "lyn_http.h"
 #include "lyn_cobol_abi.h"
@@ -11,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -715,12 +718,25 @@ static void handle_storage(LynReqCtx *rc, LynHttpResponse *resp) {
     free(data);
 }
 
+static void set_route(LynReqCtx *rc, const char *kind, const char *pattern, const char *handler, const LynVal *params) {
+    lyn_free(rc->route_info);
+    rc->route_info = lyn_obj();
+    lyn_obj_set_str(rc->route_info, "kind", kind);
+    lyn_obj_set_str(rc->route_info, "pattern", pattern);
+    lyn_obj_set_str(rc->route_info, "handler", handler);
+    lyn_obj_set(rc->route_info, "params", params ? lyn_clone(params) : lyn_obj());
+}
+
 static void handle_app_request(LynReqCtx *rc, LynHttpResponse *resp) {
     LynApp *app = rc->app;
     const char *method = lyn_obj_get_str(rc->req, "method", "GET");
     const char *path   = lyn_obj_get_str(rc->req, "path", "/");
 
-    if (strcmp(path, "/_lyn/rpc") == 0)     { handle_rpc(rc, resp); return; }
+    if (strcmp(path, "/_lyn/rpc") == 0) {
+        set_route(rc, "rpc", "/_lyn/rpc", lyn_obj_get_str(lyn_obj_get(rc->req, "body"), "fn", ""), NULL);
+        handle_rpc(rc, resp);
+        return;
+    }
     if (strcmp(path, "/_lyn/live") == 0)    { handle_live(rc, resp); return; }
     if (strcmp(path, "/_lyn/storage") == 0) { handle_storage(rc, resp); return; }
     if (strcmp(path, "/_lyn/admin") == 0 || strncmp(path, "/_lyn/admin/", 12) == 0) { lyn_admin_handle(app, rc, resp); return; }
@@ -736,6 +752,7 @@ static void handle_app_request(LynReqCtx *rc, LynHttpResponse *resp) {
             bool same = lyn_strcasecmp(em, method) == 0 || strcmp(em, "ANY") == 0 ||
                         (strcmp(method, "HEAD") == 0 && lyn_strcasecmp(em, "GET") == 0);
             if (same) {
+                set_route(rc, "endpoint", lyn_obj_get_str(ep, "path", ""), lyn_obj_get_str(lyn_obj_get(ep, "ast"), "name", ""), params);
                 lyn_obj_set(rc->req, "params", params);
                 handle_endpoint(rc, resp, ep);
                 return;
@@ -750,6 +767,7 @@ static void handle_app_request(LynReqCtx *rc, LynHttpResponse *resp) {
         if (lyn_route_match(lyn_obj_get_str(rt, "path", ""), path, params)) {
             if (strcmp(method, "GET") != 0 && strcmp(method, "HEAD") != 0) { lyn_free(params); other_method = true; continue; }
             lyn_obj_set(rc->req, "params", lyn_clone(params));
+            set_route(rc, "page", lyn_obj_get_str(rt, "path", ""), lyn_obj_get_str(rt, "component", ""), params);
             handle_page(rc, resp, rt, params);
             lyn_free(params);
             return;
@@ -760,19 +778,156 @@ static void handle_app_request(LynReqCtx *rc, LynHttpResponse *resp) {
     not_found_page(rc, resp);
 }
 
-static void record_request(LynApp *app, const char *method, const char *path, int status, double ms) {
-    if (!app || !app->profiler_reqs || lyn_env_is_prod(&app->env) || strncmp(path, "/_lyn/studio", 12) == 0) return;
-    pthread_mutex_lock(&app->mu);
-    if (lyn_arr_len(app->profiler_reqs) >= 100) {
-        lyn_free(app->profiler_reqs);
-        app->profiler_reqs = lyn_arr();
+/* ---------------- Studio's profiler: the last 100 requests, development only ---------------- */
+
+static bool secret_name(const char *k) {
+    static const char *const W[] = {"password", "passwd", "secret", "token", "apikey", "api_key", "api-key", "authorization",
+                                    "cookie", "session", "csrf", "private", "credential", "pin", NULL};
+    char low[128];
+    size_t n = 0;
+    for (; k[n] && n + 1 < sizeof(low); n++) low[n] = (char)tolower((unsigned char)k[n]);
+    low[n] = '\0';
+    for (int i = 0; W[i]; i++) if (strstr(low, W[i])) return true;
+    return false;
+}
+
+/* A copy without the values of keys that look secret */
+static LynVal *redacted(const LynVal *v, int depth) {
+    if (!v) return lyn_null();
+    if (depth > 8) return lyn_str("…");
+    if (v->type == LYN_OBJ) {
+        LynVal *o = lyn_obj();
+        for (size_t i = 0; i < v->u.o.len; i++)
+            lyn_obj_set(o, v->u.o.entries[i].key, secret_name(v->u.o.entries[i].key) ? lyn_str("[redacted]") : redacted(v->u.o.entries[i].val, depth + 1));
+        return o;
     }
-    LynVal *pr = lyn_obj();
-    lyn_obj_set_str(pr, "method", method);
-    lyn_obj_set_str(pr, "path", path);
-    lyn_obj_set_int(pr, "status", status);
-    lyn_obj_set_double(pr, "ms", ms);
-    lyn_arr_push(app->profiler_reqs, pr);
+    if (v->type == LYN_ARR) {
+        LynVal *a = lyn_arr();
+        for (size_t i = 0; i < lyn_arr_len(v); i++) lyn_arr_push(a, redacted(lyn_arr_get(v, i), depth + 1));
+        return a;
+    }
+    return lyn_clone(v);
+}
+
+static bool profiled(const LynApp *app, const char *path) {
+    return app && app->profiler_reqs && !lyn_env_is_prod(&app->env) && strncmp(path, "/_lyn/studio", 12) != 0 &&
+           strcmp(path, "/_lyn/hmr") != 0 && strcmp(path, "/_lyn/health") != 0 && strncmp(path, "/_lyn/assets/", 13) != 0;
+}
+
+/* What Studio shows of a request, made while its context is still there (durationMs and the response come later) */
+static LynVal *profile_entry(LynApp *app, LynReqCtx *rc, LynVal *req, size_t queries_before) {
+    static unsigned long long seq = 0;
+    LynVal *e = lyn_obj();
+    char id[40];
+    struct timespec now;
+    clock_gettime(CLOCK_REALTIME, &now);
+    snprintf(id, sizeof(id), "%llx%04llx", (unsigned long long)now.tv_sec, ++seq & 0xffff);
+    lyn_obj_set_str(e, "id", id);
+    struct tm tmv;
+    char hms[16];
+    time_t t = now.tv_sec;
+    localtime_r(&t, &tmv);
+    strftime(hms, sizeof(hms), "%H:%M:%S", &tmv);
+    lyn_obj_set_str(e, "time", hms);
+    lyn_obj_set_double(e, "timestamp", (double)now.tv_sec + now.tv_nsec / 1e9);
+    const char *path = lyn_obj_get_str(req, "path", "/");
+    lyn_obj_set_str(e, "method", lyn_obj_get_str(req, "method", "GET"));
+    LynBuf uri; lynbuf_init(&uri);
+    lynbuf_puts(&uri, path);
+    const char *qs = lyn_obj_get_str(req, "query_string", "");
+    if (*qs) { lynbuf_putc(&uri, '?'); lynbuf_puts(&uri, qs); }
+    lyn_obj_set_str(e, "uri", uri.data ? uri.data : path);
+    lynbuf_free(&uri);
+    lyn_obj_set_str(e, "path", path);
+    lyn_obj_set_str(e, "ip", lyn_obj_get_str(req, "ip", ""));
+    lyn_obj_set(e, "route", rc && rc->route_info ? lyn_clone(rc->route_info) : lyn_null());
+    LynVal *params = lyn_obj();
+    lyn_obj_set(params, "query", redacted(lyn_obj_get(req, "query"), 0));
+    lyn_obj_set(params, "route", redacted(lyn_obj_get(req, "params"), 0));
+    const LynVal *body = lyn_obj_get(req, "body");
+    lyn_obj_set(params, "body", body && (body->type == LYN_OBJ || body->type == LYN_ARR) ? redacted(body, 0) : lyn_null());
+    lyn_obj_set(params, "rpc", strcmp(path, "/_lyn/rpc") == 0 && body ? redacted(lyn_obj_get(body, "args"), 0) : lyn_null());
+    lyn_obj_set(e, "params", params);
+    LynVal *hdrs = lyn_obj(), *in = lyn_obj_get(req, "headers");
+    for (size_t i = 0; in && in->type == LYN_OBJ && i < in->u.o.len; i++)
+        lyn_obj_set(hdrs, in->u.o.entries[i].key, secret_name(in->u.o.entries[i].key) || lyn_strcasecmp(in->u.o.entries[i].key, "X-Lyn-Admin-Token") == 0
+                    ? lyn_str("[redacted]") : lyn_clone(in->u.o.entries[i].val));
+    lyn_obj_set(e, "headers", hdrs);
+    LynVal *ctx = lyn_obj();
+    LynVal *user = rc && rc->user ? lyn_clone(rc->user) : lyn_null();
+    lyn_db_drop_secrets(user);
+    lyn_obj_set(ctx, "user", user);
+    lyn_obj_set_bool(ctx, "isImpersonating", rc && lyn_session_get(&rc->session, "_lyn_impersonator") != NULL);
+    lyn_obj_set(ctx, "values", lyn_obj()); /* COBOL has no context on the server: a request's values are in fields */
+    lyn_obj_set(e, "context", ctx);
+    /* The statements of this request: the ones logged after it began */
+    LynVal *queries = lyn_arr();
+    double sql_ms = 0;
+    size_t count = 0;
+    if (app->db && app->db->query_log) {
+        count = app->db->query_count - queries_before;
+        for (size_t i = 0; i < lyn_arr_len(app->db->query_log); i++) {
+            const LynVal *q = lyn_arr_get(app->db->query_log, i);
+            if ((size_t)lyn_obj_get_int(q, "seq", 0) <= queries_before) continue;
+            LynVal *o = lyn_obj();
+            lyn_obj_set_str(o, "sql", lyn_obj_get_str(q, "sql", ""));
+            lyn_obj_set(o, "bindings", lyn_clone(lyn_obj_get(q, "bindings")));
+            lyn_obj_set_int(o, "rows", lyn_obj_get_int(q, "rows", 0));
+            double ms = lyn_obj_get_double(q, "ms", 0);
+            lyn_obj_set_double(o, "durationMs", (double)(int64_t)(ms * 100 + 0.5) / 100);
+            sql_ms += ms;
+            lyn_arr_push(queries, o);
+        }
+    }
+    lyn_obj_set_int(e, "queryCount", (int64_t)count);
+    lyn_obj_set_double(e, "totalSqlMs", (double)(int64_t)(sql_ms * 100 + 0.5) / 100);
+    lyn_obj_set(e, "queries", queries);
+    return e;
+}
+
+static void profile_finish(LynApp *app, LynVal *e, const LynHttpResponse *resp, double ms) {
+    lyn_obj_set_int(e, "status", resp->status);
+    lyn_obj_set_double(e, "durationMs", (double)(int64_t)(ms * 100 + 0.5) / 100);
+    struct rusage ru;
+    if (getrusage(RUSAGE_SELF, &ru) == 0) {
+#ifdef __APPLE__
+        double mb = (double)ru.ru_maxrss / (1024.0 * 1024.0);
+#else
+        double mb = (double)ru.ru_maxrss / 1024.0;
+#endif
+        lyn_obj_set_double(e, "memoryMb", (double)(int64_t)(mb * 10 + 0.5) / 10);
+    } else lyn_obj_set(e, "memoryMb", lyn_null());
+    LynVal *r = lyn_obj(), *rh = lyn_obj();
+    lyn_obj_set_int(r, "status", resp->status);
+    lyn_obj_set_int(r, "size", (int64_t)resp->body_len);
+    if (resp->ctype) lyn_obj_set_str(rh, "Content-Type", resp->ctype);
+    for (size_t i = 0; resp->headers && i < resp->headers->u.o.len; i++)
+        lyn_obj_set(rh, resp->headers->u.o.entries[i].key, lyn_clone(resp->headers->u.o.entries[i].val));
+    if (lyn_arr_len(resp->set_cookies)) lyn_obj_set_str(rh, "Set-Cookie", "[redacted]");
+    lyn_obj_set(r, "headers", rh);
+    bool text = resp->ctype && (strstr(resp->ctype, "json") || strncmp(resp->ctype, "text/", 5) == 0);
+    if (text && resp->body && resp->body_len) {
+        size_t n = resp->body_len < 2000 ? resp->body_len : 2000;
+        while (n < resp->body_len && n > 0 && ((unsigned char)resp->body[n] & 0xC0) == 0x80) n--; /* whole characters */
+        lyn_obj_set(r, "preview", lyn_strn(resp->body, n));
+    } else lyn_obj_set(r, "preview", lyn_null());
+    lyn_obj_set(e, "response", r);
+    const char *err = NULL;
+    LynVal *parsed = NULL;
+    if (resp->status >= 400 && resp->ctype && strstr(resp->ctype, "json") && resp->body) {
+        parsed = lyn_json_parse_ex(resp->body, resp->body_len, 1024 * 1024, 32, NULL, 0);
+        err = lyn_obj_get_str(parsed, "error", NULL);
+    }
+    lyn_obj_set(e, "error", err ? lyn_str(err) : resp->status >= 500 ? lyn_str("HTTP 500") : lyn_null());
+    lyn_free(parsed);
+    pthread_mutex_lock(&app->mu);
+    if (lyn_arr_len(app->profiler_reqs) >= 100) { /* the oldest go */
+        LynVal *keep = lyn_arr();
+        for (size_t i = 25; i < lyn_arr_len(app->profiler_reqs); i++) lyn_arr_push(keep, lyn_clone(lyn_arr_get(app->profiler_reqs, i)));
+        lyn_free(app->profiler_reqs);
+        app->profiler_reqs = keep;
+    }
+    lyn_arr_push(app->profiler_reqs, e);
     pthread_mutex_unlock(&app->mu);
 }
 
@@ -780,6 +935,7 @@ void lyn_http_handle(LynApp *app, LynVal *req, LynHttpResponse *resp) {
     lyn_http_resp_init(resp);
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
+    LynVal *prof = NULL;
     const char *method = lyn_obj_get_str(req, "method", "GET");
     const char *path   = lyn_obj_get_str(req, "path", "/");
     LynVal *headers    = lyn_obj_get(req, "headers");
@@ -809,7 +965,8 @@ void lyn_http_handle(LynApp *app, LynVal *req, LynHttpResponse *resp) {
         json_error(resp, 403, "Cross-site request refused");
         goto done;
     }
-    if (app->error_page) {
+    /* Studio also works while the app doesn't compile: its Diagnostics say why */
+    if (app->error_page && strcmp(path, "/_lyn/studio") != 0 && strncmp(path, "/_lyn/studio/", 13) != 0) {
         lyn_http_resp_set_body(resp, 500, "text/html; charset=utf-8", app->error_page, strlen(app->error_page));
         goto done;
     }
@@ -822,7 +979,9 @@ void lyn_http_handle(LynApp *app, LynVal *req, LynHttpResponse *resp) {
         LynReqCtx rc;
         lyn_req_init(&rc, app, req);
         rc.dev = reads && lyn_http_dev_allowed(app, req, NULL);
+        size_t queries_before = app->db ? app->db->query_count : 0;
         handle_app_request(&rc, resp);
+        if (profiled(app, path)) prof = profile_entry(app, &rc, req, queries_before);
         if (app->db && lyn_db_end_request(app->db))
             fprintf(stderr, "[lyn] %s %s left a transaction open: rolled back\n", method, path);
         if (rc.page.redirect_url) {
@@ -847,5 +1006,5 @@ void lyn_http_handle(LynApp *app, LynVal *req, LynHttpResponse *resp) {
 done:
     apply_security_headers(app, resp);
     clock_gettime(CLOCK_MONOTONIC, &t1);
-    record_request(app, method, path, resp->status, (t1.tv_sec - t0.tv_sec) * 1000.0 + (t1.tv_nsec - t0.tv_nsec) / 1e6);
+    if (prof) profile_finish(app, prof, resp, (t1.tv_sec - t0.tv_sec) * 1000.0 + (t1.tv_nsec - t0.tv_nsec) / 1e6);
 }

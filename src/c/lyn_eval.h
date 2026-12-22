@@ -110,6 +110,7 @@ typedef struct {
     bool        too_deep;
     bool        dev;          /* this page reloads itself when the source changes */
     int         retry_after;  /* seconds, after lyn_guard said 429 */
+    LynVal     *route_info;   /* for Studio's profiler: {kind, pattern, handler, params} of what answered */
 } LynReqCtx;
 
 void    lyn_req_init(LynReqCtx *rc, LynApp *app, LynVal *req_obj);

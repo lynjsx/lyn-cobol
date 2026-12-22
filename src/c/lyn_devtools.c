@@ -129,7 +129,7 @@ LynVal *lyn_port_admin_text(void) {
          "           CALL \"LYN-RPC-RETURN-JSON\" USING \"[]\"\n"
          "           GOBACK.\n"
          "       END PROGRAM ADMIN-{slugIdent}-EXAMPLE."},
-        {"permissionAttr", "permission=\"...\""},
+        {"permissionAttr", "*&gt; @Permission"},
         {"rbacDbWarn", "<strong>Database not connected:</strong> Discovered Permission Objects from <code>.lyncb</code> files are "
                        "shown read-only. Set <code>\"database\"</code> in lyn.json to create Roles and User Groups."},
         {"rbacNoPermissions", "No permission objects match. Add <code>&lt;div permission=\"key\"&gt;</code> in a <code>.lyncb</code> "
@@ -150,6 +150,39 @@ LynVal *lyn_port_admin_docs(void) {
         lyn_obj_set(d, "sections", lyn_arr());
     }
     return d;
+}
+
+/* Annotations as the source writes them: @Auth("admin"), @RateLimit(10, 60), @Params(id: int) */
+LynVal *lyn_describe_annotations(const LynVal *anns) {
+    LynVal *out = lyn_arr();
+    for (size_t i = 0; anns && anns->type == LYN_OBJ && i < anns->u.o.len; i++) {
+        const char *name = anns->u.o.entries[i].key;
+        const LynVal *a = anns->u.o.entries[i].val, *args = lyn_obj_get(a, "_args");
+        LynBuf b;
+        lynbuf_init(&b);
+        lynbuf_appendf(&b, "@%s", name);
+        bool open = false;
+        for (size_t j = 0; j < lyn_arr_len(args); j++) {
+            const LynVal *v = lyn_arr_get(args, j);
+            lynbuf_puts(&b, open ? ", " : "(");
+            open = true;
+            if (v->type == LYN_STR && strcmp(name, "Endpoint") == 0 && j == 0) lynbuf_puts(&b, v->u.s.ptr);
+            else { char *js = lyn_json_stringify(v); lynbuf_puts(&b, js); free(js); }
+        }
+        for (size_t j = 0; a && a->type == LYN_OBJ && j < a->u.o.len; j++) {
+            const char *k = a->u.o.entries[j].key;
+            const LynVal *v = a->u.o.entries[j].val;
+            if (k[0] == '_') continue;
+            lynbuf_puts(&b, open ? ", " : "(");
+            open = true;
+            if (strcmp(name, "Params") == 0) lynbuf_appendf(&b, "%s: %s", k, lyn_as_str(v, ""));
+            else { char *js = lyn_json_stringify(v); lynbuf_appendf(&b, "%s=%s", k, js); free(js); }
+        }
+        if (open) lynbuf_putc(&b, ')');
+        lyn_arr_push(out, lyn_str(b.data));
+        lynbuf_free(&b);
+    }
+    return out;
 }
 
 /* =========================================================================

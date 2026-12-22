@@ -148,6 +148,9 @@ bool    lyn_queue_fail(LynQueue *q, int64_t job_id, const char *lease, const cha
 LynVal *lyn_queue_get_job(LynQueue *q, int64_t job_id, const char *requester_id, bool is_admin);
 LynVal *lyn_queue_stats(LynQueue *q);
 LynVal *lyn_queue_list(LynQueue *q, int limit);
+/* Jobs that failed for good: run again (from attempt 0), or removed; job_id 0 for all of them */
+int64_t lyn_queue_retry(LynQueue *q, int64_t job_id);
+int64_t lyn_queue_forget(LynQueue *q, int64_t job_id);
 
 /* ---------------- Cron Schedule (5-field + Overlap Lock) ---------------- */
 #include "lyn_cron.h"

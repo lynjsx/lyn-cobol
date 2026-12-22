@@ -41,6 +41,17 @@ bool lyn_origin_mismatch(const LynVal *req);
 /* The peer is this computer: 127.0.0.0/8 or ::1, and no proxy header says the request came from elsewhere */
 bool lyn_peer_is_loopback(const LynVal *req);
 
+/* Annotations as the source writes them: ["@Auth(\"admin\")", "@RateLimit(10, 60)"] */
+LynVal *lyn_describe_annotations(const LynVal *anns);
+
+/* Studio's UI & Generator actions (lyn_studio_ui.c), after Studio's guards: ui/catalog, ui/remote, ui/remote/preview,
+ * ui/remote/demo, ui/remote/install, ui/add, ui/crud, ui/export, ui/install */
+void lyn_studio_ui(LynApp *app, LynReqCtx *rc, const char *action, LynHttpResponse *resp);
+
+/* How the Online Explorer GETs a URL (curl by default; tests set their own): the HTTP status, 0 without an answer */
+typedef int (*LynFetcher)(const char *url, LynBuf *out);
+void lyn_remote_set_fetcher(LynFetcher f);
+
 /* The table of the app's accounts: lyn.json's auth.table, else "users" when there is one; false when none */
 bool lyn_accounts_table(const LynApp *app, char out[97]);
 /* Up to limit accounts, without secrets; [] without a table */
