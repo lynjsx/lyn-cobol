@@ -178,9 +178,10 @@ COBOL can't take a row out of a list. Let SQL do the sums, or walk through the t
 
 ## Changing a table later
 
-There is no migration command. In development, [Studio](studio.md#what-the-tabs-do)'s Migrations tab runs the `.sql`
-files of `database/migrations`; nothing runs them in production. An `@Init` program works everywhere: add a column
-after looking whether it is there:
+Put a `.sql` file in `database/migrations`, named so that file-name order is the order to run them in; the part
+after a line `-- down` undoes it. `lyncb migrate` runs the new ones (also in production, before the server starts),
+`lyncb migrate --rollback` undoes the last run, and [Studio](studio.md#what-the-tabs-do)'s Migrations tab does the
+same in development. An `@Init` program works too: add a column after looking whether it is there:
 
 ```cobol
 *> @Init

@@ -61,7 +61,7 @@ change. Paths are relative to the folder lyn.json is in (absolute paths work too
 | `cache` | Compiled files and the cache's data | `.lyn-cache` |
 | `navigation` | `"spa"`: links load the next page in the background and keep shared layouts alive; `"mpa"`: every link loads a whole page | `"mpa"` |
 | `database` | The SQLite database, or `":memory:"`. The file and its folder are made at the first start | none: in memory |
-| `migrations` | The migrations folder: Studio's Migrations tab runs its `.sql` files, and its CRUD generator writes there | `database/migrations` |
+| `migrations` | The migrations folder: `lyncb migrate` and Studio's Migrations tab run its `.sql` files, and Studio's CRUD generator writes there | `database/migrations` |
 | `port` | The port `lyncb serve` listens on unless `--port` is given | `8080` |
 
 lyn-cobol: `"ssr"` is accepted as another name for `"mpa"`. Links always load a whole page: `"spa"` is read and

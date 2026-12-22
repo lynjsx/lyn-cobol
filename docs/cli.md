@@ -16,6 +16,7 @@
 | `lyncb ui:add <Name> [dir]` | copy one into the app |
 | `lyncb service:keygen` | keys for signed requests between services |
 | `lyncb admin:hash` | reads a password, prints `LYN_ADMIN_PASSWORD_HASH` for `.env` |
+| `lyncb migrate [dir] [--rollback] [--status]` | run the new files of `database/migrations`, undo the last run, or list them |
 | `lyncb split:plan [dir]` | programs with `@Service` |
 | `lyncb lsp` | mistakes while typing, for editors |
 
@@ -39,6 +40,16 @@ LYN_ADMIN_PASSWORD_HASH='$lyn-pbkdf2-sha256$600000$...'
 
 It reads the first line of its input, so the password stays out of the shell's history. `lyncb admin:hash < file`
 works too. A password under 10 characters ends with status 1.
+
+## migrate
+
+```bash
+lyncb migrate              # run the files of database/migrations that haven't run, in one transaction
+lyncb migrate --status     # which ran, which wait
+lyncb migrate --rollback   # undo the last run, with each file's part after "-- down"
+```
+
+When one file fails, nothing of the run stays, and it ends with status 1. Two at the same time don't run a file twice.
 
 ## lyn.json
 
