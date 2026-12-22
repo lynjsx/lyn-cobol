@@ -983,6 +983,24 @@ LynVal *lyn_json_parse(const char *json, char *err_buf, size_t err_cap) {
     return lyn_json_parse_ex(json, json ? strlen(json) : 0, LYN_JSON_MAX_SIZE, LYN_JSON_MAX_DEPTH, err_buf, err_cap);
 }
 
+/* The length of the UTF-8 sequence at s (1..4), or 0 when the bytes there aren't one */
+static size_t utf8_len(const unsigned char *s, size_t n) {
+    unsigned char c = s[0];
+    size_t k = c >= 0xC2 && c <= 0xDF ? 2 : c >= 0xE0 && c <= 0xEF ? 3 : c >= 0xF0 && c <= 0xF4 ? 4 : 0;
+    if (!k || k > n) return 0;
+    unsigned char lo = 0x80, hi = 0xBF; /* no overlong forms, no surrogates, nothing above U+10FFFF */
+    if (c == 0xE0) lo = 0xA0;
+    else if (c == 0xED) hi = 0x9F;
+    else if (c == 0xF0) lo = 0x90;
+    else if (c == 0xF4) hi = 0x8F;
+    if (s[1] < lo || s[1] > hi) return 0;
+    for (size_t i = 2; i < k; i++)
+        if (s[i] < 0x80 || s[i] > 0xBF) return 0;
+    return k;
+}
+
+/* Bytes that aren't UTF-8 (a field cut in the middle of a character, Latin-1 text in the database)
+ * become U+FFFD, so that the answer is always valid JSON */
 static void json_write_str(const char *s, size_t len, LynBuf *out, bool html_safe) {
     lynbuf_putc(out, '"');
     for (size_t i = 0; i < len; i++) {
@@ -1001,8 +1019,12 @@ static void json_write_str(const char *s, size_t len, LynBuf *out, bool html_saf
             default:
                 if (c < 0x20) {
                     lynbuf_appendf(out, "\\u%04x", (unsigned)c);
-                } else {
+                } else if (c < 0x80) {
                     lynbuf_putc(out, (char)c);
+                } else {
+                    size_t k = utf8_len((const unsigned char *)s + i, len - i);
+                    if (k) { lynbuf_append(out, s + i, k); i += k - 1; }
+                    else lynbuf_puts(out, "\\ufffd");
                 }
         }
     }
