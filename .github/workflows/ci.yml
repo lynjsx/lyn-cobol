@@ -49,4 +49,4 @@ jobs:
       - run: |
           sudo apt-get update
           sudo apt-get install -y gnucobol3 libsqlite3-dev sqlite3 build-essential
-      - run: make coverage COVERAGE_ARGS="--list --min-library 80 --min-devtools 93"
+      - run: make coverage COVERAGE_ARGS="--list --min-library 86.4 --min-devtools 99.3"
