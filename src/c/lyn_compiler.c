@@ -1694,6 +1694,9 @@ typedef struct {
     LynVal    *stack;    /* paragraphs being followed */
     size_t     first;    /* position of the first statement the browser repeats */
     int        branches;
+    bool       sure;     /* only count on statements that are understood */
+    bool       quiet;
+    const LynVal *drawn;     /* the paragraphs that run when the page is drawn; NULL: not asked */
 } TA;
 
 /* Any field of the program named in src[s, e) that follows the state? */
@@ -1805,7 +1808,7 @@ static bool taint(TA *t, LynVal *list, bool live) {
         } else if (!strcmp(k, "do")) {
             LynVal *st = lyn_statements_at(t->m, t->p, s, e, true);
             if (st) { taint_stmts(t, st, live, s); need = writes_derived(t, st); }
-            else if (live || text_follows(t, s, e)) {
+            else if (!t->sure && (live || text_follows(t, s, e))) {
                 /* can't be repeated in the browser: every field it names but doesn't follow may be changed by it */
                 size_t q = s;
                 LynTok verbt = lyn_next_token(&t->m->src, s, e, false);
@@ -1910,7 +1913,7 @@ static void promote(TA *t, LynVal *list) {
             LynVal *st = lyn_statements_at(t->m, t->p, s, e, true);
             for (size_t j = 0; j < LEN(st); j++) {
                 LynVal *f = lyn_obj_has(AT(st, j), "target") ? target_field(t, lyn_obj_get(AT(st, j), "target")) : NULL;
-                if (f && *STR(f, "kind")) ERR(t->m, s, "REACTIVE", "%s changes here after something was worked out from it, and the browser would show something else. Set it before that", STR(f, "name"));
+                if (f && *STR(f, "kind")) { if (!t->quiet) ERR(t->m, s, "REACTIVE", "%s changes here after something was worked out from it, and the browser would show something else. Set it before that", STR(f, "name")); }
                 else if (f && BOOL(f, "readlive")) derive(t, f, s);
             }
             lyn_free(st);
@@ -1920,7 +1923,7 @@ static void promote(TA *t, LynVal *list) {
             const char *sig = STR(c, "sig");
             for (size_t j = 0; j < LEN(args); j++) {
                 const LynVal *f = lyn_field(t->p, STR(AT(args, j), "name"));
-                if (f && (!*sig || (j < strlen(sig) && host_out(sig[j]))) && BOOL(f, "readlive") && (size_t)INT(f, "readat") < s)
+                if (f && (!*sig || (j < strlen(sig) && host_out(sig[j]))) && BOOL(f, "readlive") && (size_t)INT(f, "readat") < s && !t->quiet)
                     ERR(t->m, s, "REACTIVE", "%s changes here after something that follows the state was worked out from it. Do this CALL first", STR(f, "name"));
             }
         }
@@ -1928,7 +1931,12 @@ static void promote(TA *t, LynVal *list) {
         promote(t, lyn_obj_get(n, "else"));
         promote(t, lyn_obj_get(n, "body"));
         for (size_t j = 0; j < LEN(lyn_obj_get(n, "whens")); j++) promote(t, lyn_obj_get(AT(lyn_obj_get(n, "whens"), j), "body"));
-        if (!strcmp(k, "para")) promote(t, lyn_obj_get(lyn_paragraph(t->p, STR(n, "name")), "body"));
+        if (!strcmp(k, "para")) { /* after the last RETURN, so only events perform it: nothing on the page was worked out before */
+            bool quiet = t->quiet;
+            t->quiet = quiet || (t->drawn && !lyn_obj_has(t->drawn, STR(n, "name")));
+            promote(t, lyn_obj_get(lyn_paragraph(t->p, STR(n, "name")), "body"));
+            t->quiet = quiet;
+        }
     }
 }
 
@@ -2095,6 +2103,114 @@ static void number_places(RX *r, LynVal *n, int *el, int *tid, int *bid) {
     }
 }
 
+/* ---- IS STATE that the PROCEDURE DIVISION works out from other state: a field like any other ---- */
+
+/* The nodes that run when the page is drawn: not the paragraphs after the last RETURN, unless something performs them.
+ * Puts the performed and reached ones in into. False: what follows list isn't reached. */
+static bool reached(const LynVal *p, const LynVal *list, LynVal *into, LynVal *keep) {
+    for (size_t i = 0; i < LEN(list); i++) {
+        const LynVal *n = AT(list, i), *w = lyn_obj_get(n, "whens");
+        const char *k = STR(n, "k"), *name = STR(n, "name");
+        if (keep) lyn_arr_push(keep, lyn_clone(n));
+        if (!strcmp(k, "view") || !strcmp(k, "end")) return false;
+        if ((!strcmp(k, "run") || !strcmp(k, "para")) && !lyn_obj_has(into, name)) {
+            lyn_obj_set_bool(into, name, true);
+            if (!reached(p, lyn_obj_get(lyn_paragraph(p, name), "body"), into, NULL) && !strcmp(k, "para")) return false;
+        }
+        bool then = reached(p, lyn_obj_get(n, "then"), into, NULL), other = reached(p, lyn_obj_get(n, "else"), into, NULL);
+        if (!strcmp(k, "if") && !then && !other) return false;
+        reached(p, lyn_obj_get(n, "body"), into, NULL);
+        for (size_t j = 0; j < LEN(w); j++) reached(p, lyn_obj_get(AT(w, j), "body"), into, NULL);
+    }
+    return true;
+}
+
+/* Where an event changes the field, also in a paragraph that only events perform; 0: nowhere. (drawn: the paragraphs
+ * that run when the page is drawn. Such a one only works the field out again.) */
+static size_t changed_by_event(const LynModule *m, const LynVal *p, const LynVal *n, const LynVal *f, LynVal *drawn, bool event) {
+    size_t at = 0;
+    if (!n) return 0;
+    if (n->type == LYN_ARR) { for (size_t i = 0; !at && i < LEN(n); i++) at = changed_by_event(m, p, AT(n, i), f, drawn, event); return at; }
+    if (n->type != LYN_OBJ || IS(n, "lit")) return 0;
+    event = event || IS(n, "cob_action");
+    static const char *const T[] = {"target", "var", "giving", NULL};
+    for (int i = 0; event && T[i]; i++) {
+        const LynVal *x = lyn_obj_get(n, T[i]);
+        while (x && (IS(x, "member") || IS(x, "index"))) x = lyn_obj_get(x, "obj");
+        const LynVal *g = x && IS(x, "id") ? lyn_field(p, STR(x, "name")) : NULL;
+        if (g && !strcmp(STR(g, "type"), "cond")) g = lyn_field(p, STR(g, "parent"));
+        if (g == f) return INT(x, "pos") ? (size_t)INT(x, "pos") : (size_t)INT(n, "pos");
+    }
+    if (event && IS(n, "cob_rpc") && *STR(n, "local")) {
+        const LynVal *a = lyn_obj_get(n, "args"), *h = lyn_find_prog(m, STR(n, "local"), false);
+        for (size_t i = 0; i < LEN(a); i++)
+            if (IS(AT(a, i), "id") && lyn_field(p, STR(AT(a, i), "name")) == f && BOOL(lyn_obj_get(h, "writes"), lyn_as_str(AT(lyn_obj_get(h, "using"), i), ""))) return (size_t)INT(AT(a, i), "pos");
+    }
+    if (event && IS(n, "cob_perform") && *STR(n, "name") && !lyn_obj_has(drawn, STR(n, "name"))) {
+        const LynVal *pa = lyn_paragraph(p, STR(n, "name")), *body = lyn_obj_get(pa, "body");
+        lyn_obj_set_bool(drawn, STR(n, "name"), true); /* once */
+        for (size_t i = 0; !at && i < LEN(body); i++) {
+            const LynVal *q = AT(body, i);
+            size_t end = (size_t)INT(q, "e");
+            if (lyn_obj_has(q, "ce")) end = i + 1 < LEN(body) ? (size_t)INT(AT(body, i + 1), "s") : (size_t)INT(p, "body_end");
+            LynVal *st = end ? lyn_statements_at(m, p, (size_t)INT(q, "s"), end, true) : NULL;
+            at = changed_by_event(m, p, st, f, drawn, true);
+            lyn_free(st);
+        }
+        lyn_obj_del(drawn, STR(n, "name"));
+    }
+    for (size_t i = 0; !at && i < n->u.o.len; i++) at = changed_by_event(m, p, n->u.o.entries[i].val, f, drawn, event);
+    return at;
+}
+
+/* Would the field follow the state, if it weren't state itself? */
+static bool follows_other_state(LynModule *m, const LynVal *p, const LynVal *flow, const char *name, bool sure, size_t *at) {
+    LynVal *q = lyn_obj();
+    static const char *const parts[] = {"name", "fields", "paras", "calls", NULL};
+    for (int i = 0; parts[i]; i++) lyn_obj_set(q, parts[i], lyn_clone(lyn_obj_get(p, parts[i])));
+    lyn_obj_set(q, "flow", lyn_clone(flow));
+    LynVal *f = lyn_field(q, name);
+    lyn_obj_del(f, "kind");
+    TA t = {.m = m, .p = q, .stack = lyn_obj(), .sure = sure, .quiet = true};
+    do {
+        t.changed = false;
+        taint(&t, lyn_obj_get(q, "flow"), false);
+        if (!sure) { mark_need_reads(&t, lyn_obj_get(q, "flow")); promote(&t, lyn_obj_get(q, "flow")); }
+    } while (t.changed && !BOOL(f, "derived"));
+    bool yes = BOOL(f, "derived");
+    if (at) *at = (size_t)INT(f, "derived_at");
+    lyn_free(t.stack);
+    lyn_free(q);
+    return yes;
+}
+
+/* A value that the PROCEDURE DIVISION gives without looking at other state (MOVE 5 TO WS-N, a CALL that reads the
+ * database) is the one the state starts with: COBOL has no other place for that. Anything else is worked out. */
+static void find_computed(LynModule *m, LynVal *p) {
+    LynVal *fields = lyn_obj_get(p, "fields"), *views = lyn_obj_get(p, "views"), *drawn = lyn_obj(), *flow = lyn_arr(), *names = lyn_arr();
+    reached(p, lyn_obj_get(p, "flow"), drawn, flow);
+    for (size_t i = 0; i < fields->u.o.len; i++) {
+        const LynVal *f = fields->u.o.entries[i].val;
+        const char *kind = STR(f, "kind");
+        size_t at = 0;
+        if (*kind && strcmp(kind, "state") != 0) {
+            if (follows_other_state(m, p, flow, STR(f, "name"), true, &at))
+                ERR(m, at, "REACTIVE", "%s is IS %s, so only events%s change it after the page was drawn, and here it would follow the state. Work that out in a field of its own", STR(f, "name"),
+                    *kind == 'c' ? "CONTEXT" : "LIVE", *kind == 'c' ? "" : " and the server");
+            continue;
+        }
+        if (!*kind) continue;
+        for (size_t j = 0; !at && j < LEN(views); j++) at = changed_by_event(m, p, lyn_obj_get(AT(views, j), "markup"), f, drawn, false);
+        if (!follows_other_state(m, p, flow, STR(f, "name"), at != 0, NULL)) continue;
+        if (at) ERR(m, at, "REACTIVE", "state variable \"%s\" is computed in the component body and also changed in an event handler. Change it in one place: compute it in the body, or let handlers change it and compute a second variable from it", STR(f, "name"));
+        else lyn_arr_push(names, lyn_str(STR(f, "name")));
+    }
+    for (size_t i = 0; i < LEN(names); i++) lyn_obj_del(lyn_field(p, lyn_as_str(AT(names, i), "")), "kind");
+    lyn_free(names);
+    lyn_free(flow);
+    lyn_free(drawn);
+}
+
 /* Which names of lambdas hold something that follows the state, now that the derived fields are known */
 static void relive(const LynVal *p, LynVal *n, const LynVal *live) {
     if (!n) return;
@@ -2144,7 +2260,10 @@ static void link_component(Link *L, LynModule *m, LynVal *p) {
     LynVal *views = lyn_obj_get(p, "views"), *fields = lyn_obj_get(p, "fields");
     for (size_t i = 0; i < LEN(views); i++) rx(&r, lyn_obj_get(AT(views, i), "markup"));
     for (size_t i = 0; i < LEN(lyn_obj_get(p, "using")); i++) { ERR(m, INT(p, "pos"), "COMPONENT", "A component gets its values from its attributes: CALL \"LYN-PROP-GET\" USING \"name\" WS-NAME, without USING"); break; }
-    TA t = {.m = m, .p = p, .stack = lyn_obj()};
+    find_computed(m, p);
+    LynVal *drawn = lyn_obj();
+    reached(p, lyn_obj_get(p, "flow"), drawn, NULL);
+    TA t = {.m = m, .p = p, .stack = lyn_obj(), .drawn = drawn};
     bool any_live = false;
     for (size_t i = 0; i < fields->u.o.len; i++) any_live = any_live || *STR(fields->u.o.entries[i].val, "kind");
     for (int round = 0; any_live && round < 60; round++) {
@@ -2158,6 +2277,7 @@ static void link_component(Link *L, LynModule *m, LynVal *p) {
     if (any_live) number_branches(&t, lyn_obj_get(p, "flow"), &after, false);
     lyn_obj_set_int(p, "first", (int64_t)t.first);
     lyn_free(t.stack);
+    lyn_free(drawn);
 
     /* names of lambdas were settled before it was known what follows the state: look again */
     LynVal *conds = lyn_arr(), *perms = lyn_obj(), *none = lyn_obj();
@@ -2424,7 +2544,7 @@ static void describe(LynCompileResult *res) {
             lyn_obj_set_bool(o, "is_reactive", BOOL(p, "reactive"));
             LynVal *send = lyn_arr(), *st = lyn_arr();
             if (BOOL(p, "reactive")) {
-                LynVal *code = lyn_emit_component(m, p, NULL, -1, STR(p, "qname"));
+                LynVal *code = lyn_emit_component(m, p, NULL, -1, STR(p, "qname"), false);
                 static const char *const N[] = {"needs_blocks", "needs_context", "needs_server", "needs_live", NULL};
                 copy_keys(o, code, N);
                 lynbuf_puts(&js, STR(code, "js"));
@@ -2615,9 +2735,9 @@ void lyn_compile_free(LynCompileResult *res) {
     free(res);
 }
 
-LynVal *lyn_browser_code(const LynCompileResult *res, const char *component, const LynVal *choices, int view, const char *reg_name) {
+LynVal *lyn_browser_code(const LynCompileResult *res, const char *component, const LynVal *choices, int view, const char *reg_name, bool debug) {
     const LynVal *p = res && res->mod ? lyn_find_prog(res->mod, component, false) : NULL;
-    return p ? lyn_emit_component(res->mod, p, choices, view, reg_name) : NULL;
+    return p ? lyn_emit_component(res->mod, p, choices, view, reg_name, debug) : NULL;
 }
 
 /* ================= Studio's component graph ================= */
@@ -2855,7 +2975,9 @@ LynVal *lyn_component_outline(const LynCompileResult *res) {
 /* ================= cobc ================= */
 
 /* Runs cobc without a shell in between; everything it says goes to out */
-bool lyn_run_cobc(char *const argv[], LynBuf *out) {
+bool lyn_run_cobc(char *const argv[], LynBuf *out) { return lyn_run_in(NULL, argv, out); }
+
+bool lyn_run_in(const char *dir, char *const argv[], LynBuf *out) {
     int fd[2];
     if (pipe(fd) != 0) return false;
     fflush(NULL);
@@ -2866,6 +2988,7 @@ bool lyn_run_cobc(char *const argv[], LynBuf *out) {
         dup2(fd[1], 2);
         close(fd[0]);
         close(fd[1]);
+        if (dir && chdir(dir) != 0) _exit(126);
         execvp(argv[0], argv);
         fprintf(stderr, "%s can't be started. Install GnuCOBOL 3.1.2 or later\n", argv[0]);
         _exit(127);

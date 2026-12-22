@@ -106,7 +106,7 @@ you made, never for a visitor's text.
 
 | | |
 |---|---|
-| `IS STATE` | the browser may change it, and what depends on it follows |
+| `IS STATE` | the browser may change it, and what depends on it follows. Or the component [works it out](#state-that-the-component-works-out) |
 | `IS CONTEXT "cart"` | state shared by all components on the page |
 | `IS LIVE "channel"` | follows events from the server (the browser asks every few seconds) |
 | `IS JSON` | text that holds JSON: `WS-ROW.name`, `WS-ROWS.map((r) => (<li>{r.name}</li>))` |
@@ -154,6 +154,37 @@ file work on both sides:
        END FUNCTION DOUBLED.
 ```
 
+## State that the component works out
+
+A field with `IS STATE` that the PROCEDURE DIVISION sets from other state works like a field without `IS STATE`:
+
+```cobol
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. Level.
+
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-COUNT           PIC 9(4)   VALUE 0 IS STATE.
+       01 WS-LEVEL           PIC X(8)   VALUE "low" IS STATE.
+
+       PROCEDURE DIVISION.
+           IF WS-COUNT > 2
+               MOVE "high" TO WS-LEVEL
+           ELSE
+               MOVE "low" TO WS-LEVEL
+           END-IF
+           RETURN ( <button onClick={ADD 1 TO WS-COUNT}>{WS-COUNT} {WS-LEVEL}</button> ).
+       END PROGRAM Level.
+```
+
+`WS-LEVEL` follows `WS-COUNT`, on the server and in the browser. An event can't change it as well: the next change of
+`WS-COUNT` would overwrite that. `lyncb check` says `state variable "WS-LEVEL" is computed in the component body and also
+changed in an event handler`, with the line of the event. Let events change one field, and work out a second one from it.
+
+A value that looks at no other state is the one that the state starts with: `MOVE 5 TO WS-N`, or a `CALL` that reads the
+database. Events may change such a field. A field with `IS CONTEXT` or `IS LIVE` can start with a value too, but it can't
+follow the state.
+
 ## Events
 
 `onClick`, `onInput`, `onChange`, `onSubmit` and the others take COBOL statements; `;` may stand between them.
@@ -178,6 +209,7 @@ another file brings the tag `<Tickets />` there. `@Use("Shop.Components")` bring
 These are errors when compiling, with the line:
 
 - changing a state field while drawing, after something was worked out from it
+- working a state field out from other state, and changing it in an event too
 - a component inside a part that the browser draws, or with changing values for a component that the server draws
 - `FUNCTION LENGTH`, `MAX`, `MOD`, `INTEGER` and `REVERSE` inside markup: use `.length`, `Math.max`, `%`, or a paragraph
 - `ON SIZE ERROR` in an event: check with `IF` first

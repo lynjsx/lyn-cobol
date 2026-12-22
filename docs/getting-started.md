@@ -24,6 +24,7 @@ Open http://127.0.0.1:8080. The guides write `lyncb` for `./bin/lyncb`: put `bin
 |---|---|
 | `lyn.json` | name, `database` (a file, or `:memory:`), `port`, `auth.table` |
 | `.env` | secrets and settings, see [Security](security.md) |
+| `.vscode/` | [breakpoints in VS Code](editors.md#debug-in-vs-code) |
 | `public/` | files served as they are |
 | `src/pages/Index.lyncb` | `/` |
 | `src/pages/About.lyncb` | `/about` |

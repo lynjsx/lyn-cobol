@@ -18,6 +18,8 @@ static void print_help(void) {
            "  new <dir>                 Scaffold a new .lyncb project\n"
            "  serve [dir] [--port N] [--host A]\n"
            "                            Run the app; the port is lyn.json's \"port\", else 8080\n"
+           "        [--reuse]           Fine, too: this app is already served there\n"
+           "        [--debug]           In one process, compiled for lldb or gdb\n"
            "  check [dir]               Compile every .lyncb file with cobc and report what is wrong\n"
            "  build [dir]               The same; the .cob, the .js and the library are in .lyn-cache/\n"
            "  list [dir]                Pages, endpoints, functions the browser calls, admin views, schedule\n"
@@ -61,11 +63,14 @@ static int ui_add(int nargs, char **argv) {
 
 static int serve(int nargs, char **argv) {
     const char *dir = ".", *host = "127.0.0.1", *port = NULL;
+    bool reuse = false, debug = false;
     for (int i = 1; i < nargs; i++) {
         bool more = i + 1 < nargs;
         if (strcmp(argv[i], "--port") == 0 && more) port = argv[++i];
         else if (strcmp(argv[i], "--host") == 0 && more) host = argv[++i];
-        else if (argv[i][0] == '-') { fprintf(stderr, "serve doesn't know %s. Usage: lyncb serve [dir] [--port N] [--host ADDRESS]\n", argv[i]); return 1; }
+        else if (strcmp(argv[i], "--reuse") == 0) reuse = true;
+        else if (strcmp(argv[i], "--debug") == 0) debug = true;
+        else if (argv[i][0] == '-') { fprintf(stderr, "serve doesn't know %s. Usage: lyncb serve [dir] [--port N] [--host ADDRESS] [--reuse] [--debug]\n", argv[i]); return 1; }
         else dir = argv[i];
     }
     char path[4200], *end = NULL;
@@ -76,7 +81,7 @@ static int serve(int nargs, char **argv) {
     lyn_free(cfg);
     free(raw);
     if ((port && (!*port || *end)) || n < 0 || n > 65535) { fprintf(stderr, "%s is not a port\n", port ? port : "\"port\" in lyn.json"); return 1; }
-    return lyn_serve(dir, host, (int)n);
+    return lyn_serve(dir, host, (int)n, reuse, debug);
 }
 
 int32_t lyn_c_cli_main(int32_t *argc_ptr, char *cmdline, int32_t *cmdlen_ptr) {

@@ -143,6 +143,20 @@ static const char *const COBC_FLAGS[] = {"-b", "-free", "-fstatic-call", "-fec=E
 #endif
     NULL};
 
+static void delete_tree(const char *path, int depth) {
+    struct stat st;
+    if (depth > 8 || lstat(path, &st) != 0) return;
+    if (!S_ISDIR(st.st_mode)) { unlink(path); return; }
+    DIR *dp = opendir(path);
+    struct dirent *de;
+    while (dp && (de = readdir(dp)) != NULL) {
+        char full[PATH_MAX];
+        if (strcmp(de->d_name, ".") && strcmp(de->d_name, "..") && snprintf(full, sizeof(full), "%s/%s", path, de->d_name) < (int)sizeof(full)) delete_tree(full, depth + 1);
+    }
+    if (dp) closedir(dp);
+    rmdir(path);
+}
+
 /* Files of earlier versions of the app; another server may have just written one, so young ones stay */
 static void drop_old(const char *dir, const char *prefix, const char *keep) {
     DIR *dp = opendir(dir);
@@ -152,9 +166,99 @@ static void drop_old(const char *dir, const char *prefix, const char *keep) {
         struct stat st;
         if (strncmp(de->d_name, prefix, strlen(prefix)) != 0 || strstr(de->d_name, keep)) continue;
         if (snprintf(full, sizeof(full), "%s/%s", dir, de->d_name) < (int)sizeof(full) && lstat(full, &st) == 0 &&
-            time(NULL) - st.st_mtime > 600) (void)(S_ISDIR(st.st_mode) ? 0 : unlink(full));
+            time(NULL) - st.st_mtime > 600) delete_tree(full, 0);
     }
     if (dp) closedir(dp);
+}
+
+/* ---- for a debugger: serve --debug ---- */
+
+bool lyn_app_debug_build;
+
+static bool run_tool(const char *const *list, LynBuf *out) {
+    char *argv[16];
+    size_t n = 0;
+    while (list[n] && n < 15) { argv[n] = (char *)list[n]; n++; }
+    argv[n] = NULL;
+    return lyn_run_cobc(argv, out);
+}
+
+/* cobc names the .cob file it was given as the source of the machine code. #line changes that, and cobc takes it only in a
+ * file that went through its preprocessor (.i): so that runs first, and then each line says which line of the .lyncb it is. */
+static bool lines_of_source(const char *cob, const LynVal *map, const char *to) {
+    LynBuf in, out;
+    lynbuf_init(&in); lynbuf_init(&out);
+    lynbuf_puts(&in, ""); lynbuf_puts(&out, "");
+    const char *argv[] = {lyn_cobc(), "-E", "-free", cob, NULL};
+    bool ok = run_tool(argv, &in);
+    size_t at = 0, was = 0;
+    const char *file = "";
+    for (const char *l = in.data; ok && *l;) {
+        size_t len = strcspn(l, "\n");
+        if (strncmp(l, "#line ", 6) == 0) at = (size_t)strtoul(l + 6, NULL, 10);
+        else {
+            if (len && strspn(l, " \t\r") < len) {
+                const LynVal *m = lyn_arr_get(map, at ? at - 1 : 0);
+                const char *f = m ? lyn_obj_get_str(m, "file", cob) : cob;
+                size_t ln = m ? (size_t)lyn_obj_get_int(m, "line", 1) : at;
+                if (ln != was + 1 || strcmp(f, file) != 0) lynbuf_appendf(&out, "#line %zu \"%s\"\n", ln, f);
+                lynbuf_append(&out, l, len);
+                lynbuf_putc(&out, '\n');
+                was = ln;
+                file = f;
+            }
+            at++;
+        }
+        l += len + (l[len] ? 1 : 0);
+    }
+    ok = ok && lyn_write_file_atomic(to, out.data, out.len, 0644);
+    lynbuf_free(&in); lynbuf_free(&out);
+    return ok;
+}
+
+/* The library with what a debugger reads. When this doesn't work, the ordinary build says what is wrong with the app. */
+static bool build_for_debugger(LynApp *app, const char *const *cob, size_t n, const char *lib) {
+    char work[PATH_MAX], tmp[PATH_MAX + 20], syms[PATH_MAX + 20];
+    if (strpbrk(app->root_dir, "\"\\\n") || snprintf(work, sizeof(work), "%s/.lyn-cache/debug_%d", app->root_dir, (int)getpid()) >= (int)sizeof(work) - 60) return false;
+    lyn_mkdir_p(work);
+    snprintf(tmp, sizeof(tmp), "%s/app." LIB_EXT, work);
+    snprintf(syms, sizeof(syms), "%s.dSYM", lib);
+    const char **argv = calloc(n + 24, sizeof(char *));
+    char **made = calloc(n, sizeof(char *));
+    size_t a = 0;
+    argv[a++] = lyn_cobc();
+    for (int i = 0; COBC_FLAGS[i]; i++) argv[a++] = COBC_FLAGS[i];
+    for (int i = 0; LIB_FLAGS[i]; i++) argv[a++] = LIB_FLAGS[i];
+    argv[a++] = "-g";
+    argv[a++] = "-fgen-c-line-directives";
+    argv[a++] = "--save-temps"; /* in the folder where cobc runs */
+    argv[a++] = "-o";
+    argv[a++] = tmp;
+    bool ok = true;
+    for (size_t i = 0; i < n && ok; i++) {
+        const char *base = strrchr(cob[i], '/') + 1;
+        made[i] = malloc(strlen(work) + strlen(base) + 4);
+        sprintf(made[i], "%s/%.*si", work, (int)strlen(base) - 3, base); /* .cob -> .i */
+        argv[a++] = made[i];
+        ok = lines_of_source(cob[i], app->files[i]->line_map, made[i]);
+    }
+    LynBuf out;
+    lynbuf_init(&out);
+    ok = ok && lyn_run_in(work, (char *const *)argv, &out);
+#if defined(__APPLE__)
+    if (ok) { /* the lines are in the .o files, which don't stay: here they come into a folder beside the library */
+        const char *sym[] = {"dsymutil", tmp, "-o", syms, NULL};
+        delete_tree(syms, 0);
+        ok = run_tool(sym, &out);
+    }
+#endif
+    ok = ok && rename(tmp, lib) == 0;
+    lynbuf_free(&out);
+    for (size_t i = 0; i < n; i++) free(made[i]);
+    free(made);
+    free(argv);
+    delete_tree(work, 0);
+    return ok;
 }
 
 /* All generated .cob files in one shared library, made by cobc and kept in .lyn-cache/bin for the next start */
@@ -168,6 +272,10 @@ static bool build_library(LynApp *app, const char *const *cob, size_t n, const c
     snprintf(name, sizeof(name), "app_v3_%.16s", hash);
     snprintf(out_path, cap, "%.*s/%s." LIB_EXT, PATH_MAX - 80, dir, name);
     if (access(out_path, R_OK) == 0) return true;
+    if (lyn_app_debug_build) {
+        if (build_for_debugger(app, cob, n, out_path)) { drop_old(dir, "app_", name); return true; }
+        fprintf(stderr, "[lyn] no breakpoints in .lyncb files: the build for the debugger didn't work\n");
+    }
     /* under another name first: a server that starts at the same moment never loads half a file */
     snprintf(tmp, sizeof(tmp), "%.*s/new_%d_%.16s." LIB_EXT, PATH_MAX - 80, dir, (int)getpid(), hash);
     char **argv = calloc(n + 16, sizeof(char *));
@@ -277,7 +385,7 @@ static void register_components(LynApp *app, const LynVal *ast, const char *file
         /* What browser code calls answers at /_lyn/rpc, and nothing else does */
         for (size_t i = 0; calls && i < calls->u.o.len; i++) lyn_obj_set(app->rpc, calls->u.o.entries[i].key, lyn_clone(calls->u.o.entries[i].val));
         if (lyn_obj_get_bool(c, "is_reactive", false)) {
-            LynVal *code = lyn_browser_code(app->files[index], lyn_obj_get_str(c, "short", ""), NULL, -1, name);
+            LynVal *code = lyn_browser_code(app->files[index], lyn_obj_get_str(c, "short", ""), NULL, -1, name, false);
             const char *js = lyn_obj_get_str(code, "js", "");
             if (*js) lyn_obj_set_str(app->comp_js, name, js);
             lyn_free(code);
@@ -331,6 +439,7 @@ static bool compile_app(LynApp *app, LynVal *errors) {
         lynbuf_init(&all);
         for (int i = 0; COBC_FLAGS[i]; i++) lynbuf_appendf(&all, "%s ", COBC_FLAGS[i]);
         for (int i = 0; LIB_FLAGS[i]; i++) lynbuf_appendf(&all, "%s ", LIB_FLAGS[i]);
+        if (lyn_app_debug_build) lynbuf_puts(&all, "-g ");
         lyn_mkdir_p(gen_dir);
         for (size_t i = 0; i < n; i++) {
             /* the name says where it comes from: src/pages/Index.lyncb -> 07_Index.cob */
@@ -798,8 +907,8 @@ bool lyn_app_scaffold_new(const char *target_dir, char *err, size_t cap) {
     for (int writing = 0; writing < 2; writing++) { /* first look, so nothing half-made stays behind */
         for (const LynRuntimeFile *f = lyn_runtime_files; f->name; f++) {
             if (strncmp(f->name, "new/", 4) != 0) continue;
-            const char *name = strcmp(f->name, "new/gitignore") == 0 ? ".gitignore" : f->name + 4;
-            if (snprintf(p, sizeof(p), "%s/%s", target_dir, name) >= (int)sizeof(p)) { snprintf(err, cap, "The path is too long"); return false; }
+            const char *name = f->name + 4, *dot = strcmp(name, "gitignore") == 0 || strncmp(name, "vscode/", 7) == 0 ? "." : "";
+            if (snprintf(p, sizeof(p), "%s/%s%s", target_dir, dot, name) >= (int)sizeof(p)) { snprintf(err, cap, "The path is too long"); return false; }
             if (!writing && access(p, F_OK) == 0) { snprintf(err, cap, "%s is already there", p); return false; }
             if (writing && !lyn_write_file_atomic(p, f->data, f->len, 0644)) { snprintf(err, cap, "%s can't be written", p); return false; }
         }

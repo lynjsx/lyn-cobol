@@ -1,0 +1,70 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Lyn: full stack (server + browser)",
+      "type": "cppdbg",
+      "request": "launch",
+      "program": "${workspaceFolder}/.lyn-cache/lyncb",
+      "args": [
+        "serve",
+        "--debug",
+        "--port",
+        "8090"
+      ],
+      "cwd": "${workspaceFolder}",
+      "MIMode": "gdb",
+      "osx": {
+        "MIMode": "lldb"
+      },
+      "preLaunchTask": "lyn debugger",
+      "serverReadyAction": {
+        "pattern": "Listening on (https?://\\S+)",
+        "action": "startDebugging",
+        "name": "Lyn: browser for full stack"
+      }
+    },
+    {
+      "name": "Lyn: server only",
+      "type": "cppdbg",
+      "request": "launch",
+      "program": "${workspaceFolder}/.lyn-cache/lyncb",
+      "args": [
+        "serve",
+        "--debug",
+        "--port",
+        "8090"
+      ],
+      "cwd": "${workspaceFolder}",
+      "MIMode": "gdb",
+      "osx": {
+        "MIMode": "lldb"
+      },
+      "preLaunchTask": "lyn debugger"
+    },
+    {
+      "name": "Lyn: browser only",
+      "type": "chrome",
+      "request": "launch",
+      "url": "http://127.0.0.1:8080",
+      "webRoot": "${workspaceFolder}",
+      "skipFiles": [
+        "**/_lyn/**"
+      ],
+      "preLaunchTask": "lyn serve"
+    },
+    {
+      "name": "Lyn: browser for full stack",
+      "type": "chrome",
+      "request": "launch",
+      "url": "http://127.0.0.1:8090",
+      "webRoot": "${workspaceFolder}",
+      "skipFiles": [
+        "**/_lyn/**"
+      ],
+      "presentation": {
+        "hidden": true
+      }
+    }
+  ]
+}

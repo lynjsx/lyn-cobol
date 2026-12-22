@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "lyn_compiler.h"
 #include "lyn_module.h"
+#include "lyn_sourcemap.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -694,97 +695,113 @@ static void call_helper(E *e, const LynVal *h, const LynVal *const *names, size_
     }
 }
 
+/* Where a statement begins: see lyn_sourcemap.h. Nothing written after the mark, or another mark: this one goes. */
+static size_t mark(LynBuf *b, size_t pos) { size_t at = b->len; lynbuf_appendf(b, "\x01%zu\x02", pos); return at; }
+static void settle(LynBuf *b, size_t at) {
+    const char *m = b->data + at, *after = strchr(m, '\x02') + 1;
+    if (*after && *after != '\x01') return;
+    size_t len = (size_t)(after - m);
+    memmove(b->data + at, after, b->len - at - len + 1);
+    b->len -= len;
+}
+
+static void statement(E *e, const LynVal *n, LynBuf *b);
 static void statements(E *e, const LynVal *list, LynBuf *b) {
     for (size_t i = 0; i < LEN(list); i++) {
-        const LynVal *n = AT(list, i);
-        const char *k = KIND(n);
-        size_t pos = (size_t)INT(n, "pos");
-        if (!strcmp(k, "cob_set")) assign(e, n, b);
-        else if (!strcmp(k, "cob_block")) statements(e, lyn_obj_get(n, "stmts"), b);
-        else if (!strcmp(k, "cob_if")) {
-            lynbuf_puts(b, "if(");
-            cond(e, lyn_obj_get(n, "cond"), b);
-            lynbuf_puts(b, "){");
-            statements(e, lyn_obj_get(n, "then"), b);
-            lynbuf_putc(b, '}');
-            if (LEN(lyn_obj_get(n, "else"))) { lynbuf_puts(b, "else{"); statements(e, lyn_obj_get(n, "else"), b); lynbuf_putc(b, '}'); }
-        } else if (!strcmp(k, "cob_settrue")) {
-            const LynVal *c = lyn_field(e->own, STR(lyn_obj_get(n, "target"), "name")), *f = c ? lyn_field(e->own, STR(c, "parent")) : NULL;
-            if (!usable(e, f, pos)) continue;
-            if (e->where == IN_FLOW && *STR(f, "kind")) continue;
-            field_ref(e, f, b);
-            lynbuf_putc(b, '=');
-            js_lit(b, AT(AT(lyn_obj_get(c, "values"), 0), 0));
-            lynbuf_putc(b, ';');
-        } else if (!strcmp(k, "cob_toggle")) {
-            const LynVal *t = lyn_obj_get(n, "target"), *f = IS(t, "id") ? lyn_field(e->own, STR(t, "name")) : NULL;
-            if (!f || strcmp(STR(f, "type"), "num")) { ERR(e, pos, "TOGGLE is for a PIC 9 field: it turns 0 into 1 and back"); continue; }
-            field_ref(e, f, b);
-            lynbuf_puts(b, "=");
-            field_ref(e, f, b);
-            lynbuf_puts(b, "?0:1;");
-        } else if (!strcmp(k, "cob_string")) {
-            const LynVal *t = lyn_obj_get(n, "target"), *f = IS(t, "id") ? lyn_field(e->own, STR(t, "name")) : NULL, *parts = lyn_obj_get(n, "parts");
-            if (!f || strcmp(STR(f, "type"), "str")) { ERR(e, pos, "STRING puts its text INTO a PIC X field"); continue; }
-            if (e->where == IN_FLOW && *STR(f, "kind")) continue;
-            field_ref(e, f, b);
-            lynbuf_puts(b, "=c.stg(");
-            field_ref(e, f, b);
-            lynbuf_putc(b, ',');
-            for (size_t j = 0; j < LEN(parts); j++) {
-                const LynVal *x = AT(parts, j), *v = lyn_obj_get(x, "val"), *d = lyn_obj_get(x, "delim");
-                const LynVal *vf = IS(v, "id") ? lyn_field(e->own, STR(v, "name")) : NULL;
-                bool pad = vf && (!strcmp(STR(vf, "type"), "str") || !strcmp(STR(vf, "type"), "edit")) && !BOOL(vf, "json") && !lyn_obj_has(e->locals, STR(v, "name"));
-                if (j) lynbuf_putc(b, '+');
-                if (d) lynbuf_puts(b, "c.upto(");
-                if (pad) lynbuf_puts(b, "c.pad(");
-                str_expr(e, v, b);
-                if (pad) lynbuf_appendf(b, ",%lld)", (long long)INT(vf, "size"));
-                if (d) { lynbuf_putc(b, ','); str_expr(e, d, b); lynbuf_putc(b, ')'); }
-            }
-            lynbuf_appendf(b, ",%lld);", (long long)INT(f, "size"));
-        } else if (!strcmp(k, "cob_perform")) perform(e, n, b);
-        else if (!strcmp(k, "cob_goback")) lynbuf_puts(b, e->where == IN_FLOW ? "return d;" : e->where == IN_HELPER ? "return R();" : "return;");
-        else if (e->where == IN_FLOW || e->where == IN_HELPER) ERR(e, pos, "This works only in an event, for example in onClick={...}");
-        else if (!strcmp(k, "cob_prevent")) lynbuf_puts(b, "$e.preventDefault();");
-        else if (!strcmp(k, "cob_reload")) lynbuf_puts(b, "location.reload();");
-        else if (!strcmp(k, "cob_nav")) { lynbuf_puts(b, "__lyn.navigate(c.s("); expr(e, lyn_obj_get(n, "url"), b); lynbuf_puts(b, "));"); }
-        else if (!strcmp(k, "cob_rpc") && *STR(n, "local")) {
-            const LynVal *h = lyn_find_prog(e->m, STR(n, "local"), false), *a = lyn_obj_get(n, "args"), *names[32];
-            size_t na = LEN(a) < 32 ? LEN(a) : 32;
-            bool good = true;
-            for (size_t j = 0; j < na; j++) { names[j] = AT(a, j); if (!IS(names[j], "id") && !IS(names[j], "lit")) good = false; }
-            if (!good) { ERR(e, pos, "%s runs in the browser and takes fields after USING", STR(n, "local")); continue; }
-            call_helper(e, h, names, na, pos, b);
-        } else if (!strcmp(k, "cob_rpc")) {
-            const LynVal *a = lyn_obj_get(n, "args"), *ty = lyn_obj_get(n, "types"), *g = lyn_obj_get(n, "giving"), *bad = lyn_obj_get(n, "fail");
-            e->server = true;
-            lynbuf_puts(b, "q=await c.call(");
-            js_str(b, STR(n, "wire"));
-            lynbuf_puts(b, ",[");
-            for (size_t j = 0; j < LEN(a); j++) {
-                if (j) lynbuf_putc(b, ',');
-                lynbuf_puts(b, "c.arg(");
-                expr(e, AT(a, j), b);
-                lynbuf_putc(b, ',');
-                js_str(b, lyn_as_str(AT(ty, j), ""));
-                lynbuf_putc(b, ')');
-            }
-            lynbuf_appendf(b, "],%d);", bad ? 1 : 0);
-            if (bad) lynbuf_puts(b, "if(q.ok){");
-            if (g) {
-                const LynVal *f = IS(g, "id") ? lyn_field(e->own, STR(g, "name")) : NULL;
-                if (!usable(e, f, pos)) continue;
-                field_ref(e, f, b);
-                if (BOOL(f, "json")) lynbuf_puts(b, "=q.val;");
-                else if (!strcmp(STR(f, "type"), "num")) {
-                    if (!strcmp(STR(f, "bin"), "native")) lynbuf_appendf(b, "=c.%s(c.nv(q.val),0,0);", !strcmp(STR(f, "native"), "i32") ? "i32" : "i64");
-                    else lynbuf_appendf(b, "=c.num(c.nv(q.val),%lld,%lld,%d,0,0);", (long long)INT(f, "digits"), (long long)INT(f, "dec"), BOOL(f, "sgn") ? 1 : 0);
-                } else lynbuf_appendf(b, "=c.str(c.s(q.val),%lld);", (long long)INT(f, "size"));
-            }
-            statements(e, lyn_obj_get(n, "ok"), b);
-            if (bad) { lynbuf_puts(b, "}else{"); statements(e, bad, b); lynbuf_putc(b, '}'); }
+        size_t at = mark(b, (size_t)INT(AT(list, i), "pos"));
+        statement(e, AT(list, i), b);
+        settle(b, at);
+    }
+}
+
+static void statement(E *e, const LynVal *n, LynBuf *b) {
+    const char *k = KIND(n);
+    size_t pos = (size_t)INT(n, "pos");
+    if (!strcmp(k, "cob_set")) assign(e, n, b);
+    else if (!strcmp(k, "cob_block")) statements(e, lyn_obj_get(n, "stmts"), b);
+    else if (!strcmp(k, "cob_if")) {
+        lynbuf_puts(b, "if(");
+        cond(e, lyn_obj_get(n, "cond"), b);
+        lynbuf_puts(b, "){");
+        statements(e, lyn_obj_get(n, "then"), b);
+        lynbuf_putc(b, '}');
+        if (LEN(lyn_obj_get(n, "else"))) { lynbuf_puts(b, "else{"); statements(e, lyn_obj_get(n, "else"), b); lynbuf_putc(b, '}'); }
+    } else if (!strcmp(k, "cob_settrue")) {
+        const LynVal *c = lyn_field(e->own, STR(lyn_obj_get(n, "target"), "name")), *f = c ? lyn_field(e->own, STR(c, "parent")) : NULL;
+        if (!usable(e, f, pos)) return;
+        if (e->where == IN_FLOW && *STR(f, "kind")) return;
+        field_ref(e, f, b);
+        lynbuf_putc(b, '=');
+        js_lit(b, AT(AT(lyn_obj_get(c, "values"), 0), 0));
+        lynbuf_putc(b, ';');
+    } else if (!strcmp(k, "cob_toggle")) {
+        const LynVal *t = lyn_obj_get(n, "target"), *f = IS(t, "id") ? lyn_field(e->own, STR(t, "name")) : NULL;
+        if (!f || strcmp(STR(f, "type"), "num")) { ERR(e, pos, "TOGGLE is for a PIC 9 field: it turns 0 into 1 and back"); return; }
+        field_ref(e, f, b);
+        lynbuf_puts(b, "=");
+        field_ref(e, f, b);
+        lynbuf_puts(b, "?0:1;");
+    } else if (!strcmp(k, "cob_string")) {
+        const LynVal *t = lyn_obj_get(n, "target"), *f = IS(t, "id") ? lyn_field(e->own, STR(t, "name")) : NULL, *parts = lyn_obj_get(n, "parts");
+        if (!f || strcmp(STR(f, "type"), "str")) { ERR(e, pos, "STRING puts its text INTO a PIC X field"); return; }
+        if (e->where == IN_FLOW && *STR(f, "kind")) return;
+        field_ref(e, f, b);
+        lynbuf_puts(b, "=c.stg(");
+        field_ref(e, f, b);
+        lynbuf_putc(b, ',');
+        for (size_t j = 0; j < LEN(parts); j++) {
+            const LynVal *x = AT(parts, j), *v = lyn_obj_get(x, "val"), *d = lyn_obj_get(x, "delim");
+            const LynVal *vf = IS(v, "id") ? lyn_field(e->own, STR(v, "name")) : NULL;
+            bool pad = vf && (!strcmp(STR(vf, "type"), "str") || !strcmp(STR(vf, "type"), "edit")) && !BOOL(vf, "json") && !lyn_obj_has(e->locals, STR(v, "name"));
+            if (j) lynbuf_putc(b, '+');
+            if (d) lynbuf_puts(b, "c.upto(");
+            if (pad) lynbuf_puts(b, "c.pad(");
+            str_expr(e, v, b);
+            if (pad) lynbuf_appendf(b, ",%lld)", (long long)INT(vf, "size"));
+            if (d) { lynbuf_putc(b, ','); str_expr(e, d, b); lynbuf_putc(b, ')'); }
         }
+        lynbuf_appendf(b, ",%lld);", (long long)INT(f, "size"));
+    } else if (!strcmp(k, "cob_perform")) perform(e, n, b);
+    else if (!strcmp(k, "cob_goback")) lynbuf_puts(b, e->where == IN_FLOW ? "return d;" : e->where == IN_HELPER ? "return R();" : "return;");
+    else if (e->where == IN_FLOW || e->where == IN_HELPER) ERR(e, pos, "This works only in an event, for example in onClick={...}");
+    else if (!strcmp(k, "cob_prevent")) lynbuf_puts(b, "$e.preventDefault();");
+    else if (!strcmp(k, "cob_reload")) lynbuf_puts(b, "location.reload();");
+    else if (!strcmp(k, "cob_nav")) { lynbuf_puts(b, "__lyn.navigate(c.s("); expr(e, lyn_obj_get(n, "url"), b); lynbuf_puts(b, "));"); }
+    else if (!strcmp(k, "cob_rpc") && *STR(n, "local")) {
+        const LynVal *h = lyn_find_prog(e->m, STR(n, "local"), false), *a = lyn_obj_get(n, "args"), *names[32];
+        size_t na = LEN(a) < 32 ? LEN(a) : 32;
+        bool good = true;
+        for (size_t j = 0; j < na; j++) { names[j] = AT(a, j); if (!IS(names[j], "id") && !IS(names[j], "lit")) good = false; }
+        if (!good) { ERR(e, pos, "%s runs in the browser and takes fields after USING", STR(n, "local")); return; }
+        call_helper(e, h, names, na, pos, b);
+    } else if (!strcmp(k, "cob_rpc")) {
+        const LynVal *a = lyn_obj_get(n, "args"), *ty = lyn_obj_get(n, "types"), *g = lyn_obj_get(n, "giving"), *bad = lyn_obj_get(n, "fail");
+        e->server = true;
+        lynbuf_puts(b, "q=await c.call(");
+        js_str(b, STR(n, "wire"));
+        lynbuf_puts(b, ",[");
+        for (size_t j = 0; j < LEN(a); j++) {
+            if (j) lynbuf_putc(b, ',');
+            lynbuf_puts(b, "c.arg(");
+            expr(e, AT(a, j), b);
+            lynbuf_putc(b, ',');
+            js_str(b, lyn_as_str(AT(ty, j), ""));
+            lynbuf_putc(b, ')');
+        }
+        lynbuf_appendf(b, "],%d);", bad ? 1 : 0);
+        if (bad) lynbuf_puts(b, "if(q.ok){");
+        if (g) {
+            const LynVal *f = IS(g, "id") ? lyn_field(e->own, STR(g, "name")) : NULL;
+            if (!usable(e, f, pos)) return;
+            field_ref(e, f, b);
+            if (BOOL(f, "json")) lynbuf_puts(b, "=q.val;");
+            else if (!strcmp(STR(f, "type"), "num")) {
+                if (!strcmp(STR(f, "bin"), "native")) lynbuf_appendf(b, "=c.%s(c.nv(q.val),0,0);", !strcmp(STR(f, "native"), "i32") ? "i32" : "i64");
+                else lynbuf_appendf(b, "=c.num(c.nv(q.val),%lld,%lld,%d,0,0);", (long long)INT(f, "digits"), (long long)INT(f, "dec"), BOOL(f, "sgn") ? 1 : 0);
+            } else lynbuf_appendf(b, "=c.str(c.s(q.val),%lld);", (long long)INT(f, "size"));
+        }
+        statements(e, lyn_obj_get(n, "ok"), b);
+        if (bad) { lynbuf_puts(b, "}else{"); statements(e, bad, b); lynbuf_putc(b, '}'); }
     }
 }
 
@@ -817,8 +834,9 @@ static void flow(E *e, const LynVal *list, bool all, LynBuf *b) {
             continue;
         }
         int64_t which;
+        size_t at = mark(b, s);
         if (!strcmp(k, "if")) {
-            if (branch_taken(e, n, &which)) { flow(e, lyn_obj_get(n, which ? "then" : "else"), all, b); continue; }
+            if (branch_taken(e, n, &which)) { flow(e, lyn_obj_get(n, which ? "then" : "else"), all, b); settle(b, at); continue; }
             lynbuf_puts(b, "if(");
             flow_cond(e, n, (size_t)INT(n, "cs"), (size_t)INT(n, "ce"), b);
             lynbuf_puts(b, "){");
@@ -828,7 +846,7 @@ static void flow(E *e, const LynVal *list, bool all, LynBuf *b) {
             lynbuf_putc(b, '}');
         } else if (!strcmp(k, "case")) {
             const LynVal *w = lyn_obj_get(n, "whens");
-            if (branch_taken(e, n, &which)) { if (which) flow(e, lyn_obj_get(AT(w, (size_t)which - 1), "body"), all, b); continue; }
+            if (branch_taken(e, n, &which)) { if (which) flow(e, lyn_obj_get(AT(w, (size_t)which - 1), "body"), all, b); settle(b, at); continue; }
             for (size_t j = 0; j < LEN(w); j++) {
                 lynbuf_puts(b, j ? "else if(" : "if(");
                 if (e->where == IN_FLOW && lyn_obj_has(n, "branch") && !BOOL(n, "live")) lynbuf_appendf(b, "$p[\"k%lld\"]===%zu", (long long)INT(n, "branch"), j + 1);
@@ -842,7 +860,7 @@ static void flow(E *e, const LynVal *list, bool all, LynBuf *b) {
                 lynbuf_putc(b, '}');
             }
         } else if (!strcmp(k, "view")) {
-            if (e->where != IN_FLOW) { ERR(e, s, "Markup can't come from here"); continue; }
+            if (e->where != IN_FLOW) { ERR(e, s, "Markup can't come from here"); settle(b, at); continue; }
             char v[16];
             snprintf(v, sizeof(v), "%d", (int)INT(n, "v"));
             lyn_obj_set_bool(e->views, v, true);
@@ -884,6 +902,7 @@ static void flow(E *e, const LynVal *list, bool all, LynBuf *b) {
             statements(e, st, b);
             lyn_free(st);
         }
+        settle(b, at);
     }
 }
 
@@ -932,7 +951,7 @@ static void helper(E *e, const LynVal *h) {
     lynbuf_puts(&b, "}");
     if (LEN(lyn_obj_get(h, "views"))) ERR(e, INT(h, "pos"), "%s has markup, so it can't run inside an event", name);
     flow(&in, lyn_obj_get(h, "flow"), true, &body);
-    lynbuf_appendf(&b, "%sreturn R()}\n", body.data);
+    lynbuf_appendf(&b, "%s\x01\x02return R()}\n", body.data);
     e->tmp = in.tmp;
     lyn_obj_set_str(e->helpers, name, b.data);
     lynbuf_free(&b);
@@ -1024,7 +1043,7 @@ static void event_fn(E *e, const char *attr, const LynVal *action, LynBuf *b) {
         else lynbuf_puts(&in, !strcmp(STR(f, "type"), "num") ? "0;" : BOOL(f, "json") ? "null;" : "\"\";");
     }
     statements(e, list, &in);
-    lynbuf_appendf(b, "%sfunction($s,$p,$e){%s%s}", e->server ? "async " : "", e->server ? "var q;" : "", in.data);
+    lynbuf_appendf(b, "%sfunction($s,$p,$e){%s%s\x01\x02}", e->server ? "async " : "", e->server ? "var q;" : "", in.data);
     lynbuf_free(&in);
     lyn_free(e->temps);
     e->temps = temps;
@@ -1090,7 +1109,7 @@ static void places(E *e, const LynVal *n, LynBuf *texts, LynBuf *attrs, LynBuf *
     }
 }
 
-LynVal *lyn_emit_component(LynModule *m, const LynVal *p, const LynVal *choices, int view, const char *reg_name) {
+LynVal *lyn_emit_component(LynModule *m, const LynVal *p, const LynVal *choices, int view, const char *reg_name, bool debug) {
     E e = {.m = m, .p = p, .own = p, .choices = choices, .state = lyn_obj(), .props = lyn_obj(), .locals = lyn_obj(), .temps = lyn_obj(),
            .helpers = lyn_obj(), .stack = lyn_obj(), .views = lyn_obj(), .where = IN_VIEW};
     const LynVal *views = lyn_obj_get(p, "views"), *fields = lyn_obj_get(p, "fields");
@@ -1140,7 +1159,7 @@ LynVal *lyn_emit_component(LynModule *m, const LynVal *p, const LynVal *choices,
             snprintf(k, sizeof(k), "@%s", STR(f, "name"));
             all_of(tree_child(e.props, k));
         }
-        lynbuf_appendf(&v, "};%sreturn d}\n", fl.data);
+        lynbuf_appendf(&v, "};%s\x01\x02return d}\n", fl.data);
     }
     lynbuf_free(&fl);
 
@@ -1170,7 +1189,14 @@ LynVal *lyn_emit_component(LynModule *m, const LynVal *p, const LynVal *choices,
         lynbuf_puts(&out, "});})();\n");
         for (size_t i = 0; i < e.state->u.o.len; i++) lyn_arr_push(st, lyn_str(e.state->u.o.entries[i].key));
     }
-    lyn_obj_set_str(res, "js", out.data ? out.data : "");
+    char *js = lyn_map_strip(out.data ? out.data : "");
+    lyn_obj_set_str(res, "js", js);
+    free(js);
+    if (any && debug) {
+        js = lyn_map_debug(out.data, m->path, m->src.text, reg_name);
+        lyn_obj_set_str(res, "js_debug", js);
+        free(js);
+    }
     lyn_obj_set(res, "state", st);
     lyn_obj_set(res, "props", any ? lyn_clone(e.props) : lyn_obj());
     lyn_obj_set_bool(res, "needs_blocks", e.blocks);

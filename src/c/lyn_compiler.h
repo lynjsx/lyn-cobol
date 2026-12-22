@@ -45,8 +45,8 @@ LynVal *lyn_component_outline(const LynCompileResult *res);
 
 /* The browser code for what the server drew. choices: { "c3": 1, "p:board.edit": 0, "k1": 2 }, the server's
  * answers to conditions the browser doesn't decide; a branch it didn't take isn't sent. view: which of the
- * component's RETURNs. Gives { js, state[], props{}, needs_blocks, needs_context, needs_server, needs_live }. */
-LynVal *lyn_browser_code(const LynCompileResult *res, const char *component, const LynVal *choices, int view, const char *reg_name);
+ * component's RETURNs. debug: for a page while developing, also js_debug: the same with a source map. Gives { js, state[], props{}, needs_blocks, needs_context, needs_server, needs_live }. */
+LynVal *lyn_browser_code(const LynCompileResult *res, const char *component, const LynVal *choices, int view, const char *reg_name, bool debug);
 
 /* The name under which a program is in the compiled app: prefix-namespace-name, at most 31 characters */
 void lyn_program_symbol(const char *prefix, const char *ns, const char *name, char *out, size_t cap);
@@ -54,6 +54,7 @@ void lyn_program_symbol(const char *prefix, const char *ns, const char *name, ch
 /* cobc: where it is, and running it (argv[0] = lyn_cobc()) without a shell. What it says goes to out. */
 const char *lyn_cobc(void);
 bool        lyn_run_cobc(char *const argv[], LynBuf *out);
+bool        lyn_run_in(const char *dir, char *const argv[], LynBuf *out); /* any program, in that folder */
 
 /* cobc -fsyntax-only on generated source */
 bool lyn_verify_cobol_syntax(const char *cobol_src, const char *tmp_dir, char *err_buf, size_t err_cap);

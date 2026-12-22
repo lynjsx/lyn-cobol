@@ -11,6 +11,8 @@ extern "C" {
 /* Compiles the app in root_dir, opens its database and runs its @Init programs. NULL when something is wrong;
  * *errors_out (free it) says what: array of { code, file, line, message }. */
 LynApp *lyn_app_load(const char *root_dir, LynVal **errors_out);
+/* Set before lyn_app_load: a debugger finds the lines of the .lyncb files in the app */
+extern bool lyn_app_debug_build;
 LynApp *lyn_app_broken(const char *root_dir, const LynVal *errors);
 void    lyn_app_free(LynApp *app);
 /* Compiles only, down to the shared library: touches no data of the app */
