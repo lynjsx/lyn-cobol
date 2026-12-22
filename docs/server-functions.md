@@ -3,7 +3,7 @@
 A program without markup and with a guard above it can be called from an event. Here the two stand in one file:
 
 ```cobol
-*> src/components/LoanCheck.lyncb
+*> ui/components/LoanCheck.lyncb
        IDENTIFICATION DIVISION.
        PROGRAM-ID. LoanCheck.
 

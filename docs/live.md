@@ -3,7 +3,7 @@
 A field with `IS LIVE` follows a channel. When a program sends to it, every open page shows the new value:
 
 ```cobol
-*> src/pages/Scoreboard.lyncb
+*> ui/pages/Scoreboard.lyncb
        IDENTIFICATION DIVISION.
        PROGRAM-ID. Scoreboard.
 

@@ -1,6 +1,6 @@
 # Components, state and events
 
-A program with `RETURN ( ... ).` is a component. In `src/pages` it is a page; elsewhere it is a tag.
+A program with `RETURN ( ... ).` is a component. In `ui/pages` it is a page; elsewhere it is a tag.
 
 ```cobol
        IDENTIFICATION DIVISION.

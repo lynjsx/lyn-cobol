@@ -83,7 +83,7 @@ Give a field `IS STATE`, show it with `value`, and change it with `EVENT-VALUE`:
 It posts to an endpoint, which sends the visitor on:
 
 ```cobol
-*> src/pages/Contact.lyncb
+*> ui/pages/Contact.lyncb
        IDENTIFICATION DIVISION.
        PROGRAM-ID. Contact.
 

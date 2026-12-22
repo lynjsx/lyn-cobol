@@ -1,26 +1,65 @@
 # Studio
 
-`/_lyn/studio` has three tabs. **Overview** shows how many pages, endpoints, components, functions and scheduled
-programs an app has, **Routes** lists the addresses with their pages, and **Components** draws the component graph.
-The rest is JSON:
+`/_lyn/studio` shows what is in the app while you work on it, and lets you try its parts. Its page is the same in
+every Lyn port; `lyncb serve` prints its address.
 
-| | |
+| Tab | |
 |---|---|
-| `/_lyn/studio/api/overview` | pages, tables, queue, schedule |
-| `/_lyn/studio/api/graph` | the component graph |
-| `/_lyn/studio/api/db?table=users` | 100 rows, without password and token columns |
-| `/_lyn/studio/api/queue` | jobs |
-| `/_lyn/studio/api/profiler` | the last 100 requests, and queries |
+| **Overview** | how many pages, endpoints, components, functions and tables; the last compile; the cache's keys, with Forget and Flush; `.env` |
+| **Routes & RPC** | pages, endpoints and functions with their annotations; call a function with JSON values |
+| **Components** | the component graph, below |
+| **Auth & Middleware** | be another account of the users table for a while; which addresses are guarded, and by what |
+| **Database** | tables and their rows, SQL, migrations, the queue |
+| **UI & Generator** | the UI kit, components from GitHub, a CRUD page for a table, bundles to export and install |
+| **Profiler** | the last 100 requests, with their values, headers, answer and SQL |
+| **Diagnostics** | what `lyncb check` finds, without running cobc |
 
-It is for development, for a browser on this computer that asks for `localhost` or `127.0.0.1`. It is off in
-production, behind a proxy, and for requests from another site.
+It is for development, for a browser on this computer that asks for `localhost`, `*.localhost` or an IP address
+(`LYN_STUDIO_HOSTS` adds names, separated by commas). It answers 404 in production, and 403 through a proxy and to
+requests from other sites. What changes something needs `POST` and the header `X-Lyn-Studio: 1`, which only Studio's
+page sends.
+
+## What the tabs do
+
+- **.env**: a value whose name has `SECRET`, `PASS`, `TOKEN`, `KEY`, `PRIVATE`, `CREDENTIAL`, `AUTH` or `DSN` in it
+  shows only its ends (`sk_l••••••••3f9a`; under 8 characters, nothing). **Unmask** asks for the whole value.
+- **RPC**: the call goes to `/_lyn/rpc`, as from a page, so only functions that browser code calls answer.
+- **Impersonation**: up to 50 accounts of the users table (`auth.table`, else `users`). Picking one signs you in as
+  it; **Stop impersonating** signs you in as you were.
+- **Rows**: 25 a page, without the columns of passwords, tokens and other secrets. `lyn_sessions` isn't shown.
+- **SQL**: one statement that only reads runs read-only, and shows its first 200 rows. Anything else runs only with
+  **Allow write queries** ticked.
+- **Migrations**: the `.sql` files of `database/migrations` (lyn.json's `migrations`), in file-name order. **Run** does
+  those not done yet, as one batch; **Rollback** undoes the last batch with the part of each file after a line
+  `-- down`.
+
+```sql
+-- database/migrations/2026_12_22_090000_create_suppliers.sql
+CREATE TABLE suppliers (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL);
+
+-- down
+DROP TABLE suppliers;
+```
+
+- **Queue**: jobs that wait, wait for later, run or failed, and their progress (`LYN-JOB-PROGRESS`). **Work** runs
+  the ready ones; a failed job can be tried again or forgotten. A COBOL app has one queue, `default`.
+- **UI kit**: **Add** copies a component of the kit into `ui/components` (lyn.json's `components`), as `lyncb ui:add`
+  does, with `*> @Namespace("App.Components")`.
+- **Online**: components of a GitHub repository, `lynjsx/cobol-components` unless you name another, with their demo
+  and docs. An install reads every file at one commit and writes it down in `lyn-ui.lock.json` with the file's
+  hashes: commit that file. Installing again at that commit must give the same file, or nothing is written.
+- **CRUD**: a page in `ui/pages` that lists a table (25 rows a page, or a scrolling list), adds a row and deletes
+  one, with `*> @Auth` if you tick it. For a table that isn't there yet, give its fields (`name:string, price:float`):
+  a migration that makes it is written too, for **Run**.
+- **Export** turns a `.lyncb` file of the project into a `lyn-ui/v1` bundle, JSON that **Install** takes in another
+  app.
 
 ## Components: the component graph
 
 Studio reads the `.lyncb` files as they are now, with the same compiler as `lyncb check` (cobc doesn't run), so the
 graph is there also while the app has mistakes.
 
-- Every program with markup is a box: pages (with their address), the layout (`src/pages/Layout.lyncb`) and
+- Every program with markup is a box: pages (with their address), the layout (`ui/pages/Layout.lyncb`) and
   components, in columns from the pages to what they draw. `NotFound` is a page without an address.
 - **Renders**: an arrow from a component to each component tag in its markup, also inside `{...}`, in `.map(...)`
   and in attribute values, labelled with the attributes it gives (`title, level, children`). The layout's dashed
@@ -51,3 +90,10 @@ graph is there also while the app has mistakes.
 ```
 
 Every Lyn port answers it in this shape and draws it with the same view.
+
+## The API
+
+Everything the page shows comes from `/_lyn/studio/api/...` as JSON: `overview`, `routes`, `graph`, `middlewares`,
+`impersonation`, `db/tables`, `db/rows?table=teas`, `migrations`, `queue`, `cache`, `profiler`, `diagnostics`,
+`ui/catalog`, and the calls that change something. Every Lyn port answers the same API; the
+[Admin Console](admin.md) has its own.

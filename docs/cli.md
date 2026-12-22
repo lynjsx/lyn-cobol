@@ -4,7 +4,7 @@
 
 | | |
 |---|---|
-| `lyncb new <dir>` | a new app; a folder that exists is left alone |
+| `lyncb new <dir>` | a new app in the [standard layout](project-structure.md); nothing is written when one of its files is there |
 | `lyncb serve [dir] [--port N] [--host A]` | run it |
 | `lyncb check [dir]` | report mistakes |
 | `lyncb build [dir]` | the same; what was compiled is in `.lyn-cache/` |
@@ -15,16 +15,30 @@
 | `lyncb ui:list` | ready-made components |
 | `lyncb ui:add <Name> [dir]` | copy one into the app |
 | `lyncb service:keygen` | keys for signed requests between services |
+| `lyncb admin:hash` | reads a password, prints `LYN_ADMIN_PASSWORD_HASH` for `.env` |
 | `lyncb split:plan [dir]` | programs with `@Service` |
 | `lyncb lsp` | mistakes while typing, for editors |
 
 ## check
 
 ```text
-src/pages/Index.lyncb:9: WS-NAEM isn't declared in the DATA DIVISION of Index. Did you mean WS-NAME? [UNDEFINED]
+ui/pages/Index.lyncb:9: WS-NAEM isn't declared in the DATA DIVISION of Index. Did you mean WS-NAME? [UNDEFINED]
 ```
 
 It ends with status 1 when something is wrong, so it can stop a build. It opens no database and runs no `@Init`.
+
+## admin:hash
+
+The [Admin Console](admin.md)'s own account, with a hash in `.env` instead of the password:
+
+```bash
+lyncb admin:hash
+Password (10 characters or more), then Enter:
+LYN_ADMIN_PASSWORD_HASH='$lyn-pbkdf2-sha256$600000$...'
+```
+
+It reads the first line of its input, so the password stays out of the shell's history. `lyncb admin:hash < file`
+works too. A password under 10 characters ends with status 1.
 
 ## lyn.json
 
@@ -32,10 +46,12 @@ It ends with status 1 when something is wrong, so it can stop a build. It opens 
 |---|---|
 | `name` | the title of pages without one |
 | `lang` | the language of the pages: `"en"` |
-| `database` | a file, or `":memory:"` |
+| `database` | a file, or `":memory:"`; `lyncb new` writes `database/app.sqlite` |
 | `port` | for `serve` without `--port`; else 8080 |
+| `sources`, `pages`, `components`, `public`, `cache`, `migrations`, `navigation` | the folders, see [Project structure](project-structure.md) |
 | `auth.table`, `auth.id` | the accounts and their key column (`id`), see [Signing in](auth.md) |
 | `sessionCookie` | the name of the cookie |
+| `admin` | `title`, `ability` and `groups` of the [Admin Console](admin.md) |
 
 ## .env
 
@@ -43,11 +59,13 @@ Settings and secrets, one `NAME=value` on a line. What is set in the environment
 
 | | |
 |---|---|
-| `LYN_ENV` | `production` or `development` (the default) |
+| `LYN_ENV` | `production` or `development` (the default); `APP_ENV` when it isn't set |
 | `APP_KEY` | signs sessions and addresses; 32 characters or more |
 | `TRUSTED_PROXIES` | addresses of your own web servers in front |
 | `LYN_JOBS` | `off`: this server runs no jobs and no schedule |
-| `LYN_ADMIN_PASSWORD`, `LYN_ADMIN_USER` | an account for the [Admin Console](admin.md): 10 characters or more; `admin` when no name is set |
-| `LYN_ADMIN_TOKEN` | lets a program into the [Admin Console](admin.md) |
+| `LYN_ADMIN_PASSWORD_HASH`, `LYN_ADMIN_PASSWORD` | the [Admin Console](admin.md)'s own account: a hash from `lyncb admin:hash`, or the password, 10 characters or more |
+| `LYN_ADMIN_USER`, `LYN_ADMIN_EMAIL` | its name; `admin` when none is set |
+| `LYN_ADMIN_TOKEN` | lets a program into the [Admin Console](admin.md): 32 characters or more |
+| `LYN_ADMIN_HOSTS`, `LYN_STUDIO_HOSTS` | more host names, separated by commas, for the console and Studio |
 | `MAIL_DRIVER`, `MAIL_FROM`, `SMTP_HOST`, `SMTP_PORT` | [Mail](mail.md) |
 | `CACHE_DRIVER`, `REDIS_HOST`, `REDIS_PORT` | [Cache](cache.md) |

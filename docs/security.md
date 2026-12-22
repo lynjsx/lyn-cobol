@@ -51,7 +51,7 @@ and functions. One that is misspelled, in the wrong place or in another kind of 
 `LYN-AUTH-LOGIN` takes the account as JSON with an `id`. Name the table in `lyn.json`:
 
 ```json
-{ "name": "Shop", "database": "data/shop.sqlite", "auth": { "table": "users" } }
+{ "name": "Shop", "database": "database/app.sqlite", "auth": { "table": "users" } }
 ```
 
 Then every request looks the account up again: a deleted account is signed out, a changed role counts at once, and a
@@ -70,7 +70,7 @@ TRUSTED_PROXIES=127.0.0.1
 ```
 
 **`serve` runs in development unless `LYN_ENV` (or `APP_ENV`) is `production`.** In production it doesn't start without
-`APP_KEY`, and Studio and reloading are off. Keep `.env` out of git.
+`APP_KEY`, and Studio and reloading are off. Keep `.env` out of git: the `.gitignore` of `lyncb new` does.
 
 Put a web server in front for TLS and for slow or very many visitors: Lyn speaks HTTP/1.1 without TLS, and takes 256
 connections at a time. Requests may have 1 MB, uploads 50 MB.

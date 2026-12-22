@@ -38,7 +38,7 @@ Text from a visitor is cut at the end of the field, never in the middle of a cha
 - mail over TLS, HTML mail
 - sign-in with other sites, second factors
 - databases other than SQLite
-- migrations, and job priorities and delays, from COBOL
+- migrations in production (Studio runs them in development), and job priorities and delays, from COBOL
 - several servers that share live channels or the schedule
 
 ## Not in markup

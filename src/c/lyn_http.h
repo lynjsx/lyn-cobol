@@ -63,6 +63,8 @@ void       lyn_server_stop(LynServer *srv);
 
 /* Forward hooks implemented in lyn_admin.c and lyn_studio.c */
 bool lyn_admin_handle(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp);
+/* How many items the Admin Console lists */
+size_t lyn_admin_count(const LynApp *app);
 bool lyn_studio_handle(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp);
 
 #ifdef __cplusplus

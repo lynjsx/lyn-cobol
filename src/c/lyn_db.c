@@ -542,11 +542,12 @@ LynVal *lyn_migrate_dir(LynDb *db, const char *dir, bool back) {
     if (!db || !lyn_migrator_init(db)) return NULL;
     size_t n = 0;
     char **names = migration_files(dir, &n);
-    LynVal *done = lyn_arr(), *row = lyn_db_query_one(db, "SELECT COALESCE(MAX(batch), 0) AS b FROM _lyn_migrations", NULL);
+    char why[sizeof(db->last_err)] = "";
+    /* BEGIN IMMEDIATE first: a second migrate at the same time (another process) waits, then finds them done */
+    bool ok = lyn_db_begin(db);
+    LynVal *done = lyn_arr(), *row = ok ? lyn_db_query_one(db, "SELECT COALESCE(MAX(batch), 0) AS b FROM _lyn_migrations", NULL) : NULL;
     int64_t batch = lyn_obj_get_int(row, "b", 0) + (back ? 0 : 1);
     lyn_free(row);
-    char why[sizeof(db->last_err)] = "";
-    bool ok = lyn_db_begin(db);
     for (size_t k = 0; ok && k < n; k++) {
         const char *name = names[back ? n - 1 - k : k];
         LynVal *p = lyn_arr(); lyn_arr_push(p, lyn_str(name));

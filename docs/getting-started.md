@@ -22,14 +22,18 @@ Open http://127.0.0.1:8080. The guides write `lyncb` for `./bin/lyncb`: put `bin
 
 | | |
 |---|---|
-| `lyn.json` | name, `database` (a file, or `:memory:`), `port`, `auth.table` |
+| `lyn.json` | name, `database`, `port`, folders, `auth.table` |
 | `.env` | secrets and settings, see [Security](security.md) |
 | `public/` | files served as they are |
-| `src/pages/Index.lyncb` | `/` |
-| `src/pages/About.lyncb` | `/about` |
-| `src/pages/Layout.lyncb` | goes around every page, which stands at `{children}` |
-| `src/pages/NotFound.lyncb` | the 404 page |
-| `src/**/*.lyncb` | components and other programs |
+| `ui/pages/Index.lyncb` | `/` |
+| `ui/pages/About.lyncb` | `/about` |
+| `ui/pages/Layout.lyncb` | goes around every page, which stands at `{children}` |
+| `ui/pages/NotFound.lyncb` | the 404 page |
+| `ui/components/` | components |
+| `ui/**/*.lyncb` | other programs |
+| `database/app.sqlite` | the database; `database/migrations/` |
+
+Every folder and key is in [Project structure and lyn.json](project-structure.md).
 
 ## A page with data
 
@@ -67,5 +71,5 @@ Values go into SQL through `?` and a JSON list, never by `STRING`.
 ## Next
 
 - [Pages and addresses](pages.md), [Components](components.md), [Server functions](server-functions.md)
-- [Database](database.md), [Signing in](auth.md), [Every command](cli.md)
+- [Database](database.md), [Signing in](auth.md), [Every command](cli.md), [Project structure](project-structure.md)
 - Four whole apps are in `examples/`: `./bin/lyncb serve examples/kanban`

@@ -52,9 +52,13 @@ Check every change with `lyncb check <dir>`: it reports unknown fields, calls, c
 
 ## Files
 
-src/pages/Index.lyncb is /, src/pages/About.lyncb is /about, Layout.lyncb goes around pages ({children}),
-NotFound.lyncb is the 404 page. Other .lyncb files in src/ hold components and programs. Compile errors follow from
-anything outside this list; there is no other configuration than lyn.json and .env.
+ui/pages/Index.lyncb is /, ui/pages/About.lyncb is /about, Layout.lyncb goes around pages ({children}),
+NotFound.lyncb is the 404 page. Components go in ui/components; other .lyncb files in ui/ hold programs. Compile
+errors follow from anything outside this list; there is no other configuration than lyn.json and .env.
+
+lyn.json: name, sources (["ui"]), pages, components, public, cache (.lyn-cache), navigation, database
+(database/app.sqlite), migrations (database/migrations, .sql files), port, auth.table, admin. Static files are in
+public/, files programs write in storage/. Old projects with src/ and data/ still work, with a one-line notice.
 
 ## Annotations: in a *> comment of their own, above the program
 
@@ -63,7 +67,9 @@ anything outside this list; there is no other configuration than lyn.json and .e
 - Guards: @Public @Auth @Auth("admin") @Permission("loans.approve") @RateLimit(10, 60)
 - Functions: @Rpc(name) @Params(id: int, name: string) with int, float, string, bool, array, object
 - Other programs: @Endpoint(GET, "/api/x") @Init @Job("type") @Scheduled("30 8 * * 1-5") @Service
-  @Admin(label="Members", renderer="table", group="People")
+  @Admin(title="Members", type="table", group="People"): the Admin Console at /_lyn/admin; type is table, stats,
+  chart, log, detail, form, import, action or custom; @Params make its form. Studio (/_lyn/studio) is for
+  development only.
 
 ## Fields
 

@@ -4,6 +4,7 @@
 #include "lyn_crypto.h"
 #include "lyn_lsp.h"
 #include "lyn_serve.h"
+#include "lyn_http.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -27,6 +28,7 @@ static void print_help(void) {
            "  ui:list                   List built-in UiKit components\n"
            "  ui:add <Name> [dir]       Scaffold a UiKit .lyncb component\n"
            "  service:keygen            Generate RFC 8032 Ed25519 keypair + HMAC service secret\n"
+           "  migrate [dir] [--rollback] [--status]  Apply the migrations folder (or undo the last batch)\n"
            "  admin:hash                Read a password from stdin, print LYN_ADMIN_PASSWORD_HASH for .env\n"
            "  split:plan [dir]          Print microservice split plan from @Service annotations\n"
            "  lsp                       Start LSP 3.17 language server over stdio\n"
@@ -88,6 +90,42 @@ static int admin_hash(void) {
     printf("LYN_ADMIN_PASSWORD_HASH='%s'\n", hash);
     free(hash);
     return 0;
+}
+
+/* lyncb migrate [dir] [--rollback] [--status]: the migrations folder, as Studio's Migrations tab runs it (also in production) */
+static int migrate(int nargs, char **argv) {
+    bool back = false, status = false;
+    const char *dir = ".";
+    for (int i = 1; i < nargs; i++) {
+        if (strcmp(argv[i], "--rollback") == 0) back = true;
+        else if (strcmp(argv[i], "--status") == 0) status = true;
+        else if (argv[i][0] == '-') { fprintf(stderr, "migrate doesn't know %s. Usage: lyncb migrate [dir] [--rollback] [--status]\n", argv[i]); return 1; }
+        else dir = argv[i];
+    }
+    LynVal *errs = NULL;
+    LynApp *app = lyn_app_load(dir, &errs);
+    if (!app) { lyn_print_errors(errs); lyn_free(errs); return 1; }
+    lyn_free(errs);
+    int rc = 0;
+    const char *folder = app->paths && app->paths->migrations[0] ? app->paths->migrations : "database/migrations";
+    if (!app->db) { fprintf(stderr, "The app has no database (\"database\" in lyn.json)\n"); rc = 1; }
+    else if (status) {
+        LynVal *ls = lyn_migrate_dir_status(app->db, folder);
+        for (size_t i = 0; i < lyn_arr_len(ls); i++) {
+            const LynVal *m = lyn_arr_get(ls, i);
+            printf("  %-8s %s\n", lyn_obj_get_str(m, "status", ""), lyn_obj_get_str(m, "migration", ""));
+        }
+        if (!lyn_arr_len(ls)) printf("No migrations in %s\n", lyn_paths_rel(app->paths, folder));
+        lyn_free(ls);
+    } else {
+        LynVal *done = lyn_migrate_dir(app->db, folder, back);
+        if (!done) { fprintf(stderr, "Nothing was changed: %s\n", app->db->last_err); rc = 1; }
+        else if (!lyn_arr_len(done)) printf(back ? "Nothing to roll back\n" : "Nothing to migrate\n");
+        else for (size_t i = 0; i < lyn_arr_len(done); i++) printf("%s %s\n", back ? "Rolled back" : "Migrated", lyn_as_str(lyn_arr_get(done, i), ""));
+        lyn_free(done);
+    }
+    lyn_app_free(app);
+    return rc;
 }
 
 static int serve(int nargs, char **argv) {
@@ -167,7 +205,7 @@ int32_t lyn_c_cli_main(int32_t *argc_ptr, char *cmdline, int32_t *cmdlen_ptr) {
             printf("Functions the browser calls (%zu):\n", app->rpc->u.o.len);
             for (size_t i = 0; i < app->rpc->u.o.len; i++)
                 printf("  %-33s %s\n", app->rpc->u.o.entries[i].key, lyn_as_str(app->rpc->u.o.entries[i].val, ""));
-            printf("Jobs: %zu, admin views: %zu, scheduled programs: %zu\n", app->jobs->u.o.len, lyn_arr_len(app->admin_items), app->schedule.count);
+            printf("Jobs: %zu, admin views: %zu, scheduled programs: %zu\n", app->jobs->u.o.len, lyn_admin_count(app), app->schedule.count);
             lyn_app_free(app);
         }
     } else if (strcmp(cmd, "serve") == 0) {
@@ -190,6 +228,8 @@ int32_t lyn_c_cli_main(int32_t *argc_ptr, char *cmdline, int32_t *cmdlen_ptr) {
         char *hmac = lyn_random_hex(32);
         printf("ED25519_PUBLIC_KEY=%s\nED25519_SECRET_KEY=%s\nSERVICE_HMAC_SECRET=%s\n", pk_b64, sk_b64, hmac);
         free(pk_b64); free(sk_b64); free(hmac);
+    } else if (strcmp(cmd, "migrate") == 0) {
+        rc = migrate(nargs, argv);
     } else if (strcmp(cmd, "admin:hash") == 0) {
         rc = admin_hash();
     } else if (strcmp(cmd, "schedule:list") == 0) {

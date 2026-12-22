@@ -1,6 +1,6 @@
 # Files
 
-Files that a program writes are in `data/storage`, where no address leads. A signed address lets somebody fetch one:
+Files that a program writes are in `storage/`, where no address leads. A signed address lets somebody fetch one:
 
 ```cobol
 *> @Endpoint(POST, "/api/teas/export")

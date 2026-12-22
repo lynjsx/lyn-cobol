@@ -1,0 +1,124 @@
+# Project structure and lyn.json
+
+Every Lyn port (PHP, Go, Python, Ruby, COBOL and the rest) uses the same project layout and the same `lyn.json`
+keys, so a Lyn app looks the same whatever language runs it. This page is the same in every port; only the
+code-entry file and the namespace syntax change. lyn-cobol has no code-entry file: there is no `app/` folder and no
+bootstrap. Server programs are `.lyncb` files beside the pages, and `@Init` programs do what a bootstrap does
+elsewhere (tables, roles). A file names its namespace itself: `*> @Namespace("App.Pages")`.
+
+## The layout
+
+`lyncb new my-app` creates:
+
+```
+my-app/
+├── lyn.json              the project's settings (below)
+├── .env                  APP_ENV, APP_KEY (random), the app's name; never committed
+├── .gitignore            .env, .lyn-cache/, storage/, database/*.sqlite
+├── ui/
+│   ├── pages/            pages: ui/pages/Index.lyncb is /, ui/pages/Layout.lyncb goes around them
+│   └── components/       components the pages use
+├── public/               static files (images, CSS, favicon), served as they are
+└── database/
+    ├── app.sqlite        the SQLite database (made at the first start, gitignored)
+    └── migrations/       migrations: .sql files, run in file-name order
+```
+
+While it runs, the app adds `storage/` (the files programs write with `LYN-STORAGE-PUT`) and `.lyn-cache/` (what
+was compiled, the `file` cache in `.lyn-cache/data`, and `.lyn-cache/mail.log` with `MAIL_DRIVER=log`). Both are
+gitignored.
+
+Other folders under `ui/` are yours: `ui/api/` for endpoints, `ui/billing/` for a team's feature. Every `.lyncb`
+file under a source folder belongs to the project.
+
+## lyn.json
+
+```json
+{
+    "name": "My App",
+    "sources": ["ui"],
+    "pages": "ui/pages",
+    "components": "ui/components",
+    "public": "public",
+    "cache": ".lyn-cache",
+    "navigation": "mpa",
+    "database": "database/app.sqlite",
+    "migrations": "database/migrations",
+    "port": 8080
+}
+```
+
+Every key may be left out; the default is used then. `lyncb new` writes them all so they are easy to find and
+change. Paths are relative to the folder lyn.json is in (absolute paths work too).
+
+| Key | Meaning | Default |
+| --- | --- | --- |
+| `name` | The app's name: the title of pages without one, and the Admin Console's title (`<name> Admin`) | none (pages: `Lyn COBOL App`, the console: `Lyn Admin`) |
+| `sources` | The source folders. A list: a COBOL file names its namespace with `*> @Namespace`, not by its folder. `{"ui": "App.Ui"}` is read too; only its folders count | `["ui"]` |
+| `pages` | The pages folder; `false` for none (`@Endpoint` programs still work) | `pages` (or `Pages`) in the first source folder |
+| `components` | The components folder: where `lyncb ui:add` and Studio's UI kit put components | `components` (or `Components`) in the first source folder |
+| `public` | Static files, served as they are (never dotfiles) | `public` |
+| `cache` | Compiled files and the cache's data | `.lyn-cache` |
+| `navigation` | `"spa"`: links load the next page in the background and keep shared layouts alive; `"mpa"`: every link loads a whole page | `"mpa"` |
+| `database` | The SQLite database, or `":memory:"`. The file and its folder are made at the first start | none: in memory |
+| `migrations` | The migrations folder: Studio's Migrations tab runs its `.sql` files, and its CRUD generator writes there | `database/migrations` |
+| `port` | The port `lyncb serve` listens on unless `--port` is given | `8080` |
+
+lyn-cobol: `"ssr"` is accepted as another name for `"mpa"`. Links always load a whole page: `"spa"` is read and
+Studio shows it, but it changes nothing yet. A migration's part after a line `-- down` undoes it.
+
+Keys only lyn-cobol reads:
+
+| Key | Meaning |
+| --- | --- |
+| `lang` | the language of the pages: `"en"` |
+| `auth.table`, `auth.id` | the accounts and their key column (`id`), see [Signing in](auth.md) |
+| `sessionCookie` | the name of the session cookie (`lyn_session`) |
+| `admin` | `title`, `ability` and `groups` of the [Admin Console](admin.md) |
+
+## Folder names and case
+
+The standard folders are lowercase: `ui/pages`, `ui/components`. A port may keep another case only where its
+language has a hard rule that requires it.
+
+**lyn-cobol has no such rule.** The folder doesn't make the namespace: `ui/pages/Index.lyncb` starts with
+`*> @Namespace("App.Pages")` because it says so, and `ui/components/Tickets.lyncb` with
+`*> @Namespace("App.Components")`. A page uses the components with `*> @Use("App.Components")`. Page and component
+files keep their program's name (`Index.lyncb`, `Tickets.lyncb`); the address of a page comes from its file name in
+`ui/pages`.
+
+## Compatibility
+
+Projects made before this layout keep working unchanged:
+
+- lyn-cobol: a `src/` folder is read when there is no `ui/` and `sources` isn't set, and the server prints one line:
+  `src/ is now ui/: rename the folder (git mv src ui), or keep it with "sources": ["src"] in lyn.json`.
+  `src/Pages` and `src/Components` are found too.
+- lyn-cobol: a project with a `data/` folder, or with its database in `data/`, keeps `data/storage`, `data/cache`
+  and `data/mail.log`, and the server prints one line: `data/ is now database/ (the database), storage/ (files the
+  app writes) and .lyn-cache/ (file cache, mail.log): move them; data/ is used while it is there`.
+- Other ports read their old keys and folders too (for example Lua's `sourceDir`, Java's and OCaml's `title`) and
+  print one line naming the new key or folder.
+
+`lyncb new` only writes the standard layout.
+
+## What `lyncb new` writes
+
+There are no presets: `lyn.json` with every key above, `.env` with `APP_ENV=development`, a random `APP_KEY` and the
+app's name, `.gitignore`, `ui/pages/Index.lyncb` and `ui/pages/Layout.lyncb`, `ui/components/Tickets.lyncb` (buttons
+that count in the browser and a server function), `public/style.css`, and `database/migrations/` (with a `.gitkeep`).
+
+The app's name comes from its folder: `lyncb new my-shop` names it "My Shop" in `lyn.json` and `.env`. Nothing is
+written when one of these files is already there.
+
+## Upgrading an existing project
+
+Nothing has to change. To use the standard layout:
+
+1. `git mv src ui`, and change `"sources"`, `"pages"` or `"components"` in lyn.json if they name `src`. Namespaces
+   stay as they are.
+2. Move the database: `mkdir database && mv data/app.sqlite database/app.sqlite` (or the file `"database"` names),
+   and set `"database": "database/app.sqlite"`.
+3. Move `data/storage` to `storage/`, and delete `data/` (the file cache and `mail.log` start anew in
+   `.lyn-cache/`). The notices go away.
+4. Add the keys you want: `components`, `migrations`, `port`.

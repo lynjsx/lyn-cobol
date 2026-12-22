@@ -197,5 +197,5 @@ In a `*>` comment of their own, above the program:
 | `@Params(id: int, name: string)`, `@Rpc(name)` | server functions |
 | `@Endpoint(GET, "/api/teas")` | an endpoint |
 | `@Init`, `@Job("type")`, `@Scheduled("0 2 * * *")` | at the start, from the queue, by the clock |
-| `@Admin(label="Teas", renderer="table", group="Shop")` | the Admin Console |
+| `@Admin(title="Teas", type="table", group="Shop")` | the [Admin Console](admin.md) |
 | `@Service` | listed by `lyncb split:plan` |

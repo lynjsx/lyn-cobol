@@ -54,7 +54,7 @@ Put a job into the queue, and answer the visitor at once:
 ## What is in the queue
 
 ```cobol
-*> src/pages/JobList.lyncb
+*> ui/pages/JobList.lyncb
 *> @Auth
        IDENTIFICATION DIVISION.
        PROGRAM-ID. JobList.

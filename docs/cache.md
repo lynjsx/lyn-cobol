@@ -38,7 +38,7 @@ CALL "LYN-CACHE-SET" USING WS-KEY WS-CART 600
 | `CACHE_DRIVER` | |
 |---|---|
 | `memory` | in the server; the default, gone after a restart |
-| `file` | `data/cache` |
+| `file` | `.lyn-cache/data` |
 | `redis` | `REDIS_HOST` and `REDIS_PORT`; several servers share it |
 
 There is no call to delete an entry. Set it again with the new value, or let it run out.

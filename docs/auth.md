@@ -5,11 +5,11 @@
 Name it in `lyn.json`, so that every request looks the account up again:
 
 ```json
-{ "name": "Club", "database": "data/club.sqlite", "auth": { "table": "users" } }
+{ "name": "Club", "database": "database/app.sqlite", "auth": { "table": "users" } }
 ```
 
 ```cobol
-*> src/Users.lyncb
+*> ui/Users.lyncb
 *> @Init
        IDENTIFICATION DIVISION.
        PROGRAM-ID. CLUB-USERS.
@@ -38,7 +38,7 @@ Name it in `lyn.json`, so that every request looks the account up again:
 ## The sign-in page
 
 ```cobol
-*> src/pages/Login.lyncb
+*> ui/pages/Login.lyncb
        IDENTIFICATION DIVISION.
        PROGRAM-ID. Login.
 
@@ -107,7 +107,7 @@ Name it in `lyn.json`, so that every request looks the account up again:
 ## Who is it?
 
 ```cobol
-*> src/pages/Me.lyncb
+*> ui/pages/Me.lyncb
 *> @Auth
        IDENTIFICATION DIVISION.
        PROGRAM-ID. Me.

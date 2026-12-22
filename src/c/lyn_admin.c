@@ -754,13 +754,14 @@ static const char *input_of(const char *name, const char *vt) {
     for (const char *p = name; *p && n + 1 < sizeof(lower); p++) lower[n++] = (char)tolower((unsigned char)*p);
     lower[n] = '\0';
     static const char *const PW[] = {"password", "passwd", "secret", "token", NULL};
+    static const char *const DATE[] = {"due_date", "start_date", "end_date", NULL};
     static const char *const URL[] = {"website", "endpoint", "webhook", NULL};
     static const char *const TEXT[] = {"body", "content", "description", "notes", "bio", "message", "reason", "sql", "json", "payload",
                                        "markdown", "html", NULL};
     if (any_of(lower, PW)) return "password";
     if (strstr(lower, "email")) return "email";
-    if (strcmp(lower, "date") == 0 || ends_with(lower, "_date") || ends_with(lower, "date") || strstr(lower, "due_date")) return "date";
-    if (strcmp(lower, "url") == 0 || ends_with(lower, "_url") || ends_with(lower, "url") || any_of(lower, URL)) return "url";
+    if (strcmp(lower, "date") == 0 || ends_with(lower, "_date") || any_of(lower, DATE)) return "date";
+    if (strcmp(lower, "url") == 0 || ends_with(lower, "_url") || any_of(lower, URL)) return "url";
     if (any_of(lower, TEXT)) return "textarea";
     return "text";
 }
@@ -1015,6 +1016,14 @@ static LynVal *discover(const LynApp *app) {
     return items;
 }
 
+/* How many items the console lists (lyncb list) */
+size_t lyn_admin_count(const LynApp *app) {
+    LynVal *items = discover(app);
+    size_t n = lyn_arr_len(items);
+    lyn_free(items);
+    return n;
+}
+
 /* May this user use the item? Its @Permission or @Auth role */
 static bool may_use(const LynApp *app, LynReqCtx *rc, const LynVal *item) {
     const char *ability = lyn_obj_get_str(item, "ability", "");
@@ -1125,7 +1134,8 @@ static void api_schema(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
     lyn_obj_set(o, "text", lyn_port_admin_text());
     lyn_obj_set_str(o, "rpcPath", "/_lyn/rpc");
     lyn_obj_set(o, "studioUrl", lyn_env_is_prod(&app->env) ? lyn_null() : lyn_str("/_lyn/studio"));
-    lyn_obj_set_str(o, "mode", guarded(app) ? "guarded" : "dev-loopback");
+    /* production is never the open mode of this computer: without settings the console refuses, or asks to sign in */
+    lyn_obj_set_str(o, "mode", guarded(app) || lyn_env_is_prod(&app->env) ? "guarded" : "dev-loopback");
     lyn_obj_set_bool(o, "loggedIn", user->type == LYN_OBJ);
     lyn_obj_set_bool(o, "loginAvailable", env_credentials(app) || users_table(app));
     lyn_obj_set(o, "user", user);

@@ -13,4 +13,11 @@
 - **Endpoints** refuse requests from other sites, except GET and HEAD.
 - **Jobs** need a program with `@Job`. `LYN-QUEUE-COMPLETE` is gone.
 - **Requests** over 1 MB (uploads: 50 MB), or with malformed headers, are refused.
-- **Admin Console:** password and token columns are never exported.
+- **Project layout:** nothing has to change; `src/` and `data/` still work, with a one-line notice. To move:
+  `git mv src ui`, the database to `database/app.sqlite` (set `"database"` to it), `data/storage` to `storage/`, then
+  delete `data/`, and the notices go away. See [Project structure](project-structure.md#upgrading-an-existing-project).
+- **Admin Console:** new pages, the same in every Lyn port: a tab for each group, Access Control and Docs. With a
+  users table it asks for a sign-in, of administrators only. `api/call` and `api/export.csv` are gone: the page calls
+  `api/invoke` and makes CSV itself. `lyncb admin:hash` prints `LYN_ADMIN_PASSWORD_HASH`. `@Admin`'s `label` and
+  `renderer` still work; the new names are `title` and `type`.
+- **Studio** has the page every Lyn port shares, with the database, the queue, the cache, migrations and the UI kit.

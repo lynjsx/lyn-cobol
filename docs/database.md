@@ -3,7 +3,7 @@
 SQLite. `lyn.json` names the file:
 
 ```json
-{ "name": "Tea shop", "database": "data/shop.sqlite" }
+{ "name": "Tea shop", "database": "database/app.sqlite" }
 ```
 
 `":memory:"` keeps everything in memory until the server stops.
@@ -13,7 +13,7 @@ SQLite. `lyn.json` names the file:
 Programs with `@Init` run at every start, before the first visitor:
 
 ```cobol
-*> src/Tables.lyncb
+*> ui/Tables.lyncb
 *> @Init
        IDENTIFICATION DIVISION.
        PROGRAM-ID. TEA-TABLES.
@@ -39,7 +39,7 @@ Programs with `@Init` run at every start, before the first visitor:
 ## Rows on a page
 
 ```cobol
-*> src/pages/Teas.lyncb
+*> ui/pages/Teas.lyncb
        IDENTIFICATION DIVISION.
        PROGRAM-ID. Teas.
 
@@ -178,7 +178,9 @@ COBOL can't take a row out of a list. Let SQL do the sums, or walk through the t
 
 ## Changing a table later
 
-There is no migration command for COBOL programs. Add a column in an `@Init` program, after looking whether it is there:
+There is no migration command. In development, [Studio](studio.md#what-the-tabs-do)'s Migrations tab runs the `.sql`
+files of `database/migrations`; nothing runs them in production. An `@Init` program works everywhere: add a column
+after looking whether it is there:
 
 ```cobol
 *> @Init

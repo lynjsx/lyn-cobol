@@ -13,6 +13,9 @@ TRUSTED_PROXIES=127.0.0.1
 
 **Without `LYN_ENV=production` it runs in development**, with Studio, and the Admin Console open to this computer.
 
+In production the Admin Console asks for a sign-in: set `LYN_ADMIN_PASSWORD_HASH`, or give the app a users table
+with administrators, see [Who gets in](admin.md#who-gets-in). With nothing set it answers 403.
+
 ## 2. Look first
 
 ```bash
@@ -38,7 +41,7 @@ Restart=always
 WantedBy=multi-user.target
 ```
 
-The account must be able to write to `/srv/shop/data` and `/srv/shop/.lyn-cache`.
+The account must be able to write to `/srv/shop/database`, `/srv/shop/storage` and `/srv/shop/.lyn-cache`.
 
 When COBOL goes wrong in a way that ends the program, only a worker ends: the server starts another one, and visitors
 wait a moment.
@@ -80,10 +83,10 @@ In production changed files don't restart the app.
 The database is one file. Copy it with SQLite, which is safe while the app runs:
 
 ```bash
-sqlite3 /srv/shop/data/shop.sqlite ".backup /srv/backup/shop.sqlite"
+sqlite3 /srv/shop/database/app.sqlite ".backup /srv/backup/shop.sqlite"
 ```
 
-Copy `data/storage` too.
+Copy `storage/` too.
 
 ## Is it up?
 
