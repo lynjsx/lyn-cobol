@@ -357,15 +357,73 @@ static int parse_fields(const char *spec, CrudField *out, int max, char *err, si
     return *err ? -1 : n;
 }
 
-/* "Product" -> "products", "order_items" stays */
-static void table_of(const char *model, char *out, size_t cap) {
+/* "OrderItem" -> "order_item" */
+static void snake_of(const char *model, char *out, size_t cap) {
     size_t w = 0;
-    for (const char *p = model; *p && w + 2 < cap; p++) {
+    for (const char *p = model; *p && w + 3 < cap; p++) {
         if (isupper((unsigned char)*p) && p != model && w && out[w - 1] != '_') out[w++] = '_';
         out[w++] = (char)tolower((unsigned char)*p);
     }
     out[w] = '\0';
-    if (w && out[w - 1] != 's' && w + 1 < cap) { out[w++] = 's'; out[w] = '\0'; }
+}
+
+/* "Product" -> "products", "Category" -> "categories", "Box" -> "boxes", "order_items" and "news" stay */
+static void table_of(const char *model, char *out, size_t cap) {
+    snake_of(model, out, cap - 3);
+    size_t w = strlen(out);
+    if (!w) return;
+    char last = out[w - 1], before = w > 1 ? out[w - 2] : '\0';
+    if (last == 's') return;
+    if (last == 'y' && !strchr("aeiou", before)) strcpy(out + w - 1, "ies");
+    else if (last == 'x' || last == 'z' || ((last == 'h') && (before == 'c' || before == 's'))) strcpy(out + w, "es");
+    else strcpy(out + w, "s");
+}
+
+/* How a row of an existing table is found and how a new one gets its id: the column "id", a whole number or text
+ * (a UUID, a code). new_id: the SQL that makes one when neither SQLite (INTEGER PRIMARY KEY, a default) nor the form does */
+typedef struct { bool text; char new_id[96]; } CrudId;
+
+static bool crud_id_of(LynDb *db, const char *table, CrudId *id, char *err, size_t cap) {
+    memset(id, 0, sizeof(*id));
+    LynVal *cols = lyn_db_table_info(db, table);
+    const LynVal *col = NULL;
+    int pks = 0;
+    for (size_t i = 0; i < lyn_arr_len(cols); i++) {
+        if (strcmp(lyn_obj_get_str(lyn_arr_get(cols, i), "name", ""), "id") == 0) col = lyn_arr_get(cols, i);
+        pks += lyn_obj_get_int(lyn_arr_get(cols, i), "pk", 0) > 0;
+    }
+    if (!col) {
+        snprintf(err, cap, "The table '%s' has no id column, which a CRUD page finds its rows by", table);
+        lyn_free(cols);
+        return false;
+    }
+    const char *type = lyn_obj_get_str(col, "type", "");
+    bool whole = false;
+    for (const char *p = type; *p && !whole; p++) whole = lyn_strncasecmp(p, "INT", 3) == 0;
+    id->text = !whole;
+    const LynVal *dflt = lyn_obj_get(col, "dflt_value");
+    bool made_by_db = dflt && dflt->type != LYN_NULL;
+    if (!made_by_db && whole && lyn_strcasecmp(type, "INTEGER") == 0 && lyn_obj_get_int(col, "pk", 0) == 1 && pks == 1) {
+        /* INTEGER PRIMARY KEY is the rowid, which SQLite counts up: not in a table WITHOUT ROWID */
+        LynVal *p = lyn_arr();
+        lyn_arr_push(p, lyn_str(table));
+        LynVal *row = lyn_db_query_one(db, "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?", p);
+        lyn_free(p);
+        const char *sql = lyn_obj_get_str(row, "sql", "");
+        bool rowid = true;
+        for (const char *q = sql; *q && rowid; q++)
+            if (lyn_strncasecmp(q, "WITHOUT", 7) == 0) {
+                const char *r = q + 7;
+                while (isspace((unsigned char)*r)) r++;
+                rowid = lyn_strncasecmp(r, "ROWID", 5) != 0;
+            }
+        made_by_db = rowid;
+        lyn_free(row);
+    }
+    if (!made_by_db)
+        snprintf(id->new_id, sizeof(id->new_id), "%s", whole ? "(SELECT COALESCE(MAX(id), 0) + 1 FROM %s)" : "lower(hex(randomblob(16)))");
+    lyn_free(cols);
+    return true;
 }
 
 /* "order_items" -> "OrderItems" */
@@ -386,7 +444,7 @@ static void upper_dash(const char *s, char *out, size_t cap) {
     out[w] = '\0';
 }
 
-static char *crud_source(const char *comp, const char *table, const CrudField *f, int nf, bool virt, bool auth) {
+static char *crud_source(const char *comp, const char *table, const CrudField *f, int nf, bool virt, bool auth, const CrudId *id) {
     char up[80], title[96];
     upper_dash(table, up, sizeof(up));
     studly(table, title, sizeof(title));
@@ -495,15 +553,29 @@ static char *crud_source(const char *comp, const char *table, const CrudField *f
         if (i == 0) lynbuf_appendf(&b, "           IF WS-VALUE = SPACES\n               CALL \"LYN-RPC-THROW\" USING \"%s is required\"\n               GOBACK\n           END-IF\n", f[i].name);
         lynbuf_puts(&b, "           CALL \"LYN-JSON-ADD\" USING WS-VALUES WS-VALUE\n");
     }
-    lynbuf_appendf(&b, "           CALL \"LYN-DB-EXEC\" USING \"INSERT INTO %s (", table);
+    lynbuf_appendf(&b, "           CALL \"LYN-DB-EXEC\" USING \"INSERT INTO %s (%s", table, id->new_id[0] ? "id, " : "");
     for (int i = 0; i < nf; i++) lynbuf_appendf(&b, "%s%s", i ? ", " : "", f[i].name);
     lynbuf_puts(&b, ") VALUES (");
+    if (id->new_id[0]) { lynbuf_appendf(&b, id->new_id, table); lynbuf_puts(&b, ", "); } /* the id: a new one */
     for (int i = 0; i < nf; i++) lynbuf_puts(&b, i ? ", ?" : "?");
     lynbuf_appendf(&b, ")\" WS-VALUES\n           CALL \"LYN-RPC-RETURN-TEXT\" USING \"Added\"\n           GOBACK.\n       END PROGRAM %s-CREATE.\n\n", up);
 
     /* delete */
     lynbuf_appendf(&b, "*> Deletes a row of %s by its id.\n", table);
     lynbuf_puts(&b, auth ? "*> @Auth\n" : "*> @Public\n");
+    if (id->text) {
+        lynbuf_appendf(&b, "*> @Params(id: string)\n       IDENTIFICATION DIVISION.\n       PROGRAM-ID. %s-DELETE.\n\n"
+                           "       DATA DIVISION.\n       WORKING-STORAGE SECTION.\n"
+                           "       01 WS-ID              PIC X(256)   VALUE SPACES.\n"
+                           "       01 WS-VALUES          PIC X(600)   VALUE \"[]\".\n\n"
+                           "       PROCEDURE DIVISION.\n"
+                           "           CALL \"LYN-RPC-ARG-STR\" USING 1 WS-ID\n"
+                           "           CALL \"LYN-JSON-ADD\" USING WS-VALUES WS-ID\n"
+                           "           CALL \"LYN-DB-EXEC\" USING \"DELETE FROM %s WHERE id = ?\" WS-VALUES\n"
+                           "           CALL \"LYN-RPC-RETURN-TEXT\" USING \"Deleted\"\n"
+                           "           GOBACK.\n       END PROGRAM %s-DELETE.\n", up, table, up);
+        return lynbuf_steal(&b);
+    }
     lynbuf_appendf(&b, "*> @Params(id: int)\n       IDENTIFICATION DIVISION.\n       PROGRAM-ID. %s-DELETE.\n\n"
                        "       DATA DIVISION.\n       WORKING-STORAGE SECTION.\n"
                        "       01 WS-ID              BINARY-LONG   VALUE 0.\n"
@@ -535,8 +607,14 @@ static void api_crud(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
     else {
         table_of(model, table, sizeof(table));
         for (size_t i = 0; i < lyn_arr_len(tables) && !exists; i++) exists = strcmp(lyn_as_str(lyn_arr_get(tables, i), ""), table) == 0;
+        char single[80];
+        snake_of(model, single, sizeof(single));
+        for (size_t i = 0; i < lyn_arr_len(tables) && !exists; i++) /* "Person" with a table person, not persons */
+            if (strcmp(lyn_as_str(lyn_arr_get(tables, i), ""), single) == 0) { exists = true; snprintf(table, sizeof(table), "%s", single); }
     }
     lyn_free(tables);
+    CrudId id = {0};
+    if (exists && !crud_id_of(app->db, table, &id, err, sizeof(err))) { free(model); free(spec); fail(resp, 422, err); return; }
     CrudField fields[32];
     int nf = 0;
     if (*spec) nf = parse_fields(spec, fields, 32, err, sizeof(err));
@@ -561,7 +639,7 @@ static void api_crud(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
     char comp[96], path[PATH_MAX], up[80];
     studly(table, comp, sizeof(comp));
     upper_dash(table, up, sizeof(up));
-    char *src = crud_source(comp, table, fields, nf, virt, auth);
+    char *src = crud_source(comp, table, fields, nf, virt, auth, &id);
     LynVal *names = components_of(src, "crud.lyncb", err, sizeof(err));
     if (!names) { free(src); free(model); fail(resp, 500, err); return; }
     lyn_free(names);

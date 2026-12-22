@@ -4079,6 +4079,125 @@ static void test_wrong_keys(void) {
     rm_rf(TMP "/oldkeys");
 }
 
+/* ui/crud in a project of its own layout (lyn.json's sources, pages, migrations and database), on tables that are
+ * there: singular names, ids of text, tables WITHOUT ROWID; and the app builds and works afterwards */
+static R call_fn(LynApp *a, const char *fn, const char *args_json) {
+    char body[600];
+    snprintf(body, sizeof(body), "{\"fn\":\"%s\",\"args\":%s}", fn, args_json);
+    return go(a, "POST", "/_lyn/rpc", body, NULL, (const char *const[]){"X-Lyn-Rpc", "1", NULL});
+}
+
+static void test_crud_layout(void) {
+    printf("[29] ui/crud: lyn.json's folders and database, tables as they are, and the app builds afterwards\n");
+    rm_rf(TMP "/crudapp");
+    put(TMP "/crudapp/lyn.json", "{\"name\": \"Crud\", \"sources\": [\"app\"], \"pages\": \"app/screens\", \"components\": \"app/parts\","
+                                 " \"migrations\": \"db/changes\", \"database\": \"db/crud.sqlite\"}");
+    put(TMP "/crudapp/.env", "APP_KEY=0123456789abcdef0123456789abcdef0123456789abcdef\n");
+    put(TMP "/crudapp/app/screens/Index.lyncb", HELLO_SRC);
+    LynVal *errs = NULL;
+    LynApp *a = lyn_app_load(TMP "/crudapp", &errs);
+    CHECK(a != NULL, "the app loads: %s", errs ? lyn_json_stringify(errs) : "");
+    lyn_free(errs);
+    if (!a) return;
+    CHECK(exists(TMP "/crudapp/db/crud.sqlite"), "its database is lyn.json's");
+    lyn_db_exec_script(a->db,
+        "CREATE TABLE person (id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP);"
+        "CREATE TABLE tags (id TEXT PRIMARY KEY, label TEXT) WITHOUT ROWID;"
+        "CREATE TABLE codes (id TEXT PRIMARY KEY DEFAULT (lower(hex(randomblob(8)))), label TEXT);"
+        "CREATE TABLE counters (id INTEGER PRIMARY KEY, n INTEGER) without   rowid;"
+        "CREATE TABLE plain_ints (id INT PRIMARY KEY, n INTEGER);"
+        "CREATE TABLE odd (code TEXT PRIMARY KEY, label TEXT);");
+    static const struct { const char *body, *table, *component, *path; bool migration; } OK[] = {
+        {"{\"model\":\"Person\"}", "person", "Person", "app/screens/Person.lyncb", false},
+        {"{\"model\":\"tags\"}", "tags", "Tags", "app/screens/Tags.lyncb", false},
+        {"{\"model\":\"codes\"}", "codes", "Codes", "app/screens/Codes.lyncb", false},
+        {"{\"model\":\"Counter\"}", "counters", "Counters", "app/screens/Counters.lyncb", false},
+        {"{\"model\":\"plain_ints\"}", "plain_ints", "PlainInts", "app/screens/PlainInts.lyncb", false},
+        {"{\"model\":\"Category\",\"fields\":\"name\"}", "categories", "Categories", "app/screens/Categories.lyncb", true},
+        {"{\"model\":\"Box\",\"fields\":\"label\"}", "boxes", "Boxes", "app/screens/Boxes.lyncb", true},
+        {"{\"model\":\"Branch\",\"fields\":\"label\"}", "branches", "Branches", "app/screens/Branches.lyncb", true},
+        {"{\"model\":\"Day\",\"fields\":\"label\"}", "days", "Days", "app/screens/Days.lyncb", true},
+        {"{\"model\":\"news\",\"fields\":\"title\"}", "news", "News", "app/screens/News.lyncb", true},
+    };
+    for (size_t i = 0; i < sizeof(OK) / sizeof(OK[0]); i++) {
+        R r = go(a, "POST", "/_lyn/studio/api/ui/crud", OK[i].body, NULL, STUDIO);
+        CHECK(r.status == 200 && strcmp(lyn_obj_get_str(r.json, "table", ""), OK[i].table) == 0 && strcmp(lyn_obj_get_str(r.json, "component", ""), OK[i].component) == 0 &&
+              strcmp(lyn_obj_get_str(r.json, "path", ""), OK[i].path) == 0 && lyn_obj_has(r.json, "migration") == OK[i].migration,
+              "ui/crud %s: table %s, %s%s: %s", OK[i].body, OK[i].table, OK[i].path, OK[i].migration ? ", a migration" : ", no migration", r.body);
+        done(&r);
+    }
+    R r = go(a, "POST", "/_lyn/studio/api/ui/crud", "{\"model\":\"odd\"}", NULL, STUDIO);
+    CHECK(r.status == 422 && strstr(err_of(&r), "has no id column"), "a table without an id column: 422: %s", r.body);
+    done(&r);
+    LynVal *migs = lyn_arr();
+    lyn_source_files(TMP "/crudapp/db/changes", migs);
+    lyn_free(migs);
+    char cmd[400];
+    snprintf(cmd, sizeof(cmd), "test $(ls %s/crudapp/db/changes | grep -c '_create_') -eq 5 && ! ls %s/crudapp/db/changes | grep -q 'person\\|tags\\|counters'"
+                               " && test ! -e %s/crudapp/database && test ! -e %s/crudapp/ui", TMP, TMP, TMP, TMP);
+    CHECK(system(cmd) == 0, "migrations in lyn.json's folder, one for each new table and none for a table that is there; nothing in database/ or ui/");
+    lyn_app_free(a);
+
+    /* the app builds with the new pages, and they work */
+    errs = NULL;
+    a = lyn_app_load(TMP "/crudapp", &errs);
+    char *why = errs ? lyn_json_stringify(errs) : NULL;
+    CHECK(a != NULL, "the app builds with the generated pages: %.2000s", why ? why : "");
+    free(why);
+    lyn_free(errs);
+    if (!a) return;
+    CHECK(status_of(a, "POST", "/_lyn/studio/api/migrations/run", "{}", NULL, STUDIO) == 200, "the new tables' migrations run");
+    r = call_fn(a, "PERSON-CREATE", "[\"Ann\",\"ann@example.com\"]");
+    CHECK(r.status == 200, "Person: add: %s", r.body);
+    done(&r);
+    r = go(a, "GET", "/person", NULL, NULL, NULL);
+    CHECK(r.status == 200 && strstr(r.body, "ann@example.com"), "Person: the page lists it");
+    done(&r);
+    r = call_fn(a, "TAGS-CREATE", "[\"red\"]");
+    CHECK(r.status == 200, "Tags (text ids, WITHOUT ROWID): add: %s", r.body);
+    done(&r);
+    LynVal *row = lyn_db_query_one(a->db, "SELECT id FROM tags WHERE label = 'red'", NULL);
+    const char *tid = lyn_obj_get_str(row, "id", "");
+    CHECK(strlen(tid) == 32 && strspn(tid, "0123456789abcdef") == 32, "the new row got an id of text: %s", tid);
+    char args[100];
+    snprintf(args, sizeof(args), "[\"%s\"]", tid);
+    r = call_fn(a, "TAGS-DELETE", args);
+    CHECK(r.status == 200, "Tags: delete by the text id: %s", r.body);
+    done(&r);
+    lyn_free(row);
+    row = lyn_db_query_one(a->db, "SELECT COUNT(*) AS n FROM tags", NULL);
+    CHECK(lyn_obj_get_int(row, "n", -1) == 0, "and it is gone");
+    lyn_free(row);
+    r = go(a, "GET", "/tags", NULL, NULL, NULL);
+    CHECK(r.status == 200, "Tags: the page");
+    done(&r);
+    r = call_fn(a, "CODES-CREATE", "[\"x\"]");
+    row = lyn_db_query_one(a->db, "SELECT id FROM codes", NULL);
+    CHECK(r.status == 200 && strlen(lyn_obj_get_str(row, "id", "")) == 16, "Codes: the database's default makes the id: %s", lyn_obj_get_str(row, "id", ""));
+    lyn_free(row);
+    done(&r);
+    for (int i = 0; i < 2; i++) { r = call_fn(a, "COUNTERS-CREATE", "[\"5\"]"); CHECK(r.status == 200, "Counters (WITHOUT ROWID, whole ids): add: %s", r.body); done(&r); }
+    row = lyn_db_query_one(a->db, "SELECT group_concat(id) AS ids FROM (SELECT id FROM counters ORDER BY id)", NULL);
+    CHECK(strcmp(lyn_obj_get_str(row, "ids", ""), "1,2") == 0, "ids 1 and 2: %s", lyn_obj_get_str(row, "ids", ""));
+    lyn_free(row);
+    r = call_fn(a, "COUNTERS-DELETE", "[1]");
+    CHECK(r.status == 200, "Counters: delete 1");
+    done(&r);
+    r = call_fn(a, "PLAIN-INTS-CREATE", "[\"7\"]");
+    row = lyn_db_query_one(a->db, "SELECT id FROM plain_ints", NULL);
+    CHECK(r.status == 200 && lyn_obj_get_int(row, "id", 0) == 1, "INT PRIMARY KEY (not the rowid): the id is counted, not left empty");
+    lyn_free(row);
+    done(&r);
+    r = call_fn(a, "CATEGORIES-CREATE", "[\"Tea\"]");
+    CHECK(r.status == 200, "Categories (a new table): add: %s", r.body);
+    done(&r);
+    r = go(a, "GET", "/categories", NULL, NULL, NULL);
+    CHECK(r.status == 200 && strstr(r.body, "Tea"), "and its page lists it");
+    done(&r);
+    lyn_app_free(a);
+    rm_rf(TMP "/crudapp");
+}
+
 /* A port that is taken, and a "port" in lyn.json that isn't one: lyncb serve says so and stops */
 static void test_ports(void) {
     printf("[21] ports\n");
@@ -4139,6 +4258,7 @@ int main(int argc, char **argv) {
     test_profiler_units();
     test_profiler();
     test_wrong_keys();
+    test_crud_layout();
     test_project_odds();
     LynApp *app = load_fixture(TMP "/app");
     test_shared_pages(app);

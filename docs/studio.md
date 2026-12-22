@@ -61,9 +61,13 @@ DROP TABLE suppliers;
   environment (no `.env`, no keys or tokens), 90 seconds to compile and 10 to run, 4 MB of output. Then it and what it
   started are stopped. One run of a demo at a time. The page shows it in `<iframe sandbox="allow-scripts">`, where it
   reaches neither Studio nor the app. That is a layer, not a container: the process runs as you.
-- **CRUD**: a page in `ui/pages` that lists a table (25 rows a page, or a scrolling list), adds a row and deletes
-  one, with `*> @Auth` if you tick it. For a table that isn't there yet, give its fields (`name:string, price:float`):
-  a migration that makes it is written too, for **Run**.
+- **CRUD**: a page in `ui/pages` (lyn.json's `pages`) that lists a table (25 rows a page, or a scrolling list), adds
+  a row and deletes one, with `*> @Auth` if you tick it. A table that is there is used as it is, also under its own
+  name (`Person` with a table `person`), and gets no migration. It needs a column `id`: a whole number, or text (a
+  UUID, a code), also in a table `WITHOUT ROWID`. A new row's id comes from SQLite (`INTEGER PRIMARY KEY`, a
+  default); else the page makes one: the next number, or 32 random hexadecimal digits. For a table that isn't there
+  yet, give its fields (`name:string, price:float`): a migration that makes it is written to lyn.json's `migrations`,
+  for **Run**. The name is made plural as in English (`Category`: `categories`, `Box`: `boxes`).
 - **Export** turns a `.lyncb` file of the project into a `lyn-ui/v1` bundle, JSON that **Install** takes in another
   app.
 
