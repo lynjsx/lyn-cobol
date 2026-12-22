@@ -125,8 +125,15 @@ export async function chrome(port) {
       return {
         errors, js,
         async go(url) { const l = new Promise(r => loads.push(r)); await send('Page.navigate', { url }); await l; },
-        /** Waits until the expression is true */
-        async until(e, what = e) { for (let i = 0; i < 200; i++) { if (await js(e)) return; await sleep(25); } throw new Error(`never came true: ${what}`); },
+        /** Waits until the expression is true (while a page is being left or loaded, document.body may be null for a moment) */
+        async until(e, what = e) {
+          let last = '';
+          for (let i = 0; i < 200; i++) {
+            try { if (await js(e)) return; } catch (err) { last = ` (${err.message})`; }
+            await sleep(25);
+          }
+          throw new Error(`never came true: ${what}${last}`);
+        },
       };
     },
     async close() {
