@@ -25,6 +25,13 @@ check((await run(['check', right])).out.startsWith('OK'), 'and nothing about a r
 const later = program('FIRST-ONE', field.replace(' IS STATE', ''), '           GOBACK.') + program('SECOND-ONE', '       01 WS-T               PIC X(9)    VALUE "abc".\n       01 WS-L               BINARY-LONG VALUE 0.', '           COMPUTE WS-L = FUNCTION LENGTH(FUNCTION TRIM(WS-T)) * 2\n           GOBACK.');
 const sums = await run(['check', app('check-later', { 'src/pages/Index.lyncb': page('<p>x</p>'), 'src/Later.lyncb': later })]);
 check(sums.code === 0, 'only the second program of a file calculates', sums.out);
+// studio:demo is Studio's: it prints a demo app's page / from a process of its own
+const usage = await run(['studio:demo']);
+check(usage.code === 1 && /Usage: lyncb studio:demo/.test(usage.out), 'studio:demo without a folder says how', usage.out);
+const drawn = await run(['studio:demo', right]);
+check(drawn.code === 0 && /<!DOCTYPE html>/.test(drawn.out) && /<p[^>]*>(<!--pe:t:0-->)?1<\/p>/.test(drawn.out), 'studio:demo prints the page', drawn.out.slice(0, 300));
+const broken = await run(['studio:demo', app('check-demo', { 'src/pages/Index.lyncb': page('<p><b>x</p>') })]);
+check(broken.code === 3 && !/<!DOCTYPE/.test(broken.out), 'studio:demo of a page that does not compile: 3, and no page', broken.out.slice(0, 300));
 const kit = (await run(['ui:list'])).out.match(/^ +\w+/gm).map(x => x.trim());
 check(kit.length >= 9, 'the kit has components', kit);
 for (const name of kit) { const r = await run(['ui:add', name, right]); check(r.code === 0, `ui:add ${name}`, r.out); }

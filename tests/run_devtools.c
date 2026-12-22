@@ -1744,8 +1744,12 @@ static void test_demos(LynApp *app) {
     put(inside, "old");
     struct timespec ts[2] = {{time(NULL) - 2 * 86400, 0}, {time(NULL) - 2 * 86400, 0}};
     utimensat(AT_FDCWD, old_demo, ts, AT_SYMLINK_NOFOLLOW);
+    char old_lock[PATH_MAX];
+    snprintf(old_lock, sizeof(old_lock), "%s/StudioDemo000000000001.lock", lockp);
+    put(old_lock, "");
+    utimensat(AT_FDCWD, old_lock, ts, AT_SYMLINK_NOFOLLOW);
     r = demo_of(app, "demo/Index.lyncb");
-    CHECK(r.status == 200 && !exists(old_demo), "a demo older than a day: removed");
+    CHECK(r.status == 200 && !exists(old_demo) && !exists(old_lock), "a demo and a lock file older than a day: removed");
     done(&r);
     r = demo_of(app, "Missing.lyncb");
     CHECK(r.status == 500 && demo_headers_ok(&r), "a demo that isn't there: 500, the same headers");
