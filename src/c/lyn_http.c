@@ -2,6 +2,7 @@
 #define _DARWIN_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #include "lyn_http.h"
+#include "lyn_devtools.h"
 #include "lyn_cobol_abi.h"
 
 #include "lyn_crypto.h"
@@ -90,25 +91,6 @@ const char *lyn_http_header(const LynVal *headers, const char *name) {
     return NULL;
 }
 
-static bool is_loopback_ip(const char *ip) {
-    if (!ip) return false;
-    return strncmp(ip, "127.", 4) == 0 || strcmp(ip, "::1") == 0 || strcmp(ip, "::ffff:127.0.0.1") == 0;
-}
-
-/* "localhost:8080", "127.0.0.1", "[::1]:8080" */
-static bool host_is_local(const char *host) {
-    char h[64];
-    size_t n = 0;
-    if (!host) return false;
-    if (host[0] == '[') return strncmp(host, "[::1]", 5) == 0 && (host[5] == '\0' || host[5] == ':');
-    for (; host[n] && host[n] != ':'; n++) {
-        if (n + 1 >= sizeof(h)) return false;
-        h[n] = (char)tolower((unsigned char)host[n]);
-    }
-    h[n] = '\0';
-    return strcmp(h, "localhost") == 0 || strcmp(h, "127.0.0.1") == 0;
-}
-
 /* True when the browser says the request comes from another site, or the Origin is not the host that
  * was asked. A request with neither header is no browser's: cross-site forgery needs a browser. */
 bool lyn_http_is_cross_site(const LynVal *req) {
@@ -130,12 +112,8 @@ bool lyn_http_dev_allowed(const LynApp *app, const LynVal *req, const char **why
     if (!why) why = &dummy;
     LynVal *hdrs = lyn_obj_get(req, "headers");
     if (!app || lyn_env_is_prod(&app->env)) { *why = "off in production"; return false; }
-    if (!is_loopback_ip(lyn_obj_get_str(req, "peer", lyn_obj_get_str(req, "ip", ""))) ||
-        !is_loopback_ip(lyn_obj_get_str(req, "ip", ""))) { *why = "only for this computer"; return false; }
-    if (lyn_http_header(hdrs, "X-Forwarded-For") || lyn_http_header(hdrs, "X_Forwarded_For") ||
-        lyn_http_header(hdrs, "Forwarded") || lyn_http_header(hdrs, "X-Real-IP") ||
-        lyn_http_header(hdrs, "X-Forwarded-Host") || lyn_http_header(hdrs, "Via")) { *why = "not through a proxy"; return false; }
-    if (!host_is_local(lyn_http_header(hdrs, "Host"))) { *why = "only as localhost"; return false; }
+    if (!lyn_local_visitor(req)) { *why = "only for this computer, not through a proxy or a tunnel"; return false; }
+    if (!lyn_is_local_host(lyn_http_header(hdrs, "Host"))) { *why = "only as localhost"; return false; }
     if (lyn_http_is_cross_site(req)) { *why = "not from another site"; return false; }
     return true;
 }

@@ -2,6 +2,8 @@
 // node tests/test_security.mjs       (numbers: the findings of 18 December 2026)
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 import { LYNCB, app, ask, check, done, program, rpc, run, same, serve } from './lib.mjs';
 
@@ -179,7 +181,14 @@ try {
   const guestPage = await admin('/_lyn/admin');
   check(isLogin(guestPage) && !guestPage.text.includes('adminList'), 'S3: in development, with accounts, a guest gets the sign-in page and nothing of the console', guestPage.text.slice(0, 200));
   check(guestPage.text.includes('"name":"Ann"') && !/"name":"(Sam|Mia|Rob)"/.test(guestPage.text), 'S3: its quick sign-in lists the administrators only', guestPage.text.match(/devAccounts.{0,200}/)?.[0]);
-  const strangers = [['a foreign Host', { Host: 'evil.example' }], ['a Host that only begins right', { Host: '127.0.0.1.evil.example' }], ...CROSS, ['through a proxy', { 'X-Forwarded-For': '127.0.0.1' }]];
+  // A tunnel on this computer (ngrok, cloudflared, ssh -L to a proxy...) connects from 127.0.0.1 for anyone on the internet:
+  // every header that names the visitor must name this computer too, in any spelling
+  const TUNNELS = [...['X-Forwarded-For', 'X-Real-IP', 'CF-Connecting-IP', 'True-Client-IP', 'X-Client-IP', 'X-Cluster-Client-IP', 'Fly-Client-IP'].map(h => [`through a tunnel (${h})`, { [h]: '203.0.113.7' }]),
+    ['through a tunnel (Forwarded)', { Forwarded: 'for=203.0.113.7;proto=https' }], ['through a tunnel (X_Forwarded_For)', { X_Forwarded_For: '203.0.113.7' }],
+    ['through a tunnel (X.Real.IP)', { 'X.Real.IP': '203.0.113.7' }], ['a proxy that names this computer, then another', { 'X-Forwarded-For': '127.0.0.1, 203.0.113.7' }],
+    ['a hop that hides the address', { 'X-Forwarded-For': 'unknown' }], ['a hop that is not an address', { 'X-Forwarded-For': '127.1' }], ['Forwarded with an open quote', { Forwarded: 'for="127.0.0.1:;for=203.0.113.7' }],
+    ['the tunnel\'s own name in X-Forwarded-Host', { 'X-Forwarded-Host': 'abc.trycloudflare.com' }]];
+  const strangers = [['a foreign Host', { Host: 'evil.example' }], ['a Host that only begins right', { Host: '127.0.0.1.evil.example' }], ...CROSS, ...TUNNELS];
   for (const url of ['/_lyn/admin', '/_lyn/admin/login', '/_lyn/admin/api/schema', '/_lyn/admin/api/rbac', '/_lyn/studio', '/_lyn/studio/api/db/rows?table=users', '/_lyn/studio/api/overview', '/_lyn/hmr'])
     for (const [what, h] of strangers) same((await admin(url, h)).status, 403, `S3: ${url} with ${what}`);
   for (const [what, h] of strangers) {
@@ -189,6 +198,63 @@ try {
   for (const [body, want, what] of [[{}, 422, 'no id'], [{ id: 3 }, 403, 'a member'], [{ id: 4 }, 403, 'an account without a role'], [{ id: '99' }, 403, 'nobody'], [{ id: [1] }, 422, 'a list'], ['{', 422, 'broken JSON']])
     same((await post('dev-login', body)).status, want, `S3: dev-login with ${what}`);
   same((await post('dev-login', { id: 1 }, { 'X-Lyn-Admin': '' })).status, 403, 'S3: dev-login needs the header');
+  // a proxy on this computer for a browser on this computer: only loopback addresses, the same Host
+  same((await admin('/_lyn/studio/api/overview', { 'X-Lyn-Studio': '1', 'X-Forwarded-For': '127.0.0.1', 'X-Real-IP': '::1', Forwarded: 'for="[::1]:4711"', 'X-Forwarded-Host': `127.0.0.1:${PORT}` })).status, 200, 'S3: a local proxy for a local browser is this computer');
+  // the attacker behind a tunnel whose name is allowed: its Host, its addresses, a matching https Origin
+  const tunnel = { Host: 'abc.ngrok-free.app', 'X-Forwarded-For': '203.0.113.7', 'X-Forwarded-Proto': 'https', Origin: 'https://abc.ngrok-free.app', 'Sec-Fetch-Site': 'same-origin' };
+  for (const [what, h] of [['the tunnel', tunnel], ['the tunnel with Host rewritten to localhost', { ...tunnel, Host: `localhost:${PORT}`, 'X-Forwarded-Host': 'abc.ngrok-free.app', Origin: `http://localhost:${PORT}` }]]) {
+    const r = await post('dev-login', { id: 1 }, h);
+    check(r.status === 403 && !r.cookie, `S3: no quick sign-in for the attacker behind ${what}`, `${r.status} ${r.text}`);
+  }
+  // raw requests: what fetch and http.request won't send (repeated lines, bytes that aren't UTF-8)
+  const raw = (head, body = '', host = '127.0.0.1') => new Promise((done, fail) => {
+    const c = net.connect(PORT, host, () => c.end(Buffer.from(head.join('\r\n') + '\r\n\r\n' + body, 'latin1')));
+    let got = '';
+    c.on('data', d => got += d.toString('latin1'));
+    c.on('end', () => done({ status: Number(got.split(' ')[1]) || 0, head: got.split('\r\n\r\n')[0], text: got }));
+    c.on('error', fail);
+    c.setTimeout(15000, () => c.destroy(new Error('no answer')));
+  });
+  const HOST = `Host: 127.0.0.1:${PORT}`;
+  for (const [what, lines] of [
+    ['X-Forwarded-For twice, the second remote', [HOST, 'X-Forwarded-For: 127.0.0.1', 'X-Forwarded-For: 203.0.113.7']],
+    ['X-Real-IP twice, the second remote', [HOST, 'X-Real-IP: ::1', 'X-Real-IP: 203.0.113.7']],
+    ['Forwarded twice, the second remote', [HOST, 'Forwarded: for=127.0.0.1', 'Forwarded: for=203.0.113.7']],
+    ['an odd spelling (x_forwarded_for)', [HOST, 'x_forwarded_for: 203.0.113.7']],
+    ['an odd spelling (CF.Connecting.IP)', [HOST, 'CF.Connecting.IP: 203.0.113.7']],
+    ['an IPv6 hop with a port', [HOST, 'X-Forwarded-For: [2001:db8::1]:443']],
+    ['a Host that is not UTF-8', [`Host: 127.0.0.1\xff\xfe:${PORT}`]],
+    ['an Origin that is not UTF-8', [HOST, 'Origin: http://127.0.0.1\xff']],
+    ['a Sec-Fetch-Site that is not UTF-8', [HOST, 'Sec-Fetch-Site: same\xe9origin']],
+  ]) for (const url of ['/_lyn/studio/api/overview', '/_lyn/admin/login', '/_lyn/admin/api/dev-login']) {
+    const isPost = url.endsWith('dev-login');
+    const head = [`${isPost ? 'POST' : 'GET'} ${url} HTTP/1.1`, ...lines, 'X-Lyn-Admin: 1', 'X-Lyn-Studio: 1', 'Connection: close', ...(isPost ? ['Content-Type: application/json', 'Content-Length: 8'] : [])];
+    const r = await raw(head, isPost ? '{"id":1}' : '');
+    check([400, 403].includes(r.status) && !/set-cookie/i.test(r.head), `S3: ${url}, ${what}: refused, not a 500 or a session`, r.text.slice(0, 200));
+  }
+  // the same requests without the odd part are answered: the refusals above are the rule's, not the server's
+  same((await raw([`GET /_lyn/studio/api/overview HTTP/1.1`, HOST, 'X-Forwarded-For: 127.0.0.1', 'X-Forwarded-For: ::1', 'X-Lyn-Studio: 1', 'Connection: close'])).status, 200, 'S3: X-Forwarded-For twice, both this computer: answered');
+  // a computer on the same network, the server listening on every address (--host 0.0.0.0)
+  const lan = Object.values(os.networkInterfaces()).flat().find(a => a && a.family === 'IPv4' && !a.internal)?.address;
+  if (!lan) console.log('  (skipped: this computer has no network address besides loopback)');
+  else {
+    const wide = await serve(dir, PORT + 3, { args: ['--host', '0.0.0.0'], env: { LYN_JOBS: 'off', LYN_ENV: 'development' } });
+    try {
+      const from = (url, method = 'GET', body) => new Promise((done, fail) => {
+        const c = net.connect(PORT + 3, lan, () => c.end(`${method} ${url} HTTP/1.1\r\nHost: localhost:${PORT + 3}\r\nX-Lyn-Admin: 1\r\nX-Lyn-Studio: 1\r\nConnection: close\r\n` +
+          (body ? `Content-Type: application/json\r\nContent-Length: ${body.length}\r\n\r\n${body}` : '\r\n')));
+        let got = '';
+        c.on('data', d => got += d);
+        c.on('end', () => done({ status: Number(got.split(' ')[1]) || 0, text: got }));
+        c.on('error', fail);
+      });
+      for (const url of ['/_lyn/studio', '/_lyn/studio/api/overview', '/_lyn/admin', '/_lyn/admin/login', '/_lyn/admin/api/schema'])
+        same((await from(url)).status, 403, `S3: ${url} from the network address ${lan}, Host localhost`);
+      const r = await from('/_lyn/admin/api/dev-login', 'POST', '{"id":1}');
+      check(r.status === 403 && !/set-cookie/i.test(r.text), 'S3: no quick sign-in from the network address', r.text.slice(0, 200));
+      same((await ask(wide, '/_lyn/studio/api/overview', { headers: { 'X-Lyn-Studio': '1' } })).status, 200, 'S3: the same server from 127.0.0.1: Studio answers');
+    } finally { await wide.stop(); }
+  }
   const devAnn = await post('dev-login', { id: '1' });
   check(devAnn.status === 200 && devAnn.cookie && devAnn.json?.user?.name === 'Ann', 'S3: dev-login as an administrator', devAnn.text);
   const annIn = devAnn.cookie;

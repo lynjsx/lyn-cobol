@@ -762,6 +762,9 @@ LynVal *lyn_rbac_inspect(LynApp *app, const char *uid, const char *check) {
         free(id);
     }
     lyn_free(accounts);
+    char table[97];
+    bool account = user != NULL;
+    if (!account && lyn_accounts_table(app, table)) return NULL; /* the users table doesn't have it */
     if (!user) {
         user = lyn_obj();
         lyn_obj_set_str(user, "id", uid);
@@ -819,6 +822,11 @@ LynVal *lyn_rbac_inspect(LynApp *app, const char *uid, const char *check) {
             lyn_obj_set(ro, "permissions", lyn_clone(lyn_obj_get(r, "permissions")));
             lyn_arr_push(roles, ro);
         }
+    }
+    if (!account && !lyn_arr_len(groups) && !lyn_arr_len(roles)) { /* no users table: an id nothing names */
+        lyn_free(user); lyn_free(groups); lyn_free(roles); lyn_free(all_roles); lyn_free(all_groups); lyn_free(sources);
+        free(role_slug);
+        return NULL;
     }
     LynVal *eff = lyn_rbac_effective(db, uid, role_slug);
     LynVal *o = lyn_obj();

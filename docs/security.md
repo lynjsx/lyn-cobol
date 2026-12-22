@@ -61,6 +61,31 @@ end after 12 hours without a visit, or after 7 days.
 Use `LYN-AUTH-HASH` and `LYN-AUTH-VERIFY` for passwords (600,000 rounds of PBKDF2), and `LYN-AUTH-DUMMY-VERIFY` when the
 account doesn't exist, so that both take as long.
 
+## This computer
+
+Studio, the Admin Console when nothing guards it, and the console's quick sign-in (one click on an administrator in
+development) are for the developer at this computer. A request is from this computer only when:
+
+- the address that connected is a loopback address (`127.0.0.0/8`, `::1`), never the one `TRUSTED_PROXIES` takes from
+  a header;
+- every address in `X-Forwarded-For`, `X-Real-IP`, `CF-Connecting-IP`, `True-Client-IP`, `X-Client-IP`,
+  `X-Cluster-Client-IP`, `Fly-Client-IP` and the `for=` of `Forwarded` is a loopback address too. Other spellings
+  (`X_Forwarded_For`, `x.real.ip`), a header sent twice, `unknown`, a hidden or a malformed address count as another
+  computer;
+- `X-Forwarded-Host`, when it is sent, is `localhost`, a `*.localhost` name, a loopback address or the Host itself.
+
+The quick sign-in also needs the Host to be `localhost`, a `*.localhost` name or a loopback address: a name of
+`LYN_ADMIN_HOSTS` doesn't do. Its session works from this computer only, and ends when a password, a token or an
+ability is set. A tunnel (ngrok, cloudflared) connects from `127.0.0.1` for anyone, but names the visitor in one of
+these headers, so it gets 403.
+
+What passes on no header can't be told from a browser here: a raw TCP forward (`ssh -R`, `ngrok tcp`, `socat`), and
+a proxy on this computer that doesn't add `X-Forwarded-For`. Set `LYN_ADMIN_PASSWORD` before you share a development
+server that way. A proxy on this computer must keep the Host and add the visitor's address: nginx with
+`proxy_set_header Host $host;` and `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;` (as in
+[Deploying](deploying.md#4-a-web-server-in-front)), Apache with `ProxyPreserveHost On` (it adds `X-Forwarded-For`
+itself).
+
 ## In production
 
 ```ini

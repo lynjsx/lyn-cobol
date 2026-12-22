@@ -38,8 +38,21 @@ bool lyn_host_is_local_name(const char *name);
 bool lyn_host_in_env_list(const LynApp *app, const char *env_key, const char *name);
 /* An Origin (other than "null") whose host:port isn't the Host's */
 bool lyn_origin_mismatch(const LynVal *req);
-/* The peer is this computer: 127.0.0.0/8 or ::1, and no proxy header says the request came from elsewhere */
-bool lyn_peer_is_loopback(const LynVal *req);
+/* Whether the request is the developer's, at this computer: the address that connected ("peer") is loopback, and so
+ * is every address in X-Forwarded-For, X-Real-IP, CF-Connecting-IP, True-Client-IP, X-Client-IP, X-Cluster-Client-IP,
+ * Fly-Client-IP and Forwarded's for= (also under other spellings: X_Forwarded.For); X-Forwarded-Host, if sent, is a
+ * name of this computer or the Host. For Studio, the Admin Console without a sign-in, its quick sign-in and reloading. */
+bool lyn_local_visitor(const LynVal *req);
+/* The first header that says the request was made for someone elsewhere, as "Name: value" in why */
+bool lyn_remote_header(const LynVal *req, char *why, size_t cap);
+/* For a refusal: ". This request is from another computer ... (Name: value) ...", or "" */
+void lyn_local_reason(const LynVal *req, char *out, size_t cap);
+/* 127.0.0.0/8, ::1, ::ffff:127.x.y.z or localhost, as a whole address */
+bool lyn_is_loopback(const char *address);
+/* A Host that names this computer: localhost, *.localhost, 127.x.y.z or [::1], with any port */
+bool lyn_is_local_host(const char *host);
+/* No Host (a program here), or one that names this computer: not merely an allowed name, which may be a tunnel's */
+bool lyn_asks_for_this_computer(const LynVal *req);
 
 /* Annotations as the source writes them: ["@Auth(\"admin\")", "@RateLimit(10, 60)"] */
 LynVal *lyn_describe_annotations(const LynVal *anns);
@@ -72,7 +85,7 @@ LynVal *lyn_rbac_save_group(LynDb *db, const LynVal *body, char *err, size_t cap
 bool    lyn_rbac_delete_group(LynDb *db, int64_t id);
 LynVal *lyn_rbac_effective(LynDb *db, const char *uid, const char *role);
 LynVal *lyn_rbac_users(const LynApp *app);                      /* [{id, name, email, role}] */
-LynVal *lyn_rbac_inspect(LynApp *app, const char *uid, const char *check);
+LynVal *lyn_rbac_inspect(LynApp *app, const char *uid, const char *check); /* NULL: no user has the id */
 bool    lyn_rbac_matches(const char *grant, const char *needed);
 
 #ifdef __cplusplus

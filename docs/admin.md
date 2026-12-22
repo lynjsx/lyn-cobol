@@ -197,6 +197,8 @@ curl -H 'X-Lyn-Admin: 1' -H "X-Lyn-Admin-Token: $LYN_ADMIN_TOKEN" https://admin.
 - A session ends when the password changes, or when the account is deleted or is no administrator any more.
 - Without a password, a token or an ability, the console only answers to `localhost`, `*.localhost` and IP addresses.
   `LYN_ADMIN_HOSTS` adds names, separated by commas. With one of them, `LYN_ADMIN_HOSTS`, when it is set, is the list.
+- Without a password, a token or an ability, it also answers only to this computer, not through a tunnel, and the
+  quick sign-in works only at `localhost`: see [This computer](security.md#this-computer).
 - Every call of the page carries `X-Lyn-Admin: 1` and is refused from other sites. No answer of the console may be
   put in a frame or kept in a cache.
 

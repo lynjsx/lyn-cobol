@@ -6,7 +6,8 @@
  *  - lyn.json "admin": {"ability": "..."}: a signed-in account (the console's or the app's) that has it.
  *  - LYN_ADMIN_PASSWORD (10+ characters) or LYN_ADMIN_PASSWORD_HASH, or the app's users table: the console's sign-in.
  *    With the users table alone, only administrators' accounts (role admin super superadmin super_admin owner).
- *  - Otherwise, in development only: this computer (loopback, no proxy), at a local host name.
+ *  - Otherwise, in development only: the developer at this computer (lyn_local_visitor: not through a proxy or a
+ *    tunnel here either), at a local host name. With a users table too: the console's sign-in then also asks who.
  * Programs with *> @Admin are listed and run here; their own @Auth, @Permission and @RateLimit still apply. */
 #define _POSIX_C_SOURCE 200809L
 #include "lyn_http.h"
@@ -25,6 +26,7 @@
 #define PREFIX "/_lyn/admin"
 #define SESSION_KEY "_lyn_admin_auth"
 #define MARK_KEY "_lyn_admin_auth_mark"
+#define QUICK_MARK "quick"
 #define RBAC_ABILITY "admin.rbac"
 #define ACCOUNT_ATTEMPTS 20
 #define ACCOUNT_WINDOW 300
@@ -260,7 +262,7 @@ static char *current_mark(const LynApp *app, const LynVal *user, const char *mar
     return lyn_strdup(hex);
 }
 
-/* A session made by the one-click sign-in has no mark: its account must still be there, and still an administrator's */
+/* A session of the quick sign-in: its account must still be there, and still an administrator's */
 static bool account_row_exists(const LynApp *app, const LynVal *u) {
     LynVal *row = account_row(app, lyn_obj_get(u, "id"));
     bool ok = row && is_admin_role(lyn_obj_get_str(row, "role", ""));
@@ -268,24 +270,26 @@ static bool account_row_exists(const LynApp *app, const LynVal *u) {
     return ok;
 }
 
-/* The console's own signed-in user, or NULL (and the session forgets it when its mark no longer holds) */
+static bool dev_login_allowed(const LynApp *app, LynReqCtx *rc);
+
+/* The console's own signed-in user, or NULL (and the session forgets it when its mark no longer holds).
+ * Every sign-in leaves a mark: which password it was made with (see current_mark), or QUICK_MARK for the quick
+ * sign-in, which holds only while this request could sign in that way too (from this computer, with no password set).
+ * A session without a mark is one from before marks, when the quick sign-in also worked through a tunnel: it ends. */
 static const LynVal *admin_session_user(const LynApp *app, LynReqCtx *rc) {
     const LynVal *u = lyn_session_get(&rc->session, SESSION_KEY);
     if (!u || u->type != LYN_OBJ) return NULL;
     const LynVal *mark = lyn_session_get(&rc->session, MARK_KEY);
-    bool env_admin = strcmp(lyn_obj_get_str(u, "id", ""), "env-admin") == 0;
-    /* the account of the settings has a mark always: without one, the session wasn't made by signing in */
-    if ((mark && mark->type == LYN_STR) || env_admin) {
-        char *now = mark && mark->type == LYN_STR ? current_mark(app, u, mark->u.s.ptr) : NULL;
-        bool same = now && mark && mark->type == LYN_STR && lyn_ct_equal(now, strlen(now), mark->u.s.ptr, mark->u.s.len);
+    bool valid = false;
+    if (mark && mark->type == LYN_STR && strcmp(mark->u.s.ptr, QUICK_MARK) == 0) valid = dev_login_allowed(app, rc) && account_row_exists(app, u);
+    else if (mark && mark->type == LYN_STR) {
+        char *now = current_mark(app, u, mark->u.s.ptr);
+        valid = now && lyn_ct_equal(now, strlen(now), mark->u.s.ptr, mark->u.s.len);
         free(now);
-        if (!same) {
-            lyn_session_del(&rc->session, SESSION_KEY);
-            lyn_session_del(&rc->session, MARK_KEY);
-            return NULL;
-        }
-    } else if (!account_row_exists(app, u)) {
+    }
+    if (!valid) {
         lyn_session_del(&rc->session, SESSION_KEY);
+        lyn_session_del(&rc->session, MARK_KEY);
         return NULL;
     }
     return lyn_session_get(&rc->session, SESSION_KEY);
@@ -331,8 +335,21 @@ static void page(LynHttpResponse *resp, int status, const char *file, const LynA
     free(html);
 }
 
+/* The quick sign-in asks for no password, so it is only for the developer at this computer: in development, when
+ * nothing else decides who gets in, and for a request made here to a name of this computer. A name in LYN_ADMIN_HOSTS
+ * doesn't count: it may be a tunnel's. */
 static bool dev_login_allowed(const LynApp *app, LynReqCtx *rc) {
-    return loopback_dev(app) && lyn_peer_is_loopback(rc->req);
+    return loopback_dev(app) && lyn_local_visitor(rc->req) && lyn_asks_for_this_computer(rc->req);
+}
+
+/* Nothing but being at this computer lets this request in: refused (403, with why) when it isn't */
+static bool not_local(LynReqCtx *rc, LynHttpResponse *resp) {
+    if (lyn_local_visitor(rc->req)) return false;
+    char why[400], msg[600];
+    lyn_local_reason(rc->req, why, sizeof(why));
+    snprintf(msg, sizeof(msg), "Lyn Admin is restricted to localhost in dev mode unless LYN_ADMIN_PASSWORD, LYN_ADMIN_TOKEN or an ability is configured%s", why);
+    fail(resp, 403, msg);
+    return true;
 }
 
 /* The accounts with an administrator's role, for the one-click sign-in on this computer in development */
@@ -437,13 +454,7 @@ static bool access_refused(const LynApp *app, LynReqCtx *rc, LynHttpResponse *re
         if (!session) { unauthenticated(app, rc, resp, api); return true; }
         return false;
     }
-    if (loopback_dev(app)) {
-        if (!lyn_peer_is_loopback(rc->req)) {
-            fail(resp, 403, "Lyn Admin is restricted to localhost in dev mode unless LYN_ADMIN_PASSWORD, a users table or an ability is configured");
-            return true;
-        }
-        return false;
-    }
+    if (loopback_dev(app)) return not_local(rc, resp);
     fail(resp, 403, "Forbidden");
     return true;
 }
@@ -648,7 +659,7 @@ static void api_dev_login(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
     if (!lyn_req_login(rc, picked)) lyn_session_regenerate(&rc->session);
     LynVal *user = summary(picked);
     lyn_session_set(&rc->session, SESSION_KEY, lyn_clone(user));
-    lyn_session_del(&rc->session, MARK_KEY);
+    lyn_session_set(&rc->session, MARK_KEY, lyn_str(QUICK_MARK));
     lyn_free(accounts);
     LynVal *o = lyn_obj();
     lyn_obj_set_bool(o, "ok", true);
@@ -1422,7 +1433,13 @@ static void api_rbac_inspect(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) 
     char *uid = lyn_trim_alloc(lyn_obj_get_str(q, "userId", ""));
     if (!*uid) { free(uid); fail(resp, 400, "Specify userId"); return; }
     char *check = lyn_trim_alloc(lyn_obj_get_str(q, "check", ""));
-    reply(resp, 200, lyn_rbac_inspect(app, uid, check));
+    LynVal *o = lyn_rbac_inspect(app, uid, check);
+    if (o) reply(resp, 200, o);
+    else {
+        char msg[300];
+        snprintf(msg, sizeof(msg), "No user has the id %.200s", uid);
+        fail(resp, 404, msg);
+    }
     free(uid);
     free(check);
 }
@@ -1466,10 +1483,7 @@ bool lyn_admin_handle(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
         fail(resp, 403, "Lyn dev tools do not answer requests from other sites. Open the URL directly.");
         return true;
     }
-    if (loopback_dev(app) && !lyn_peer_is_loopback(rc->req)) {
-        fail(resp, 403, "Lyn Admin is restricted to localhost in dev mode unless LYN_ADMIN_PASSWORD, a users table or an ability is configured");
-        return true;
-    }
+    if (loopback_dev(app) && not_local(rc, resp)) return true;
     if (strcmp(sub, "/login") == 0) {
         if (!is_method(rc, "GET") && !is_method(rc, "HEAD")) { not_allowed(resp, "GET, HEAD"); return true; }
         login_page(app, rc, resp, is_method(rc, "HEAD"));

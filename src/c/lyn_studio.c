@@ -84,8 +84,8 @@ static double ms_since(const struct timespec *t0) {
  * Guards (docs/studio-api.md: host, cross-site, who; then per action)
  * ========================================================================= */
 
-/* NULL when the request may reach Studio, else why not (and the status) */
-static const char *refused(LynApp *app, LynReqCtx *rc, int *status) {
+/* NULL when the request may reach Studio, else why not (and the status); msg holds a longer reason */
+static const char *refused(LynApp *app, LynReqCtx *rc, int *status, char *msg, size_t cap) {
     const LynVal *hdrs = lyn_obj_get(rc->req, "headers");
     *status = 403;
     /* Off in production: as if there were no Studio */
@@ -102,8 +102,13 @@ static const char *refused(LynApp *app, LynReqCtx *rc, int *status) {
     }
     /* Stricter than a browser's cross-site: same-site (another port on this computer) and Origin: null too */
     if (lyn_http_is_cross_site(rc->req)) return "Lyn dev tools do not answer requests from other sites. Open the URL directly.";
-    /* Who: this computer only, not through a proxy */
-    if (!lyn_peer_is_loopback(rc->req)) return "Lyn Studio is restricted to localhost";
+    /* Who: the developer, at this computer: not another computer, and nobody through a proxy or tunnel here */
+    if (!lyn_local_visitor(rc->req)) {
+        char why[400];
+        lyn_local_reason(rc->req, why, sizeof(why));
+        snprintf(msg, cap, "Lyn Studio is restricted to localhost%s", why);
+        return msg;
+    }
     return NULL;
 }
 
@@ -871,7 +876,8 @@ static void page(LynHttpResponse *resp) {
 bool lyn_studio_handle(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
     no_store(resp);
     int status = 403;
-    const char *why = refused(app, rc, &status);
+    char msg[600];
+    const char *why = refused(app, rc, &status, msg, sizeof(msg));
     if (why) { fail(resp, status, why); return true; }
 
     const char *path = lyn_obj_get_str(rc->req, "path", "");

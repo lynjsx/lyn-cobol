@@ -87,7 +87,8 @@ typedef struct {
 #define STUDIO HDR("X-Lyn-Studio", "1")
 #define ADMIN HDR("X-Lyn-Admin", "1")
 
-/* A request as the server makes it from the wire. Header pairs: "_ip" sets the address, a value NULL removes one */
+/* A request as the server makes it from the wire. Header pairs: "_ip" sets the address (and the peer), "_peer" the
+ * peer alone, a value NULL removes one */
 static R go(LynApp *app, const char *method, const char *url, const char *body, const char *cookie, const char *const *h) {
     LynVal *req = lyn_obj(), *hdrs = lyn_obj();
     const char *q = strchr(url, '?');
@@ -98,9 +99,10 @@ static R go(LynApp *app, const char *method, const char *url, const char *body, 
     lyn_obj_set(req, "params", lyn_obj());
     lyn_obj_set_str(hdrs, "Host", "127.0.0.1:8080");
     if (body) lyn_obj_set_str(hdrs, "Content-Type", "application/json");
-    const char *ip = "127.0.0.1";
+    const char *ip = "127.0.0.1", *peer = NULL;
     for (size_t i = 0; h && h[i]; i += 2) {
         if (strcmp(h[i], "_ip") == 0) ip = h[i + 1];
+        else if (strcmp(h[i], "_peer") == 0) peer = h[i + 1]; /* the address that connected, when TRUSTED_PROXIES made "ip" another */
         else if (!h[i + 1]) lyn_obj_del(hdrs, h[i]);
         else lyn_obj_set_str(hdrs, h[i], h[i + 1]);
     }
@@ -108,7 +110,7 @@ static R go(LynApp *app, const char *method, const char *url, const char *body, 
     lyn_obj_set(req, "cookies", lyn_parse_cookies(cookie ? cookie : ""));
     lyn_obj_set_str(req, "raw_body", body ? body : "");
     lyn_obj_set_str(req, "ip", ip);
-    lyn_obj_set_str(req, "peer", ip);
+    lyn_obj_set_str(req, "peer", peer ? peer : ip);
     LynVal *fields = body && *body && strstr(lyn_obj_get_str(hdrs, "Content-Type", ""), "json") ? lyn_json_parse_ex(body, strlen(body), LYN_JSON_MAX_SIZE, LYN_JSON_MAX_DEPTH, NULL, 0) : NULL;
     lyn_obj_set(req, "headers", hdrs);
     lyn_obj_set(req, "body", fields ? fields : lyn_obj());
@@ -2379,6 +2381,25 @@ static void test_admin_rbac(LynApp *app, const char *cookie) {
     /* inspect a member of the group: the group's roles, and where they come from */
     r = go(app, "GET", "/_lyn/admin/api/rbac/inspect?userId=2", NULL, cookie, ADMIN);
     CHECK(r.status == 200 && strstr(r.body, "\"night_shift\"") && strstr(r.body, "group: Night shift"), "inspect Sam, in Night shift: %.400s", r.body);
+    const LynVal *iroles = lyn_obj_get(r.json, "roles");
+    CHECK(lyn_obj_get(r.json, "permissions") && lyn_obj_get(r.json, "permissions")->type == LYN_ARR && lyn_arr_len(iroles) >= 1 &&
+          has_keys(lyn_arr_get(iroles, 0), "id,slug,name,sources,permissions") && lyn_obj_get(lyn_arr_get(iroles, 0), "sources")->type == LYN_ARR,
+          "inspect: the names the page reads (permissions; each role's sources)");
+    done(&r);
+    /* the names the shared page reads: isCustom, permissionCount, groupCount, memberCount, each group's roles */
+    r = go(app, "GET", "/_lyn/admin/api/rbac", NULL, cookie, ADMIN);
+    const LynVal *ps = lyn_obj_get(r.json, "permissions"), *rs = lyn_obj_get(r.json, "roles"), *gs = lyn_obj_get(r.json, "groups");
+    bool shapes = lyn_arr_len(ps) && lyn_arr_len(rs) && lyn_arr_len(gs);
+    for (size_t i = 0; i < lyn_arr_len(ps); i++) shapes = shapes && has_keys(lyn_arr_get(ps, i), "key,label,category,description,isCustom,sources") &&
+                                                           lyn_obj_get(lyn_arr_get(ps, i), "isCustom")->type == LYN_BOOL;
+    for (size_t i = 0; i < lyn_arr_len(rs); i++) shapes = shapes && has_keys(lyn_arr_get(rs, i), "id,slug,name,permissions,permissionCount,groupCount") &&
+                                                           lyn_obj_get(lyn_arr_get(rs, i), "permissionCount")->type == LYN_INT;
+    for (size_t i = 0; i < lyn_arr_len(gs); i++) shapes = shapes && has_keys(lyn_arr_get(gs, i), "id,slug,name,roles,memberCount,memberIds,effectivePermissions") &&
+                                                           lyn_obj_get(lyn_arr_get(gs, i), "roles")->type == LYN_ARR;
+    const LynVal *night = find_by(gs, "slug", "night_shift"), *mine = find_by(ps, "key", "tasks.delete"), *coded = find_by(ps, "key", "reports.see");
+    CHECK(shapes && night && lyn_obj_get_int(night, "memberCount", 0) == (int64_t)lyn_arr_len(lyn_obj_get(night, "memberIds")) && lyn_obj_get_int(night, "memberCount", 0) >= 2 && lyn_arr_len(lyn_obj_get(night, "roles")) == 1 &&
+          mine && lyn_obj_get_bool(mine, "isCustom", false) && coded && !lyn_obj_get_bool(coded, "isCustom", true),
+          "rbac: isCustom, permissionCount, groupCount, memberCount and the group's roles: %.300s", r.body);
     done(&r);
     /* another group, then slugs: its own again is fine, the other's isn't, a new one is */
     r = go(app, "POST", "/_lyn/admin/api/rbac/groups", "{\"name\":\"Evening\"}", cookie, ADMIN);
@@ -2406,8 +2427,9 @@ static void test_admin_rbac(LynApp *app, const char *cookie) {
     CHECK(r.status == 200 && strstr(r.body, "reports.see"), "inspect Sam: %.300s", r.body);
     done(&r);
     r = go(app, "GET", "/_lyn/admin/api/rbac/inspect?userId=99999", NULL, cookie, ADMIN);
-    CHECK(r.status == 200, "inspect an account that isn't there: %s", r.body);
+    CHECK(r.status == 404 && !lyn_obj_get_bool(r.json, "ok", true) && strstr(err_of(&r), "No user has the id 99999"), "inspect an account that isn't there: 404: %s", r.body);
     done(&r);
+    CHECK(status_of(app, "GET", "/_lyn/admin/api/rbac/inspect?userId=99999&check=reports.see", NULL, cookie, ADMIN) == 404, "and with a check: 404");
     CHECK(status_of(app, "GET", "/_lyn/admin/api/rbac/inspect", NULL, cookie, ADMIN) == 400, "inspect without userId: 400");
     CHECK(status_of(app, "GET", "/_lyn/admin/api/rbac/inspect?userId=%20", NULL, cookie, ADMIN) == 400, "inspect with a blank userId: 400");
     /* deletes: id in the body or the query; twice */
@@ -2655,6 +2677,19 @@ static void test_small_apps(void) {
         CHECK(r.status == 200 && strstr(r.body, "\"devAccounts\":[]"), "no users table: nobody for the quick sign-in");
         done(&r);
         CHECK(status_of(a, "POST", "/_lyn/admin/api/dev-login", "{\"id\":1}", NULL, ADMIN) == 403, "and dev-login finds nobody");
+        /* no users table: an id is someone when a group or a role names it */
+        r = go(a, "GET", "/_lyn/admin/api/rbac/inspect?userId=7", NULL, NULL, ADMIN);
+        CHECK(r.status == 404 && strstr(err_of(&r), "No user has the id 7"), "no users table, an id nothing names: 404: %s", r.body);
+        done(&r);
+        if (a->db) {
+            r = go(a, "POST", "/_lyn/admin/api/rbac/groups", "{\"name\":\"Crew\",\"memberIds\":[7]}", NULL, ADMIN);
+            CHECK(r.status == 200, "a group with member 7: %s", r.body);
+            done(&r);
+            r = go(a, "GET", "/_lyn/admin/api/rbac/inspect?userId=7", NULL, NULL, ADMIN);
+            CHECK(r.status == 200 && strcmp(lyn_obj_get_str(lyn_obj_get(r.json, "user"), "id", ""), "7") == 0 && lyn_arr_len(lyn_obj_get(r.json, "groups")) == 1,
+                  "no users table, an id a group names: inspected: %s", r.body);
+            done(&r);
+        }
         r = go(a, "POST", "/_lyn/studio/api/ui/crud", "{\"model\":\"Note\",\"fields\":\"body:text\"}", NULL, STUDIO);
         CHECK(r.status == 200 && exists(TMP "/bare/ui/pages/Notes.lyncb"), "ui/crud makes ui/pages when there is none: %s", r.body);
         done(&r);
@@ -2897,6 +2932,245 @@ static void test_project_odds(void) {
     rm_rf(TMP "/drv");
 }
 
+/* The developer at this computer (lyn_local_visitor): a tunnel or proxy here connects from 127.0.0.1 for anyone */
+static bool local_with(const char *peer, const char *const *h) {
+    LynVal *req = lyn_obj(), *hdrs = lyn_obj();
+    lyn_obj_set_str(hdrs, "Host", "127.0.0.1:8080");
+    for (size_t i = 0; h && h[i]; i += 2) {
+        const LynVal *had = strcmp(h[i], "Host") == 0 ? NULL : lyn_obj_get(hdrs, h[i]);
+        if (had) { /* the server joins a header sent twice with ", " */
+            char both[600];
+            snprintf(both, sizeof(both), "%s, %s", lyn_as_str(had, ""), h[i + 1]);
+            lyn_obj_set_str(hdrs, h[i], both);
+        } else lyn_obj_set_str(hdrs, h[i], h[i + 1]);
+    }
+    lyn_obj_set(req, "headers", hdrs);
+    if (peer) lyn_obj_set_str(req, "peer", peer);
+    lyn_obj_set_str(req, "ip", "127.0.0.1");
+    bool local = lyn_local_visitor(req);
+    lyn_free(req);
+    return local;
+}
+
+static void test_local_visitor(LynApp *app) {
+    printf("[25] the developer at this computer: tunnels, proxies, odd spellings\n");
+    static const struct { const char *peer, *h[7]; bool local; } V[] = {
+        {"127.0.0.1", {NULL}, true},
+        {"::1", {NULL}, true},
+        {"::ffff:127.0.0.1", {NULL}, true},
+        {"127.8.9.10", {NULL}, true},
+        {"10.0.0.5", {NULL}, false},
+        {"", {NULL}, false},
+        {NULL, {NULL}, false},                           /* no peer: the "ip" (127.0.0.1 here) doesn't count */
+        {"127.1", {NULL}, false},
+        {"::ffff:10.0.0.1", {NULL}, false},
+        {"10.0.0.5", {"X-Forwarded-For", "127.0.0.1"}, false}, /* headers only make a visitor less local */
+        /* a loopback proxy that passes on only loopback addresses is local (lyn-php) */
+        {"127.0.0.1", {"X-Forwarded-For", "127.0.0.1"}, true},
+        {"127.0.0.1", {"X-Forwarded-For", "127.0.0.1, ::1, [::1]:4711, 127.0.0.1:80, localhost"}, true},
+        {"127.0.0.1", {"X-Forwarded-For", "127.0.0.1, 203.0.113.7"}, false},
+        {"127.0.0.1", {"X-Forwarded-For", "203.0.113.7, 127.0.0.1"}, false},
+        {"127.0.0.1", {"X-Forwarded-For", "127.0.0.1", "X-Forwarded-For", "203.0.113.7"}, false}, /* sent twice */
+        {"127.0.0.1", {"X-Forwarded-For", ""}, true},
+        {"127.0.0.1", {"X-Forwarded-For", " , "}, true},
+        {"127.0.0.1", {"X-Forwarded-For", "unknown"}, false},
+        {"127.0.0.1", {"X-Forwarded-For", "_hidden"}, false},
+        {"127.0.0.1", {"X-Forwarded-For", "127.1"}, false},
+        {"127.0.0.1", {"X-Forwarded-For", "2130706433"}, false},
+        {"127.0.0.1", {"X-Forwarded-For", "127.0.0.1:abc"}, false},
+        {"127.0.0.1", {"X-Forwarded-For", "[::1]:"}, false},
+        {"127.0.0.1", {"X-Forwarded-For", "[::1"}, false},
+        {"127.0.0.1", {"X-Forwarded-For", ":80"}, false},
+        {"127.0.0.1", {"X-Forwarded-For", "127.0.0.1 203.0.113.7"}, false},
+        {"127.0.0.1", {"X-Forwarded-For", "\"127.0.0.1\""}, true},
+        {"127.0.0.1", {"X-Forwarded-For", "127.0.0.1.evil.example"}, false},
+        {"127.0.0.1", {"X-Forwarded-For", "\xff\xfe"}, false},
+        {"127.0.0.1", {"X-Forwarded-For", "127.0.0.1:000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+                                          "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+                                          "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000080"}, false},
+        /* every header that names the visitor */
+        {"127.0.0.1", {"X-Real-IP", "203.0.113.7"}, false},
+        {"127.0.0.1", {"CF-Connecting-IP", "203.0.113.7"}, false},
+        {"127.0.0.1", {"True-Client-IP", "203.0.113.7"}, false},
+        {"127.0.0.1", {"X-Client-IP", "203.0.113.7"}, false},
+        {"127.0.0.1", {"X-Cluster-Client-IP", "203.0.113.7"}, false},
+        {"127.0.0.1", {"Fly-Client-IP", "203.0.113.7"}, false},
+        {"127.0.0.1", {"Forwarded", "for=203.0.113.7"}, false},
+        {"127.0.0.1", {"X-Real-IP", "127.0.0.1", "CF-Connecting-IP", "::1", "Fly-Client-IP", "127.0.0.2"}, true},
+        /* other spellings: servers that fold names read them as the same header */
+        {"127.0.0.1", {"X_Forwarded_For", "203.0.113.7"}, false},
+        {"127.0.0.1", {"X.Forwarded.For", "203.0.113.7"}, false},
+        {"127.0.0.1", {"x-FORWARDED-for", "203.0.113.7"}, false},
+        {"127.0.0.1", {"CF_CONNECTING_IP", "203.0.113.7"}, false},
+        {"127.0.0.1", {"True.Client.IP", "203.0.113.7"}, false},
+        {"127.0.0.1", {"X-A-X-Forwarded-For", "203.0.113.7"}, false}, /* glued to a line without a colon */
+        {"127.0.0.1", {"X-Forwarded-For ", "127.0.0.1"}, false},    /* a name with a space: a folded line */
+        /* Forwarded (RFC 7239) */
+        {"127.0.0.1", {"Forwarded", "for=127.0.0.1"}, true},
+        {"127.0.0.1", {"Forwarded", "for=\"[::1]:4711\";proto=http"}, true},
+        {"127.0.0.1", {"Forwarded", "For = 203.0.113.7"}, false},
+        {"127.0.0.1", {"Forwarded", "by=203.0.113.7;proto=https"}, true},
+        {"127.0.0.1", {"Forwarded", "for=127.0.0.1;proto=http, for=203.0.113.7"}, false},
+        {"127.0.0.1", {"Forwarded", "for=\"127.0.0.1:;for=203.0.113.7"}, false}, /* an open quote */
+        {"127.0.0.1", {"Forwarded", "for=\"127.0.0.1, for=127.0.0.1\""}, false},
+        {"127.0.0.1", {"Forwarded", "for=unknown"}, false},
+        {"127.0.0.1", {"Forwarded", "for=_hidden"}, false},
+        {"127.0.0.1", {"Forwarded", "proto=http;for=203.0.113.7"}, false},
+        {"127.0.0.1", {"Forwarded", ",for=203.0.113.7"}, false},
+        {"127.0.0.1", {"Forwarded", "xfor=203.0.113.7"}, true},
+        {"127.0.0.1", {"Forwarded", "for=;by=1.2.3.4"}, true},
+        /* X-Forwarded-Host: the name the visitor used */
+        {"127.0.0.1", {"X-Forwarded-Host", "localhost:8080"}, true},
+        {"127.0.0.1", {"X-Forwarded-Host", "127.0.0.1:8080"}, true},
+        {"127.0.0.1", {"X-Forwarded-Host", "app.localhost"}, true},
+        {"127.0.0.1", {"X-Forwarded-Host", "abc.ngrok-free.app"}, false},
+        {"127.0.0.1", {"X-Forwarded-Host", "localhost, abc.ngrok-free.app"}, false},
+        {"127.0.0.1", {"X_Forwarded_Host", "abc.ngrok-free.app"}, false},
+        {"127.0.0.1", {"Host", "dev.test", "X-Forwarded-Host", "DEV.test:443"}, true}, /* a local proxy that keeps Host */
+        {"127.0.0.1", {"Host", "dev.test", "X-Forwarded-Host", "other.test"}, false},
+        {"127.0.0.1", {"Host", "[::1]:8080", "X-Forwarded-Host", "[::1]"}, true},
+        /* what names no address doesn't count */
+        {"127.0.0.1", {"X-Forwarded-Proto", "https"}, true},
+        {"127.0.0.1", {"Via", "1.1 proxy"}, true},
+    };
+    for (size_t i = 0; i < sizeof(V) / sizeof(V[0]); i++) {
+        char what[300] = "";
+        for (int k = 0; V[i].h[k]; k += 2) snprintf(what + strlen(what), sizeof(what) - strlen(what), "%s%s: %s", k ? " + " : "", V[i].h[k], V[i].h[k + 1]);
+        CHECK(local_with(V[i].peer, V[i].h) == V[i].local, "peer %s%s%s: %s", V[i].peer ? V[i].peer : "(none)", *what ? ", " : "", what, V[i].local ? "local" : "not local");
+    }
+    /* the reason names the header that told, in a fixed order */
+    LynVal *req = lyn_obj(), *h = lyn_obj();
+    lyn_obj_set_str(h, "Forwarded", "for=198.51.100.1");
+    lyn_obj_set_str(h, "X-Real-IP", "198.51.100.2");
+    lyn_obj_set_str(h, "X_Forwarded_For", "198.51.100.3");
+    lyn_obj_set(req, "headers", h);
+    lyn_obj_set_str(req, "peer", "127.0.0.1");
+    char why[400];
+    lyn_local_reason(req, why, sizeof(why));
+    CHECK(strstr(why, "(X-Forwarded-For: 198.51.100.3)") && strstr(why, "open it at localhost"), "the reason: X-Forwarded-For first: %s", why);
+    lyn_obj_set_str(h, "X_Forwarded_For", "unknown");
+    lyn_local_reason(req, why, sizeof(why));
+    CHECK(strstr(why, "hid the address"), "unknown: the proxy hid the address: %s", why);
+    lyn_obj_set_str(h, "X_Forwarded_For", "\x01\xff evil");
+    lyn_local_reason(req, why, sizeof(why));
+    CHECK(strstr(why, "X-Forwarded-For: ?? evil"), "printable ASCII only: %s", why);
+    lyn_free(req);
+    CHECK(lyn_is_local_host("LOCALHOST:8080") && lyn_is_local_host("app.localhost") && lyn_is_local_host("[::1]:8080") && lyn_is_local_host("::1") &&
+          lyn_is_local_host("127.0.0.1") && !lyn_is_local_host("dev.test") && !lyn_is_local_host("localhost.evil.example") && !lyn_is_local_host("[]") &&
+          !lyn_is_local_host("") && !lyn_is_local_host(NULL) && !lyn_is_local_host("192.168.1.5"), "the names of this computer");
+
+    /* Studio: through a tunnel on this computer, refused, with the header that told */
+    static const char *const TOOLS[] = {"/_lyn/studio", "/_lyn/studio/api/overview", "/_lyn/studio/api/db/rows?table=users", "/_lyn/admin",
+                                        "/_lyn/admin/login", "/_lyn/admin/api/schema", "/_lyn/hmr", NULL};
+    static const char *const TUNNEL[][2] = {{"X-Forwarded-For", "203.0.113.7"}, {"CF-Connecting-IP", "203.0.113.7"}, {"True-Client-IP", "203.0.113.7"},
+                                            {"Fly-Client-IP", "203.0.113.7"}, {"X_Forwarded_For", "203.0.113.7"}, {"Forwarded", "for=\"127.0.0.1:"},
+                                            {"X-Forwarded-Host", "abc.trycloudflare.com"}};
+    for (int t = 0; TOOLS[t]; t++)
+        for (size_t k = 0; k < sizeof(TUNNEL) / sizeof(TUNNEL[0]); k++) {
+            R r = go(app, "GET", TOOLS[t], NULL, NULL, HDR("Host", "localhost:8080", TUNNEL[k][0], TUNNEL[k][1], "X-Lyn-Studio", "1", "X-Lyn-Admin", "1"));
+            CHECK(r.status == 403, "%s through a tunnel (%s: %s): 403 (%d)", TOOLS[t], TUNNEL[k][0], TUNNEL[k][1], r.status);
+            done(&r);
+        }
+    R r = go(app, "GET", "/_lyn/studio/api/overview", NULL, NULL, HDR("CF-Connecting-IP", "203.0.113.7"));
+    CHECK(strstr(err_of(&r), "Cf-Connecting-Ip: 203.0.113.7") && strstr(err_of(&r), "proxy or tunnel"), "Studio says which header told: %s", r.body);
+    done(&r);
+    r = go(app, "GET", "/_lyn/admin/api/schema", NULL, NULL, HDR("X-Lyn-Admin", "1", "X-Real-IP", "203.0.113.7"));
+    CHECK(r.status == 403 && strstr(err_of(&r), "X-Real-Ip: 203.0.113.7"), "and the console: %s", r.body);
+    done(&r);
+    /* a loopback proxy that names only this computer: as if there were none */
+    CHECK(status_of(app, "GET", "/_lyn/studio/api/overview", NULL, NULL, HDR("X-Forwarded-For", "127.0.0.1", "X-Real-IP", "::1")) == 200, "a local proxy for a local browser: Studio answers");
+    /* TRUSTED_PROXIES: a LAN proxy is trusted, so the "client IP" comes from its header; the peer still counts */
+    CHECK(status_of(app, "GET", "/_lyn/studio/api/overview", NULL, NULL, HDR("_ip", "127.0.0.1", "_peer", "192.168.1.20", "X-Forwarded-For", "127.0.0.1")) == 403,
+          "a trusted LAN proxy saying 127.0.0.1: not this computer");
+    /* Host, Origin or Sec-Fetch-Site that isn't UTF-8: refused, not a 500 */
+    static const char *const ODD[][2] = {{"Host", "\xff\xfe:8080"}, {"Origin", "http://\xff\xfe"}, {"Sec-Fetch-Site", "\xff"}, {"Host", "local\xc3host"}};
+    for (size_t k = 0; k < sizeof(ODD) / sizeof(ODD[0]); k++) {
+        int st = status_of(app, "GET", "/_lyn/studio/api/overview", NULL, NULL, HDR(ODD[k][0], ODD[k][1]));
+        int sa = status_of(app, "GET", "/_lyn/admin/login", NULL, NULL, HDR(ODD[k][0], ODD[k][1]));
+        CHECK(st == 403 && sa == 403, "%s that isn't UTF-8: 403 from Studio (%d) and the console (%d)", ODD[k][0], st, sa);
+    }
+
+    /* the quick sign-in: in development, nothing else set, from this computer, at a name of this computer */
+    setenv("LYN_ADMIN_HOSTS", "abc.ngrok-free.app", 1);
+    r = go(app, "GET", "/_lyn/admin/login", NULL, NULL, HDR("Host", "abc.ngrok-free.app"));
+    CHECK(r.status == 200 && strstr(r.body, "\"devAccounts\":[]"), "at an allowed name (a tunnel's): the sign-in page, without the quick sign-in");
+    done(&r);
+    r = go(app, "POST", "/_lyn/admin/api/dev-login", "{\"id\":1}", NULL, HDR("X-Lyn-Admin", "1", "Host", "abc.ngrok-free.app"));
+    CHECK(r.status == 403 && !r.cookie, "dev-login at that name, from this computer: refused (%d)", r.status);
+    done(&r);
+    r = go(app, "POST", "/_lyn/admin/api/dev-login", "{\"id\":1}", NULL,
+           HDR("X-Lyn-Admin", "1", "Host", "abc.ngrok-free.app", "X-Forwarded-For", "203.0.113.7", "Origin", "https://abc.ngrok-free.app", "Sec-Fetch-Site", "same-origin"));
+    CHECK(r.status == 403 && !r.cookie, "the attacker behind the tunnel (its Host, X-Forwarded-For, a matching https Origin): 403");
+    done(&r);
+    r = go(app, "POST", "/_lyn/admin/api/dev-login", "{\"id\":1}", NULL,
+           HDR("X-Lyn-Admin", "1", "Host", "localhost:8080", "X-Forwarded-Host", "abc.ngrok-free.app", "Origin", "http://localhost:8080"));
+    CHECK(r.status == 403 && !r.cookie, "a tunnel that rewrites Host to localhost but says X-Forwarded-Host: 403");
+    done(&r);
+    r = go(app, "POST", "/_lyn/admin/api/dev-login", "{\"id\":1}", NULL, HDR("X-Lyn-Admin", "1", "Host", "localhost:8080"));
+    char *quick = r.cookie ? lyn_strdup(r.cookie) : NULL;
+    CHECK(r.status == 200 && quick, "at localhost, from here: signed in at once");
+    done(&r);
+    if (quick) {
+        CHECK(status_of(app, "GET", "/_lyn/admin/api/schema", NULL, quick, HDR("X-Lyn-Admin", "1", "Host", "localhost:8080")) == 200, "its session works here");
+        CHECK(status_of(app, "GET", "/_lyn/admin/api/schema", NULL, quick, HDR("X-Lyn-Admin", "1", "Host", "abc.ngrok-free.app")) == 401,
+              "the same cookie at the tunnel's name: it doesn't (and ends)");
+        CHECK(status_of(app, "GET", "/_lyn/admin/api/schema", NULL, quick, HDR("X-Lyn-Admin", "1", "Host", "localhost:8080")) == 401, "ended: not here either now");
+        free(quick);
+    }
+    r = go(app, "POST", "/_lyn/admin/api/dev-login", "{\"id\":1}", NULL, HDR("X-Lyn-Admin", "1", "Host", "localhost:8080"));
+    quick = r.cookie ? lyn_strdup(r.cookie) : NULL;
+    done(&r);
+    if (quick) {
+        CHECK(status_of(app, "GET", "/_lyn/admin/api/schema", NULL, quick, HDR("X-Lyn-Admin", "1", "Host", "localhost:8080", "X-Forwarded-For", "203.0.113.7")) == 403,
+              "a quick session through a tunnel: 403");
+        unsetenv("LYN_ADMIN_HOSTS");
+        setenv("LYN_ADMIN_PASSWORD", "a password at last", 1);
+        r = go(app, "GET", "/_lyn/admin/api/schema", NULL, quick, HDR("X-Lyn-Admin", "1", "Host", "localhost:8080"));
+        CHECK(r.status == 401, "a password is set: the quick session ends (%d %s)", r.status, r.body);
+        done(&r);
+        CHECK(status_of(app, "POST", "/_lyn/admin/api/dev-login", "{\"id\":1}", NULL, HDR("X-Lyn-Admin", "1", "Host", "localhost:8080")) == 403,
+              "and there is no quick sign-in with a password");
+        setenv("LYN_ADMIN_HOSTS", "abc.ngrok-free.app", 1);
+        r = go(app, "POST", "/_lyn/admin/api/dev-login", "{\"id\":1}", NULL, HDR("X-Lyn-Admin", "1", "Host", "abc.ngrok-free.app", "X-Forwarded-For", "203.0.113.7"));
+        CHECK(r.status == 403 && !r.cookie, "nor through the tunnel with its name allowed and a password set (%d)", r.status);
+        done(&r);
+        unsetenv("LYN_ADMIN_HOSTS");
+        unsetenv("LYN_ADMIN_PASSWORD");
+        r = go(app, "GET", "/_lyn/admin/api/schema", NULL, quick, HDR("X-Lyn-Admin", "1", "Host", "localhost:8080"));
+        CHECK(r.status == 401, "the password gone again: still ended (%d %.120s)", r.status, r.body);
+        done(&r);
+        free(quick);
+    }
+    unsetenv("LYN_ADMIN_HOSTS");
+    /* a session from before the marks (no mark): ends */
+    r = go(app, "POST", "/_lyn/admin/api/dev-login", "{\"id\":1}", NULL, ADMIN);
+    quick = r.cookie ? lyn_strdup(r.cookie) : NULL;
+    done(&r);
+    if (quick) {
+        LynVal *rows = lyn_db_query(app->db, "SELECT id, data FROM lyn_sessions", NULL);
+        int changed = 0;
+        for (size_t i = 0; i < lyn_arr_len(rows); i++) {
+            const char *data = lyn_obj_get_str(lyn_arr_get(rows, i), "data", "");
+            if (!strstr(data, "\"_lyn_admin_auth_mark\":\"quick\"")) continue;
+            LynVal *d = lyn_json_parse(data, NULL, 0);
+            lyn_obj_del(d, "_lyn_admin_auth_mark");
+            char *js = lyn_json_stringify(d);
+            LynVal *p = lyn_arr();
+            lyn_arr_push(p, lyn_str(js));
+            lyn_arr_push(p, lyn_clone(lyn_obj_get(lyn_arr_get(rows, i), "id")));
+            lyn_db_exec(app->db, "UPDATE lyn_sessions SET data = ? WHERE id = ?", p);
+            changed++;
+            lyn_free(p);
+            free(js);
+            lyn_free(d);
+        }
+        lyn_free(rows);
+        CHECK(changed > 0, "a quick session's mark taken away (%d)", changed);
+        CHECK(status_of(app, "GET", "/_lyn/admin/api/schema", NULL, quick, ADMIN) == 401, "an unmarked session (from before the marks): ended");
+        free(quick);
+    }
+}
+
 /* Helpers the guards use, on their own */
 static void test_units(void) {
     printf("[23] the guards' helpers\n");
@@ -3050,6 +3324,7 @@ int main(void) {
     test_admin_rbac(app, cookie);
     free(cookie);
     test_admin_ability(app);
+    test_local_visitor(app);
     test_admin_production(app);
     lyn_app_free(app);
     printf("Studio, Admin and the project: %d passed, %d failed\n", g_pass, g_fail);

@@ -15,8 +15,8 @@ every Lyn port; `lyncb serve` prints its address.
 | **Diagnostics** | what `lyncb check` finds, without running cobc |
 
 It is for development, for a browser on this computer that asks for `localhost`, `*.localhost` or an IP address
-(`LYN_STUDIO_HOSTS` adds names, separated by commas). It answers 404 in production, and 403 through a proxy and to
-requests from other sites. What changes something needs `POST` and the header `X-Lyn-Studio: 1`, which only Studio's
+(`LYN_STUDIO_HOSTS` adds names, separated by commas). It answers 404 in production, and 403 through a tunnel or a
+proxy that names another computer, and to requests from other sites: see [This computer](security.md#this-computer). What changes something needs `POST` and the header `X-Lyn-Studio: 1`, which only Studio's
 page sends.
 
 ## What the tabs do
