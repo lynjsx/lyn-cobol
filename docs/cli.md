@@ -4,7 +4,7 @@
 
 | | |
 |---|---|
-| `lyncb new <dir>` | a new app in the [standard layout](project-structure.md); nothing is written when one of its files is there |
+| `lyncb new <dir>` | a new app in the [standard layout](project-structure.md); the folder must be new or empty (a repository's `.git`, `.gitignore`, `README.md`, `LICENSE` may be there) |
 | `lyncb serve [dir] [--port N] [--host A]` | run it |
 | `lyncb check [dir]` | report mistakes |
 | `lyncb build [dir]` | the same; what was compiled is in `.lyn-cache/` |

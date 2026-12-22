@@ -108,8 +108,9 @@ There are no presets: `lyn.json` with every key above, `.env` with `APP_ENV=deve
 app's name, `.gitignore`, `ui/pages/Index.lyncb` and `ui/pages/Layout.lyncb`, `ui/components/Tickets.lyncb` (buttons
 that count in the browser and a server function), `public/style.css`, and `database/migrations/` (with a `.gitkeep`).
 
-The app's name comes from its folder: `lyncb new my-shop` names it "My Shop" in `lyn.json` and `.env`. Nothing is
-written when one of these files is already there.
+The app's name comes from its folder: `lyncb new my-shop` names it "My Shop" in `lyn.json` and `.env`. The folder
+must be new or empty; only what a repository starts with may be there (`.git`, `.gitignore`, `README.md`, `LICENSE`),
+and a `.gitignore` that is there is kept.
 
 ## Upgrading an existing project
 

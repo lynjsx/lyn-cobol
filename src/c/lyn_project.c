@@ -131,7 +131,9 @@ void lyn_paths_resolve(const char *root, const LynVal *config, LynPaths *p, bool
     v = lyn_obj_get_str(config, "navigation", "mpa");
     if (strcmp(v, "ssr") == 0) v = "mpa";
     snprintf(p->navigation, sizeof(p->navigation), "%s", strcmp(v, "spa") == 0 ? "spa" : "mpa");
-    int64_t port = lyn_obj_get_int(config, "port", 8080);
+    /* a number from 0 to 65535; anything else (a string, a list, 70000) is as if there were none */
+    const LynVal *pv = lyn_obj_get(config, "port");
+    int64_t port = pv && pv->type == LYN_INT ? pv->u.i : 8080;
     p->port = port >= 0 && port <= 65535 ? (int)port : 8080;
 
     /* What the app writes as it runs: storage/ and the cache folder. A project of the old layout (a data/ folder, or
@@ -1047,6 +1049,20 @@ bool lyn_app_scaffold_new(const char *target_dir, char *err, size_t cap) {
     free(key);
     free(env_name);
     bool ok = true;
+    /* A folder that is there must be empty, but for what a repository starts with (as lyn-php's lyn new) */
+    struct stat st;
+    if (stat(target_dir, &st) == 0) {
+        if (!S_ISDIR(st.st_mode)) { snprintf(err, cap, "%s is a file", target_dir); ok = false; }
+        DIR *d = ok ? opendir(target_dir) : NULL;
+        if (ok && !d) { snprintf(err, cap, "%s can't be read", target_dir); ok = false; }
+        for (struct dirent *e; d && ok && (e = readdir(d));) {
+            static const char *const KEPT[] = {".", "..", ".git", ".gitignore", "README.md", "LICENSE", ".DS_Store", NULL};
+            bool kept = false;
+            for (int i = 0; KEPT[i] && !kept; i++) kept = strcmp(e->d_name, KEPT[i]) == 0;
+            if (!kept) { snprintf(err, cap, "%s is there and not empty (%s): make the app in a new folder", target_dir, e->d_name); ok = false; }
+        }
+        if (d) closedir(d);
+    }
     for (int writing = 0; writing < 2 && ok; writing++) { /* first look, so nothing half-made stays behind */
         static const char *const OWN[] = {"lyn.json", ".env", NULL};
         for (int i = 0; OWN[i] && ok; i++) {
@@ -1060,8 +1076,10 @@ bool lyn_app_scaffold_new(const char *target_dir, char *err, size_t cap) {
         }
         for (const LynRuntimeFile *f = lyn_runtime_files; ok && f->name; f++) {
             if (strncmp(f->name, "new/", 4) != 0) continue;
-            const char *fname = strcmp(f->name, "new/gitignore") == 0 ? ".gitignore" : f->name + 4;
+            bool gitignore = strcmp(f->name, "new/gitignore") == 0;
+            const char *fname = gitignore ? ".gitignore" : f->name + 4;
             if (snprintf(p, sizeof(p), "%s/%s", target_dir, fname) >= (int)sizeof(p)) { snprintf(err, cap, "The path is too long"); ok = false; break; }
+            if (gitignore && access(p, F_OK) == 0) continue; /* the repository's own stays */
             if (!writing && access(p, F_OK) == 0) { snprintf(err, cap, "%s is already there", p); ok = false; break; }
             if (writing && !lyn_write_file_atomic(p, f->data, f->len, 0644)) { snprintf(err, cap, "%s can't be written", p); ok = false; }
         }
