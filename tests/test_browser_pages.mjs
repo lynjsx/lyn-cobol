@@ -55,8 +55,11 @@ else {
 
     // The Admin Console: the page every port shares (no accounts here, so it is open to this computer)
     await page.go(`${base}/_lyn/admin`);
+    const text = `document.getElementById('admin-main').innerText`;
     await page.until('typeof schema === "object" && schema !== null && Array.isArray(schema.items) && schema.items.length === 11', 'the console loads its schema');
-    same(await page.js(`[...document.querySelectorAll('.top-nav')].map(b => b.dataset.tab).join(',')`), 'overview,one,two,rbac,docs', 'tabs: the overview, both groups, Access Control and Docs');
+    const tabs = `[...document.querySelectorAll('#top-tabs .top-nav')].map(b => b.dataset.tab).join(',')`;
+    await page.until(`${tabs} === 'overview,one,two,rbac,docs'`, 'the tabs').catch(() => {});
+    same(await page.js(tabs), 'overview,one,two,rbac,docs', 'tabs: the overview, both groups, Access Control and Docs');
     const card = name => `document.getElementById('card-wrap-' + cssId('admin_rpc:${name}'))`;
     const shows = async (name, text) => { await page.until(`(${card(name)}?.innerText || '').includes(${JSON.stringify(text)})`, `${name} shows ${text}`); return page.js(`${card(name)}.innerHTML`); };
     const run = name => page.js(`${card(name)}.querySelector('form button[type=submit]').click()`);
@@ -64,7 +67,7 @@ else {
     const table = await shows('a-table', 'Bob');
     check(/&lt;b&gt;Ann&lt;\/b&gt;/.test(table) && !/<b>Ann/.test(table), 'table, with markup as text', table.slice(0, 300));
     await shows('a-stats', '7');
-    check((await page.js(`${card('a-stats')}.innerText`)).includes('Members'), 'stats');
+    check(/members/i.test(await page.js(`${card('a-stats')}.innerText`)), 'stats');
     await page.until(`${card('a-kv')}?.querySelector('td')?.innerText === 'b'`, 'kv');
     check(true, 'kv');
     await page.js(`switchTab('two')`);
@@ -75,15 +78,37 @@ else {
     await shows('a-empty', '0 rows');
     const broken = await shows('a-broken', 'No access <i>here</i>');
     check(!/<i>here/.test(broken), 'an error, as text', broken.slice(0, 300));
-    for (const [name, text] of [['a-json', '"a"'], ['a-markdown', '# Title'], ['a-html', '<script>']]) { await run(name); await shows(name, text); }
+    // a program that answers JSON: {"a":[1]} is shown as the list it holds
+    for (const [name, text] of [['a-json', 'Json succeeded'], ['a-markdown', '# Title'], ['a-html', '<script>']]) { await run(name); await shows(name, text); }
     check(!(await page.js(`!!${card('a-html')}.querySelector('script, iframe')`)) && await page.js('document.title') !== '1', 'html returned by a program stays text');
+    for (const sec of ['quickstart', 'discovery', 'attributes', 'groups', 'types', 'fields', 'csv', 'rbac', 'security']) {
+      await page.js(`switchTab('docs', '${sec}')`);
+      await page.until(`${text}.length > 200`, `the docs: ${sec}`);
+      const doc = await page.js(text);
+      check(!/PHP|Admin::|\$\w|<\?|undefined|\bNaN\b/.test(doc), `the docs' page "${sec}", in COBOL`, doc.slice(0, 300));
+    }
     await page.js(`switchTab('docs', 'quickstart')`);
-    await page.until(`document.getElementById('admin-main').innerText.includes('IDENTIFICATION DIVISION')`, 'the docs, in COBOL');
+    await page.until(`${text}.includes('IDENTIFICATION DIVISION')`, 'the docs, in COBOL');
     check(true, 'the docs, in COBOL');
-    await page.js(`switchTab('rbac', 'roles')`);
-    await page.until(`document.getElementById('admin-main').innerText.includes('Roles')`, 'Access Control');
+    for (const sub of ['roles', 'groups', 'permissions', 'inspect']) { await page.js(`switchTab('rbac', '${sub}')`); await page.until(`!${text}.includes('Loading') && ${text}.length > 100`, `Access Control: ${sub}`); }
     check(true, 'Access Control');
-    same(page.errors, [], 'no errors in the browser');
+    same(page.errors, [], 'no errors in the console');
+
+    // Studio: every tab draws what the app has, without errors
+    const studio = await browser.page();
+    await studio.go(`${base}/_lyn/studio`);
+    await studio.until(`typeof renderOverview === 'function' && document.querySelector('main') && document.querySelector('main').innerText.length > 30`, 'Studio loads');
+    const main = `document.querySelector('main').innerText`;
+    const seen = {};
+    for (const [fn, subs] of Object.entries({ renderOverview: ['summary', 'env'], renderRoutes: ['pages', 'endpoints', 'rpc', 'services', 'playground'], renderAuth: ['impersonation', 'matrix', 'global', 'builtin'], renderDb: ['tables', 'sql', 'migrations', 'queue'], renderUi: ['catalog', 'crud', 'export', 'install'], renderProfiler: ['requests'] }))
+      for (const sub of subs) {
+        await studio.js(`${fn}('${sub}')`);
+        await sleep(150);
+        seen[sub] = await studio.js(main);
+        check(seen[sub].length > 30 && !/undefined|\bNaN\b|\$\{|PHP|Mesh::/.test(seen[sub]), `Studio: ${sub}`, seen[sub].slice(0, 300));
+      }
+    check(seen.pages.includes('/nine') && seen.rpc.includes('hello'), 'Studio shows the pages and programs of the app', `${seen.pages.slice(0, 200)} | ${seen.rpc.slice(0, 200)}`);
+    same(studio.errors, [], 'no errors in Studio');
   } finally { await browser.close(); between.close(); await s.stop(); }
 }
 done('Browser pages');
