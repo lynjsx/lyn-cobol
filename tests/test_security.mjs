@@ -195,7 +195,7 @@ try {
     const r = await post('dev-login', { id: 1 }, h);
     check(r.status === 403 && !r.cookie, `S3: dev-login with ${what}`, `${r.status} ${r.cookie}`);
   }
-  for (const [body, want, what] of [[{}, 422, 'no id'], [{ id: 3 }, 403, 'a member'], [{ id: 4 }, 403, 'an account without a role'], [{ id: '99' }, 403, 'nobody'], [{ id: [1] }, 422, 'a list'], ['{', 422, 'broken JSON']])
+  for (const [body, want, what] of [[{}, 422, 'no id'], [{ id: 3 }, 403, 'a member'], [{ id: 4 }, 403, 'an account without a role'], [{ id: '99' }, 403, 'nobody'], [{ id: [1] }, 422, 'a list'], ['{', 400, 'broken JSON'], ['[1]', 400, 'a list as the body'], ['"1"', 400, 'a text as the body']])
     same((await post('dev-login', body)).status, want, `S3: dev-login with ${what}`);
   same((await post('dev-login', { id: 1 }, { 'X-Lyn-Admin': '' })).status, 403, 'S3: dev-login needs the header');
   // a proxy on this computer for a browser on this computer: only loopback addresses, the same Host
