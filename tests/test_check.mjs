@@ -1,6 +1,8 @@
 // `lyncb check` names every mistake with its file and line, and says nothing about what is right.
 // node tests/test_check.mjs
-import { app, check, done, program, run } from './lib.mjs';
+import fs from 'node:fs';
+import path from 'node:path';
+import { ROOT, app, check, done, program, run } from './lib.mjs';
 
 const field = '       01 WS-N               PIC 9(4)    VALUE 1 IS STATE.';
 const page = (markup, above = '', before = '') => program('Index', field, `${before}           RETURN ( ${markup} ).`, above);
@@ -38,4 +40,25 @@ for (const name of kit) { const r = await run(['ui:add', name, right]); check(r.
 const all = await run(['check', right]);
 check(all.code === 0, 'the whole kit compiles', all.out);
 check((await run(['ui:add', kit[0], right])).code !== 0, 'ui:add leaves a file that exists alone');
+// A key of the wrong type in lyn.json is a problem of lyn.json: named, and the check fails (as lyn check in lyn-php)
+const keyed = await run(['check', app('check-key', { 'ui/pages/Index.lyncb': page('<p>x</p>') }, { database: 'database/app.sqlite', pages: 7, navigation: 'fast' })]);
+check(keyed.code === 1 && /lyn\.json:1: "pages" is a folder path, or false for none \[CONFIG\]/.test(keyed.out) && /lyn\.json:1: "navigation" is "spa" or "mpa"/.test(keyed.out) &&
+  !/default is used/.test(keyed.out) && !/^OK/m.test(keyed.out), 'a key of the wrong type stops lyncb check, by name', keyed.out);
+// The generators write the lowercase folders, as their names are written (also on a disk that ignores case)
+const fresh = path.join(ROOT, 'build/tmp/check-new');
+fs.rmSync(fresh, { recursive: true, force: true });
+check((await run(['new', fresh])).code === 0, 'lyncb new');
+const names = dir => fs.existsSync(dir) ? fs.readdirSync(dir).sort() : [];
+check(['components', 'pages'].every(d => names(path.join(fresh, 'ui')).includes(d)) && names(path.join(fresh, 'database')).includes('migrations'),
+  'lyncb new: ui/pages, ui/components, database/migrations', [names(path.join(fresh, 'ui')), names(path.join(fresh, 'database'))]);
+check((await run(['check', fresh])).code === 0, 'and it compiles');
+const bare = app('check-bare', { 'ui/pages/Index.lyncb': page('<p>x</p>') }, { database: 'database/app.sqlite' });
+const added = await run(['ui:add', 'Card', bare]);
+check(added.code === 0 && names(path.join(bare, 'ui')).join() === 'components,pages' && names(path.join(bare, 'ui/components')).includes('Card.lyncb') &&
+  /App\.Components/.test(added.out), 'ui:add makes ui/components when it isn\'t there', [added.out, names(path.join(bare, 'ui'))]);
+check((await run(['check', bare])).code === 0, 'and the app compiles with it');
+const parts = app('check-parts', { 'app/screens/Index.lyncb': page('<p>x</p>') }, { database: 'database/app.sqlite', sources: ['app'], pages: 'app/screens', components: 'app/parts' });
+const there = await run(['ui:add', 'Card', parts]);
+check(there.code === 0 && names(path.join(parts, 'app/parts')).includes('Card.lyncb') && !fs.existsSync(path.join(parts, 'ui')), 'ui:add writes into lyn.json\'s "components"', there.out);
+fs.rmSync(fresh, { recursive: true, force: true });
 done('Check');

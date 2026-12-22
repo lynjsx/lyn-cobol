@@ -3980,8 +3980,11 @@ static void load_wrong_twice(void) {
         if (a) lyn_app_free(a);
         lyn_free(errs);
     }
+}
+
+static void build_wrong(void) {
     LynVal *errs = NULL;
-    lyn_app_build(TMP "/wrong", &errs); /* lyncb check */
+    lyn_app_build(TMP "/wrong", &errs);
     lyn_free(errs);
 }
 
@@ -4013,7 +4016,28 @@ static void test_wrong_keys(void) {
     CHECK(count_of(said, "lyn.json: ") == 1 && strstr(said, "(the default is used)") && !strstr(said, "\"components\" is") && !strstr(said, "\"database\" is") &&
           !strstr(said, "\"migrations\" is"), "one line for the file, only the wrong keys: %s", said);
     free(said);
+    /* lyncb check: each wrong key is a problem of lyn.json and the check fails, as lyn check in lyn-php; the programs are checked too */
+    put(TMP "/wrong/ui/pages/Broken.lyncb", "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. Broken.\n       PROCEDURE DIVISION.\n           RETURN ( <p>x</b> ).\n       END PROGRAM Broken.\n");
     LynVal *errs = NULL;
+    CHECK(!lyn_app_build(TMP "/wrong", &errs), "lyncb check fails");
+    size_t config_errors = 0;
+    LynBuf told;
+    lynbuf_init(&told);
+    for (size_t i = 0; i < lyn_arr_len(errs); i++) {
+        const LynVal *e = lyn_arr_get(errs, i);
+        if (strcmp(lyn_obj_get_str(e, "code", ""), "CONFIG") == 0 && strstr(lyn_obj_get_str(e, "file", ""), "/wrong/lyn.json")) config_errors++;
+        lynbuf_appendf(&told, "%s: %s\n", lyn_obj_get_str(e, "file", ""), lyn_obj_get_str(e, "message", ""));
+    }
+    CHECK(config_errors == 11, "one problem a wrong key: %s", told.data);
+    for (int i = 0; NAMED[i]; i++) CHECK(told.data && strstr(told.data, NAMED[i]), "check names %s", NAMED[i]);
+    CHECK(told.data && strstr(told.data, "Broken.lyncb"), "and the broken program: %s", told.data);
+    lynbuf_free(&told);
+    lyn_free(errs);
+    unlink(TMP "/wrong/ui/pages/Broken.lyncb");
+    said = stderr_of(build_wrong);
+    CHECK(!strstr(said, "(the default is used)"), "check doesn't also say it as a notice: %s", said);
+    free(said);
+    errs = NULL;
     LynApp *a = lyn_app_load(TMP "/wrong", &errs);
     CHECK(a != NULL, "the app loads all the same: %s", errs ? lyn_json_stringify(errs) : "");
     lyn_free(errs);
@@ -4198,6 +4222,50 @@ static void test_crud_layout(void) {
     rm_rf(TMP "/crudapp");
 }
 
+/* The entry of a folder with exactly this name (also on a disk that ignores case) */
+static bool entry_named(const char *dir, const char *name) {
+    DIR *d = opendir(dir);
+    bool found = false;
+    for (struct dirent *e; d && !found && (e = readdir(d));) found = strcmp(e->d_name, name) == 0;
+    if (d) closedir(d);
+    return found;
+}
+
+/* What Studio writes goes into the lowercase folders, made when they aren't there yet: ui/pages, ui/components, database/migrations */
+static void test_lowercase_folders(void) {
+    printf("[30] Studio's generators write into the lowercase folders, made when they aren't there yet\n");
+    rm_rf(TMP "/lower");
+    put(TMP "/lower/lyn.json", "{\"name\": \"Lower\", \"database\": \"database/app.sqlite\"}");
+    put(TMP "/lower/.env", "APP_KEY=0123456789abcdef0123456789abcdef0123456789abcdef\n");
+    put(TMP "/lower/ui/Server.lyncb", "*> @Init\n       IDENTIFICATION DIVISION.\n       PROGRAM-ID. START-UP.\n       PROCEDURE DIVISION.\n           GOBACK.\n       END PROGRAM START-UP.\n");
+    LynVal *errs = NULL;
+    LynApp *a = lyn_app_load(TMP "/lower", &errs);
+    CHECK(a != NULL, "an app without pages or components loads: %s", errs ? lyn_json_stringify(errs) : "");
+    lyn_free(errs);
+    if (!a) return;
+    CHECK(!entry_named(TMP "/lower/ui", "pages") && !entry_named(TMP "/lower/ui", "components"), "no folder yet");
+    R r = go(a, "POST", "/_lyn/studio/api/ui/crud", "{\"model\":\"Note\",\"fields\":\"title\"}", NULL, STUDIO);
+    CHECK(r.status == 200 && strcmp(lyn_obj_get_str(r.json, "path", ""), "ui/pages/Notes.lyncb") == 0, "ui/crud: ui/pages/Notes.lyncb: %s", r.body);
+    done(&r);
+    r = go(a, "POST", "/_lyn/studio/api/ui/add", "{\"name\":\"Card\"}", NULL, STUDIO);
+    CHECK(r.status == 200, "ui/add Card: %s", r.body);
+    done(&r);
+    CHECK(entry_named(TMP "/lower/ui", "pages") && entry_named(TMP "/lower/ui/pages", "Notes.lyncb") && !entry_named(TMP "/lower/ui", "Pages"), "ui/pages, as it is written");
+    CHECK(entry_named(TMP "/lower/ui", "components") && entry_named(TMP "/lower/ui/components", "Card.lyncb") && !entry_named(TMP "/lower/ui", "Components"),
+          "ui/components, as it is written");
+    CHECK(entry_named(TMP "/lower", "database") && entry_named(TMP "/lower/database", "migrations"), "database/migrations, as it is written");
+    char *card = slurp(TMP "/lower/ui/components/Card.lyncb"), *notes = slurp(TMP "/lower/ui/pages/Notes.lyncb");
+    CHECK(card && strstr(card, "*> @Namespace(\"App.Components\")") && notes && strstr(notes, "*> @Namespace(\"App.Pages\")"),
+          "with the namespaces the folders have: App.Components, App.Pages");
+    free(card);
+    free(notes);
+    lyn_app_free(a);
+    errs = NULL;
+    CHECK(lyn_app_build(TMP "/lower", &errs), "and the app builds: %s", errs ? lyn_json_stringify(errs) : "");
+    lyn_free(errs);
+    rm_rf(TMP "/lower");
+}
+
 /* A port that is taken, and a "port" in lyn.json that isn't one: lyncb serve says so and stops */
 static void test_ports(void) {
     printf("[21] ports\n");
@@ -4259,6 +4327,7 @@ int main(int argc, char **argv) {
     test_profiler();
     test_wrong_keys();
     test_crud_layout();
+    test_lowercase_folders();
     test_project_odds();
     LynApp *app = load_fixture(TMP "/app");
     test_shared_pages(app);

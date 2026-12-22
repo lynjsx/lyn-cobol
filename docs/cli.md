@@ -26,7 +26,8 @@
 ui/pages/Index.lyncb:9: WS-NAEM isn't declared in the DATA DIVISION of Index. Did you mean WS-NAME? [UNDEFINED]
 ```
 
-It ends with status 1 when something is wrong, so it can stop a build. It opens no database and runs no `@Init`.
+It ends with status 1 when something is wrong (a key of the wrong type in lyn.json too: `lyn.json:1: "pages" is a
+folder path, or false for none [CONFIG]`), so it can stop a build. It opens no database and runs no `@Init`.
 
 ## admin:hash
 

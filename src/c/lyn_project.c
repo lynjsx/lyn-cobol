@@ -914,9 +914,13 @@ static LynApp *load(const char *root_dir, bool check, LynVal **errors_out) {
         lyn_obj_set_str(app->config, "name", "Lyn COBOL App");
     }
 
-    /* A key of the wrong type is as if it weren't there: said once, by name; the rest of the file counts */
+    /* A key of the wrong type is as if it weren't there: said once, by name; the rest of the file counts.
+     * lyncb check fails on it (a problem of lyn.json, as lyn check in lyn-php) */
     LynVal *problems = lyn_config_problems(app->config);
-    report_config_problems(dir, problems);
+    bool wrong_keys = check && lyn_arr_len(problems) > 0;
+    if (check) {
+        for (size_t i = 0; i < lyn_arr_len(problems); i++) add_error(errors, "CONFIG", path, 1, lyn_obj_get_str(lyn_arr_get(problems, i), "message", ""));
+    } else report_config_problems(dir, problems);
     for (size_t i = 0; i < lyn_arr_len(problems); i++) lyn_obj_del(app->config, lyn_obj_get_str(lyn_arr_get(problems, i), "key", ""));
     lyn_free(problems);
 
@@ -965,7 +969,7 @@ static LynApp *load(const char *root_dir, bool check, LynVal **errors_out) {
     app->services      = lyn_arr();
     app->profiler_reqs = lyn_arr();
 
-    ok = ok && compile_app(app, errors);
+    ok = ok && compile_app(app, errors) && !wrong_keys; /* the programs are checked too */
     if (ok && !check) run_inits(app);
     if (!ok) { lyn_app_free(app); app = NULL; }
     if (errors_out) *errors_out = errors; else lyn_free(errors);
