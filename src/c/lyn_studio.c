@@ -286,8 +286,21 @@ static void api_routes(LynApp *app, LynHttpResponse *resp) {
     for (size_t i = 0; i < lyn_arr_len(app->endpoints); i++) {
         const LynVal *e = lyn_arr_get(app->endpoints, i), *ast = lyn_obj_get(e, "ast");
         LynVal *o = lyn_obj(), *params = lyn_arr();
-        const LynVal *ps = lyn_obj_get(ast, "params");
-        for (size_t j = 0; j < lyn_arr_len(ps); j++) lyn_arr_push(params, lyn_str(lyn_obj_get_str(lyn_arr_get(ps, j), "name", "")));
+        /* the {name} parts of its path, then what @Params declares */
+        const char *ep_path = lyn_obj_get_str(e, "path", "/");
+        for (const char *b = strchr(ep_path, '{'); b; b = strchr(b + 1, '{')) {
+            const char *end = strchr(b, '}');
+            if (!end) break;
+            size_t n = strcspn(b + 1, ":}");
+            if (n) lyn_arr_push(params, lyn_strn(b + 1, n));
+        }
+        const LynVal *ps = lyn_obj_get(lyn_obj_get(ast, "annotations"), "Params");
+        for (size_t j = 0; ps && ps->type == LYN_OBJ && j < ps->u.o.len; j++) {
+            const char *k = ps->u.o.entries[j].key;
+            bool seen = k[0] == '_';
+            for (size_t m = 0; m < lyn_arr_len(params) && !seen; m++) seen = strcmp(lyn_as_str(lyn_arr_get(params, m), ""), k) == 0;
+            if (!seen) lyn_arr_push(params, lyn_str(k));
+        }
         lyn_obj_set_str(o, "method", lyn_obj_get_str(e, "method", "GET"));
         lyn_obj_set_str(o, "path", lyn_obj_get_str(e, "path", "/"));
         lyn_obj_set_str(o, "function", lyn_obj_get_str(ast, "name", ""));
@@ -471,9 +484,9 @@ static void api_impersonate_stop(LynReqCtx *rc, LynHttpResponse *resp) {
  * Database, migrations
  * ========================================================================= */
 
+/* A table of the database, by its exact name: any name SQLite allows (spaces, quotes, emoji), as the list has it */
 static bool good_table(LynApp *app, const char *t) {
-    if (!t || !*t || strlen(t) > 96) return false;
-    for (const char *p = t; *p; p++) if (!isalnum((unsigned char)*p) && *p != '_') return false;
+    if (!t || !*t || strlen(t) > 255) return false;
     LynVal *all = lyn_db_tables(app->db);
     bool found = false;
     for (size_t i = 0; i < lyn_arr_len(all) && !found; i++) found = strcmp(lyn_as_str(lyn_arr_get(all, i), ""), t) == 0;
@@ -481,13 +494,42 @@ static bool good_table(LynApp *app, const char *t) {
     return found;
 }
 
+/* "t" as an SQL identifier: in double quotes, each " doubled */
+static char *ident(const char *t) {
+    LynBuf b;
+    lynbuf_init(&b);
+    lynbuf_putc(&b, '"');
+    for (const char *p = t; *p; p++) {
+        if (*p == '"') lynbuf_putc(&b, '"');
+        lynbuf_putc(&b, *p);
+    }
+    lynbuf_putc(&b, '"');
+    return lynbuf_steal(&b);
+}
+
 static int64_t count_rows(LynApp *app, const char *t) {
-    char sql[160];
-    snprintf(sql, sizeof(sql), "SELECT COUNT(*) AS n FROM \"%s\"", t);
-    LynVal *row = lyn_db_query_one(app->db, sql, NULL);
+    char *q = ident(t);
+    LynBuf sql;
+    lynbuf_init(&sql);
+    lynbuf_appendf(&sql, "SELECT COUNT(*) AS n FROM %s", q);
+    LynVal *row = lyn_db_query_one(app->db, sql.data, NULL);
     int64_t n = lyn_obj_get_int(row, "n", 0);
     lyn_free(row);
+    lynbuf_free(&sql);
+    free(q);
     return n;
+}
+
+/* PRAGMA table_info of any table name (lyn_db_table_info takes only plain names) */
+static LynVal *columns_of(LynApp *app, const char *t) {
+    char *q = ident(t);
+    LynBuf sql;
+    lynbuf_init(&sql);
+    lynbuf_appendf(&sql, "PRAGMA table_info(%s)", q);
+    LynVal *cols = lyn_db_query(app->db, sql.data, NULL);
+    lynbuf_free(&sql);
+    free(q);
+    return cols ? cols : lyn_arr();
 }
 
 static void api_db_tables(LynApp *app, LynHttpResponse *resp) {
@@ -504,7 +546,7 @@ static void api_db_tables(LynApp *app, LynHttpResponse *resp) {
         LynVal *tb = lyn_obj();
         lyn_obj_set_str(tb, "name", t);
         lyn_obj_set_int(tb, "rows", count_rows(app, t));
-        lyn_obj_set(tb, "columns", lyn_db_table_info(app->db, t));
+        lyn_obj_set(tb, "columns", columns_of(app, t));
         lyn_arr_push(tables, tb);
     }
     lyn_free(names);
@@ -526,12 +568,17 @@ static void api_db_rows(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
     if (per < 1) per = 1;
     if (per > 100) per = 100;
     int64_t total = count_rows(app, t);
-    char sql[200];
-    snprintf(sql, sizeof(sql), "SELECT * FROM \"%s\" LIMIT ? OFFSET ?", t);
+    char *qt = ident(t);
+    LynBuf sql;
+    lynbuf_init(&sql);
+    lynbuf_appendf(&sql, "SELECT * FROM %s LIMIT ? OFFSET ?", qt);
+    free(qt);
     LynVal *p = lyn_arr();
     lyn_arr_push(p, lyn_int(per));
-    lyn_arr_push(p, lyn_int((page - 1) * per));
-    LynVal *rows = lyn_db_query(app->db, sql, p);
+    /* a page far beyond the rows: no rows (and no overflow) */
+    lyn_arr_push(p, lyn_int(page - 1 > INT64_MAX / per ? INT64_MAX : (page - 1) * per));
+    LynVal *rows = lyn_db_query(app->db, sql.data, p);
+    lynbuf_free(&sql);
     lyn_free(p);
     lyn_db_drop_secrets(rows);
     LynVal *o = lyn_obj();
@@ -540,7 +587,7 @@ static void api_db_rows(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
     lyn_obj_set_int(o, "page", page);
     lyn_obj_set_int(o, "perPage", per);
     lyn_obj_set_int(o, "lastPage", total ? (total + per - 1) / per : 1);
-    lyn_obj_set(o, "columns", lyn_db_table_info(app->db, t));
+    lyn_obj_set(o, "columns", columns_of(app, t));
     reply(resp, 200, o);
 }
 

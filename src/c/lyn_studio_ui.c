@@ -234,9 +234,12 @@ static void api_add(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
 /* The project's own .lyncb file at rel, as an absolute real path; NULL when it isn't one */
 static char *project_file(LynApp *app, const char *rel) {
     if (!*rel || strstr(rel, "..") || rel[0] == '/' || !ends_with(rel, ".lyncb")) return NULL;
-    char abs[PATH_MAX], real[PATH_MAX];
+    char abs[PATH_MAX], real[PATH_MAX], root[PATH_MAX];
     snprintf(abs, sizeof(abs), "%s/%s", app->root_dir, rel);
-    if (!realpath(abs, real)) return NULL;
+    if (!realpath(abs, real) || !realpath(app->root_dir, root)) return NULL;
+    /* a link in the project to a file elsewhere isn't the project's file */
+    size_t rl = strlen(root);
+    if (strncmp(real, root, rl) != 0 || real[rl] != '/') return NULL;
     LynVal *files = lyn_project_files(app->root_dir);
     bool known = false;
     for (size_t i = 0; i < lyn_arr_len(files) && !known; i++) {

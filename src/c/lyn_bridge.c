@@ -141,10 +141,13 @@ static int serve(int nargs, char **argv) {
     snprintf(path, sizeof(path), "%s/lyn.json", dir);
     char *raw = lyn_read_file_alloc(path, NULL);
     LynVal *cfg = raw ? lyn_json_parse(raw, NULL, 0) : NULL;
-    long n = port ? strtol(port, &end, 10) : (long)lyn_obj_get_int(cfg, "port", 8080);
+    /* lyn.json's "port" must be a whole number: "x" or 80.5 isn't one (and isn't port 0) */
+    const LynVal *pv = lyn_obj_get(cfg, "port");
+    bool bad = !port && pv && pv->type != LYN_INT;
+    long n = port ? strtol(port, &end, 10) : pv && pv->type == LYN_INT ? (long)pv->u.i : 8080;
     lyn_free(cfg);
     free(raw);
-    if ((port && (!*port || *end)) || n < 0 || n > 65535) { fprintf(stderr, "%s is not a port\n", port ? port : "\"port\" in lyn.json"); return 1; }
+    if (bad || (port && (!*port || *end)) || n < 0 || n > 65535) { fprintf(stderr, "%s is not a port\n", port ? port : "\"port\" in lyn.json"); return 1; }
     return lyn_serve(dir, host, (int)n);
 }
 
