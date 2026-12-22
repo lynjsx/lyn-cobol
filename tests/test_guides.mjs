@@ -10,14 +10,14 @@ const files = { '.env': 'LYN_JOBS=on\n' };
 let n = 0;
 for (const f of fs.readdirSync(path.join(ROOT, 'docs')).sort())
   for (const [, kit, code] of read(f).matchAll(/```cobol( kit)?\n([^]*?)```/g)) {
-    const named = code.match(/^\*> (src\/\S+\.lyncb)\n/)?.[1], route = code.includes('*> @Route');
-    files[named || `src/${route ? 'pages' : 'guides'}/${f.slice(0, -3)}-${++n}.lyncb`] = code;
+    const named = code.match(/^\*> (ui\/\S+\.lyncb)\n/)?.[1], route = code.includes('*> @Route');
+    files[named || `ui/${route ? 'pages' : 'guides'}/${f.slice(0, -3)}-${++n}.lyncb`] = code;
   }
 const show = { Order: 'TeaOrder', Tips: 'TipJar', Search: 'TeaSearch', Loan: 'LoanCheck', Basket: 'BasketPage', Packs: 'PackCounter', Join: 'JoinForm', Bench: 'Workbench', Price: 'PriceTag', Panels: 'PanelPage', Stocks: 'Stock', ReportsPage: 'Reports', TicketsPage: 'Tickets', CounterPage: 'Counter' };
-for (const [p, c] of Object.entries(show)) files[`src/pages/${p}.lyncb`] = `       IDENTIFICATION DIVISION.\n       PROGRAM-ID. ${p}.\n       PROCEDURE DIVISION.\n           RETURN ( <main id="here"><${c} /></main> ).\n       END PROGRAM ${p}.\n`;
-files['src/pages/Index.lyncb'] = '       IDENTIFICATION DIVISION.\n       PROGRAM-ID. Index.\n       PROCEDURE DIVISION.\n           RETURN ( <h1>Guides</h1> ).\n       END PROGRAM Index.\n';
+for (const [p, c] of Object.entries(show)) files[`ui/pages/${p}.lyncb`] = `       IDENTIFICATION DIVISION.\n       PROGRAM-ID. ${p}.\n       PROCEDURE DIVISION.\n           RETURN ( <main id="here"><${c} /></main> ).\n       END PROGRAM ${p}.\n`;
+files['ui/pages/Index.lyncb'] = '       IDENTIFICATION DIVISION.\n       PROGRAM-ID. Index.\n       PROCEDURE DIVISION.\n           RETURN ( <h1>Guides</h1> ).\n       END PROGRAM Index.\n';
 files['public/style.css'] = 'body{margin:0}';
-const dir = app('guides', files, { auth: { table: 'users' } });
+const dir = app('guides', files, { database: 'database/app.sqlite', auth: { table: 'users' } });
 for (const c of ['Card', 'DataTable', 'Toast']) await run(['ui:add', c, dir]);
 
 const compiled = await run(['check', dir]);
@@ -116,7 +116,7 @@ try {
   let jobs = '';
   for (let i = 0; i < 60; i++) { jobs = (await ask(s, '/joblist', { headers: { Cookie: ann } })).text.replace(/<!--.*?-->/g, ''); if (/0 wait, 0 run/.test(jobs)) break; await sleep(250); }
   check(/write_letters: completed 100%/.test(jobs) && /welcome_mail: completed/.test(jobs), 'jobs were done', jobs);
-  check(/Hello Ann,[^]*Glad you/.test(fs.readFileSync(path.join(dir, 'data/mail.log'), 'utf8')), 'data/mail.log');
+  check(/Hello Ann,[^]*Glad you/.test(fs.readFileSync(path.join(dir, '.lyn-cache/mail.log'), 'utf8')), '.lyn-cache/mail.log');
   check(/SWEEP-NOTES/.test((await run(['schedule:list', dir])).out), 'schedule:list');
 
   // cache.md, storage.md
@@ -127,11 +127,11 @@ try {
   check(/^sku,name/.test(await text(url)), 'a signed address', url);
   same((await ask(s, url.replace(/sig=.{6}/, 'sig=000000'))).status, 403, 'a changed one');
   same([await text('/api/terms'), await text('/api/terms')], ['Pay within 14 days.', 'Pay within 14 days.'], 'a file');
-  check(fs.existsSync(path.join(dir, 'data/storage/terms.txt')), 'is in data/storage');
+  check(fs.existsSync(path.join(dir, 'storage/terms.txt')), 'is in storage/');
 
   // admin.md, components.md, browser-code.md
   // the app has accounts: the console is for an administrator (Ann for a moment), here by the quick sign-in of development
-  const role = r => run(['-batch', path.join(dir, 'data/app.sqlite'), '.timeout 5000', `UPDATE users SET role='${r}' WHERE email='ann@example.com'`], { bin: 'sqlite3' });
+  const role = r => run(['-batch', path.join(dir, 'database/app.sqlite'), '.timeout 5000', `UPDATE users SET role='${r}' WHERE email='ann@example.com'`], { bin: 'sqlite3' });
   await role('admin');
   const login = JSON.parse(/const LOGIN = (.*);/.exec((await ask(s, '/_lyn/admin')).text)[1]);
   const picked = await ask(s, '/_lyn/admin/api/dev-login', { method: 'POST', headers: { 'X-Lyn-Admin': '1', 'Content-Type': 'application/json' }, body: JSON.stringify({ id: login.devAccounts[0]?.id }) });

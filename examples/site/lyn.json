@@ -1,5 +1,12 @@
 {
-  "name": "Tea shop",
-  "database": ":memory:",
-  "port": 8081
+    "name": "Tea shop",
+    "sources": ["ui"],
+    "pages": "ui/pages",
+    "components": "ui/components",
+    "public": "public",
+    "cache": ".lyn-cache",
+    "navigation": "mpa",
+    "database": ":memory:",
+    "migrations": "database/migrations",
+    "port": 8081
 }

@@ -2,6 +2,7 @@ build/
 .lyn-cache/
 examples/*/.lyn-cache/
 examples/*/data/
+examples/*/storage/
 *.o
 *.a
 *.dylib

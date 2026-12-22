@@ -1,9 +1,14 @@
 {
-  "name": "SprintFlow",
-  "database": "data/kanban.sqlite",
-  "sessionCookie": "sprintflow_session",
-  "port": 8082,
-  "auth": {
-    "table": "users"
-  }
+    "name": "SprintFlow",
+    "sources": ["ui"],
+    "pages": "ui/pages",
+    "components": "ui/components",
+    "public": "public",
+    "cache": ".lyn-cache",
+    "navigation": "mpa",
+    "database": "database/app.sqlite",
+    "migrations": "database/migrations",
+    "port": 8082,
+    "sessionCookie": "sprintflow_session",
+    "auth": {"table": "users"}
 }

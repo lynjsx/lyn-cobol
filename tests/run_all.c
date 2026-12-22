@@ -1000,7 +1000,7 @@ static void test_demo_coop(void) {
 int main(void) {
     cob_init(0, NULL);
     lyn_mkdir_p("build/tmp");
-    if (system("rm -rf " DEMOS " && cp -R examples " DEMOS " && rm -rf " DEMOS "/*/data " DEMOS "/*/.lyn-cache") != 0) { fprintf(stderr, "can't copy the demos\n"); return 1; }
+    if (system("rm -rf " DEMOS " && cp -R examples " DEMOS " && rm -rf " DEMOS "/*/data " DEMOS "/*/storage " DEMOS "/*/.lyn-cache " DEMOS "/*/database/*.sqlite*") != 0) { fprintf(stderr, "can't copy the demos\n"); return 1; }
 
     test_cobol_subprograms();
     test_json_and_crypto();

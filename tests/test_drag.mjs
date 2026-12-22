@@ -7,7 +7,7 @@ import { check, same, done, serve, chrome } from './lib.mjs';
 
 const PORT = 18640;
 const dir = mkdtempSync(join(tmpdir(), 'lyncb-drag-'));
-cpSync(fileURLToPath(new URL('../examples/kanban', import.meta.url)), dir, { recursive: true, filter: f => !/[/\\](data|\.lyn-cache)([/\\]|$)/.test(f) });
+cpSync(fileURLToPath(new URL('../examples/kanban', import.meta.url)), dir, { recursive: true, filter: f => !/[/\\](data|storage|\.lyn-cache)([/\\]|$)|\.sqlite(-wal|-shm)?$/.test(f) });
 
 const browser = await chrome(PORT + 5);
 if (!browser) console.log('  no Chrome on this computer: skipped');

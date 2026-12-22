@@ -17,7 +17,7 @@ for (const f of docs) {
   for (const [, code] of text.matchAll(/```cobol\n([^]*?)```/g)) {
     const n = programs++;
     queue.push(async () => {
-      const r = await run(['check', app(`docs-${n % 4}-${n}`, { 'src/pages/Index.lyncb': page, [code.match(/^\*> (src\/\S+\.lyncb)\n/)?.[1] || (code.includes('@Route') ? 'src/pages/Example.lyncb' : 'src/Example.lyncb')]: code })]);
+      const r = await run(['check', app(`docs-${n % 4}-${n}`, { 'ui/pages/Index.lyncb': page, [code.match(/^\*> (ui\/\S+\.lyncb)\n/)?.[1] || (code.includes('@Route') ? 'ui/pages/Example.lyncb' : 'ui/Example.lyncb')]: code }, { database: 'database/app.sqlite' })]);
       check(r.code === 0, `${f}: program ${code.match(/PROGRAM-ID\. ([\w-]+)/)?.[1]} compiles`, r.out);
     });
   }

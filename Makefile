@@ -72,4 +72,4 @@ check-demos: bin/lyncb
 	./bin/lyncb check examples/coop
 
 clean:
-	rm -rf build bin/lyncb examples/*/.lyn-cache examples/*/data
+	rm -rf build bin/lyncb examples/*/.lyn-cache examples/*/data examples/*/storage examples/*/database/*.sqlite*
