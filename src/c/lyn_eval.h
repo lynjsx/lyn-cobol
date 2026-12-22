@@ -125,6 +125,10 @@ enum { LYN_CALL_BROWSER = 1, LYN_CALL_ADMIN, LYN_CALL_SERVER };
 LynVal *lyn_call_function(LynReqCtx *rc, const char *fn_name, const LynVal *args,
                           int from, int *http_status_out, char *err_buf, size_t err_cap);
 
+/* The arguments in @Params order (params: [{name, type}]) from {name: value}; form text becomes the declared type,
+ * a missing value the type's empty one. NULL with the name of the value that can't be made that type. */
+LynVal *lyn_args_from_object(const LynVal *params, const LynVal *args, char *bad, size_t cap);
+
 /* Evaluate an endpoint; NULL with *status and err when its program threw */
 LynVal *lyn_eval_endpoint(LynReqCtx *rc, const LynVal *ep_ast, int *status, char *err, size_t cap);
 

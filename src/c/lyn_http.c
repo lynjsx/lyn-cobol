@@ -410,6 +410,18 @@ static void json_error(LynHttpResponse *resp, int status, const char *msg) {
  * ========================================================================= */
 
 static LynVal *rpc_one(LynReqCtx *rc, const char *fn, const LynVal *args, int *status, char *err, size_t cap) {
+    if (args && args->type == LYN_OBJ) {
+        /* {name: value} (the Admin Console's forms): in @Params order */
+        const char *name = rc->app ? lyn_obj_get_str(rc->app->rpc, fn ? fn : "", "") : "";
+        const LynVal *params = *name ? lyn_obj_get(lyn_obj_get(rc->app->functions, name), "params") : NULL;
+        if (!*name) { *status = 404; snprintf(err, cap, "Unknown function"); return NULL; }
+        char bad[128] = "";
+        LynVal *list = lyn_args_from_object(params, args, bad, sizeof(bad));
+        if (!list) { *status = 422; snprintf(err, cap, "Type mismatch for parameter '%s'", bad); return NULL; }
+        LynVal *r = lyn_eval_function(rc, fn, list, true, status, err, cap);
+        lyn_free(list);
+        return r;
+    }
     if (args && args->type != LYN_ARR && args->type != LYN_NULL) {
         *status = 422;
         snprintf(err, cap, "args must be a list");

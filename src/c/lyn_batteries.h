@@ -33,6 +33,7 @@ typedef struct {
 void  lyn_rl_init(LynRateLimiter *rl);
 void  lyn_rl_free(LynRateLimiter *rl);
 bool  lyn_rl_allow(LynRateLimiter *rl, const char *key, int max_hits, int window_sec, int *retry_after_out);
+void  lyn_rl_clear(LynRateLimiter *rl, const char *key);
 char *lyn_resolve_client_ip(const char *remote_addr, const char *xff_hdr, const char *trusted_proxies_csv);
 
 /* ---------------- Cache (Memory / File / Redis RESP2) ---------------- */

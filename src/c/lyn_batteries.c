@@ -232,6 +232,13 @@ bool lyn_rl_allow(LynRateLimiter *rl, const char *key, int max_hits, int window_
     return allowed;
 }
 
+void lyn_rl_clear(LynRateLimiter *rl, const char *key) {
+    if (!rl || !key) return;
+    pthread_mutex_lock(&rl->mu);
+    lyn_obj_del(rl->buckets, key);
+    pthread_mutex_unlock(&rl->mu);
+}
+
 static bool ip_in_csv(const char *ip, const char *csv) {
     if (!ip || !csv || !*csv) return false;
     char *cp = lyn_strdup(csv);

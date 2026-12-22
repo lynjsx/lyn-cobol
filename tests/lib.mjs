@@ -91,7 +91,7 @@ const CHROME = [process.env.CHROME, '/Applications/Google Chrome.app/Contents/Ma
 
 /** A headless Chrome, or null when there is none on this computer */
 export async function chrome(port) {
-  if (!CHROME) return null;
+  if (!CHROME || process.env.LYN_NO_BROWSER) return null;
   const dir = fs.mkdtempSync(path.join(ROOT, 'build/tmp/chrome-'));
   const p = spawn(CHROME, ['--headless=new', `--remote-debugging-port=${port}`, `--user-data-dir=${dir}`, '--no-first-run', '--disable-gpu', '--disable-background-networking', '--disable-background-timer-throttling', '--disable-renderer-backgrounding', 'about:blank'], { stdio: 'ignore' });
   running.add(p);

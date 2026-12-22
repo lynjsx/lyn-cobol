@@ -548,9 +548,50 @@ void lyn_perms_free(LynPermissions *p) {
     free(p);
 }
 
+/* What the Admin Console's Access Control adds: a display name and a stable id for roles, a label and a custom mark
+ * for permission objects, and user groups (members, and the roles the group gives them) */
+static bool has_column(LynDb *db, const char *table, const char *col) {
+    LynVal *cols = lyn_db_table_info(db, table);
+    bool found = false;
+    for (size_t i = 0; i < lyn_arr_len(cols) && !found; i++) found = strcmp(lyn_obj_get_str(lyn_arr_get(cols, i), "name", ""), col) == 0;
+    lyn_free(cols);
+    return found;
+}
+
+static void add_column(LynDb *db, const char *table, const char *col, const char *decl) {
+    if (has_column(db, table, col)) return;
+    char sql[256];
+    snprintf(sql, sizeof(sql), "ALTER TABLE %s ADD COLUMN %s %s", table, col, decl);
+    lyn_db_exec_script(db, sql);
+}
+
+/* Every role gets an id (rid) once: the Admin Console names roles by it */
+void lyn_perms_number_roles(LynDb *db) {
+    if (!db) return;
+    for (int guard = 0; guard < 100000; guard++) {
+        LynVal *row = lyn_db_query_one(db, "SELECT name FROM lyn_roles WHERE rid IS NULL ORDER BY rowid LIMIT 1", NULL);
+        if (!row) return;
+        LynVal *a = lyn_arr();
+        lyn_arr_push(a, lyn_str(lyn_obj_get_str(row, "name", "")));
+        lyn_db_exec(db, "UPDATE lyn_roles SET rid = (SELECT COALESCE(MAX(rid), 0) + 1 FROM lyn_roles) WHERE name = ?", a);
+        lyn_free(a);
+        lyn_free(row);
+    }
+}
+
 bool lyn_perms_ensure_schema(LynPermissions *p) {
     if (!p || !p->db) return true;
-    return lyn_db_exec_script(p->db, RBAC_SCHEMA_SQL);
+    if (!lyn_db_exec_script(p->db, RBAC_SCHEMA_SQL)) return false;
+    add_column(p->db, "lyn_roles", "label", "TEXT DEFAULT ''");
+    add_column(p->db, "lyn_roles", "rid", "INTEGER");
+    add_column(p->db, "lyn_permissions", "label", "TEXT DEFAULT ''");
+    add_column(p->db, "lyn_permissions", "is_custom", "INTEGER DEFAULT 0");
+    bool ok = lyn_db_exec_script(p->db,
+        "CREATE TABLE IF NOT EXISTS lyn_user_groups (id INTEGER PRIMARY KEY AUTOINCREMENT, slug TEXT NOT NULL UNIQUE, name TEXT NOT NULL, description TEXT DEFAULT '');"
+        "CREATE TABLE IF NOT EXISTS lyn_user_group_roles (group_id INTEGER NOT NULL, role_name TEXT NOT NULL, PRIMARY KEY (group_id, role_name));"
+        "CREATE TABLE IF NOT EXISTS lyn_user_group_members (group_id INTEGER NOT NULL, user_id TEXT NOT NULL, PRIMARY KEY (group_id, user_id));");
+    lyn_perms_number_roles(p->db);
+    return ok;
 }
 
 static void rbac_audit(LynPermissions *p, const char *action, const char *target, const char *detail) {
@@ -595,8 +636,9 @@ bool lyn_perms_define_role(LynPermissions *p, const char *role, const char *desc
         LynVal *a = lyn_arr();
         lyn_arr_push(a, lyn_str(role));
         lyn_arr_push(a, lyn_str(desc ? desc : ""));
-        lyn_db_exec(p->db, "INSERT OR REPLACE INTO lyn_roles (name, description) VALUES (?, ?)", a);
+        lyn_db_exec(p->db, "INSERT INTO lyn_roles (name, description) VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET description = excluded.description", a);
         lyn_free(a);
+        lyn_perms_number_roles(p->db);
     } else {
         LynVal *r = lyn_obj_get(p->roles, role);
         if (!r) {
@@ -620,7 +662,8 @@ bool lyn_perms_define_perm(LynPermissions *p, const char *perm, const char *grou
         lyn_free(ga);
         LynVal *a = lyn_arr();
         lyn_arr_push(a, lyn_str(perm)); lyn_arr_push(a, lyn_str(g)); lyn_arr_push(a, lyn_str(desc ? desc : ""));
-        lyn_db_exec(p->db, "INSERT OR REPLACE INTO lyn_permissions (name, group_name, description) VALUES (?, ?, ?)", a);
+        lyn_db_exec(p->db, "INSERT INTO lyn_permissions (name, group_name, description) VALUES (?, ?, ?) "
+                           "ON CONFLICT(name) DO UPDATE SET group_name = excluded.group_name, description = excluded.description", a);
         lyn_free(a);
     } else {
         LynVal *o = lyn_obj();
@@ -637,6 +680,7 @@ static bool set_role_perm(LynPermissions *p, const char *role, const char *perm,
         LynVal *ra = lyn_arr(); lyn_arr_push(ra, lyn_str(role));
         lyn_db_exec(p->db, "INSERT OR IGNORE INTO lyn_roles (name) VALUES (?)", ra);
         lyn_free(ra);
+        lyn_perms_number_roles(p->db);
         LynVal *pa = lyn_arr(); lyn_arr_push(pa, lyn_str(perm));
         lyn_db_exec(p->db, "INSERT OR IGNORE INTO lyn_permissions (name) VALUES (?)", pa);
         lyn_free(pa);
@@ -790,7 +834,10 @@ LynVal *lyn_perms_user_roles(LynPermissions *p, const char *user_id) {
     if (!p || !user_id) return out;
     if (p->db) {
         LynVal *a = lyn_arr(); lyn_arr_push(a, lyn_str(user_id));
-        LynVal *rows = lyn_db_query(p->db, "SELECT role_name FROM lyn_user_roles WHERE user_id = ? ORDER BY role_name", a);
+        lyn_arr_push(a, lyn_str(user_id));
+        LynVal *rows = lyn_db_query(p->db, "SELECT role_name FROM lyn_user_roles WHERE user_id = ? UNION "
+                                           "SELECT gr.role_name FROM lyn_user_group_roles gr JOIN lyn_user_group_members gm ON gm.group_id = gr.group_id "
+                                           "WHERE gm.user_id = ? ORDER BY 1", a);
         lyn_free(a);
         for (size_t i = 0; i < lyn_arr_len(rows); i++) {
             lyn_arr_push(out, lyn_str(lyn_obj_get_str(lyn_arr_get(rows, i), "role_name", "")));
@@ -806,7 +853,7 @@ LynVal *lyn_perms_user_roles(LynPermissions *p, const char *user_id) {
 }
 
 /* Evaluate a single atomic permission with deny precedence and detailed trace */
-static bool eval_single_perm(LynPermissions *p, const char *user_id, const char *perm,
+static bool eval_single_perm(LynPermissions *p, const char *user_id, const char *extra_role, const char *perm,
                              LynVal *trace, char *matched_src, size_t mcap) {
     bool allowed = false;
     bool denied = false;
@@ -862,8 +909,13 @@ static bool eval_single_perm(LynPermissions *p, const char *user_id, const char 
         }
     }
 
-    /* 2. Role permissions */
+    /* 2. Role permissions: assigned, through a user group, and the role the account's row names */
     LynVal *roles = lyn_perms_user_roles(p, user_id);
+    if (extra_role && *extra_role) {
+        bool have = false;
+        for (size_t i = 0; i < lyn_arr_len(roles) && !have; i++) have = strcmp(lyn_as_str(lyn_arr_get(roles, i), ""), extra_role) == 0;
+        if (!have) lyn_arr_push(roles, lyn_str(extra_role));
+    }
     for (size_t ri = 0; ri < lyn_arr_len(roles); ri++) {
         const char *rname = lyn_as_str(lyn_arr_get(roles, ri), "");
         if (p->db) {
@@ -928,7 +980,9 @@ static bool eval_single_perm(LynPermissions *p, const char *user_id, const char 
     return false;
 }
 
-LynVal *lyn_perms_inspect(LynPermissions *p, const char *user_id, const char *expr) {
+LynVal *lyn_perms_inspect(LynPermissions *p, const char *user_id, const char *expr) { return lyn_perms_inspect_as(p, user_id, NULL, expr); }
+
+LynVal *lyn_perms_inspect_as(LynPermissions *p, const char *user_id, const char *role, const char *expr) {
     LynVal *res = lyn_obj();
     lyn_obj_set_str(res, "user_id", user_id ? user_id : "");
     lyn_obj_set_str(res, "expression", expr ? expr : "");
@@ -950,7 +1004,7 @@ LynVal *lyn_perms_inspect(LynPermissions *p, const char *user_id, const char *ex
         char *trimmed = lyn_trim_alloc(tok);
         if (*trimmed) {
             char m[160];
-            bool ok = eval_single_perm(p, user_id, trimmed, trace, m, sizeof(m));
+            bool ok = eval_single_perm(p, user_id, role, trimmed, trace, m, sizeof(m));
             if (ok) {
                 any_ok = true;
                 snprintf(reason, sizeof(reason), "%s", m);
@@ -971,8 +1025,10 @@ LynVal *lyn_perms_inspect(LynPermissions *p, const char *user_id, const char *ex
     return res;
 }
 
-bool lyn_perms_can(LynPermissions *p, const char *user_id, const char *expr) {
-    LynVal *insp = lyn_perms_inspect(p, user_id, expr);
+bool lyn_perms_can(LynPermissions *p, const char *user_id, const char *expr) { return lyn_perms_can_as(p, user_id, NULL, expr); }
+
+bool lyn_perms_can_as(LynPermissions *p, const char *user_id, const char *role, const char *expr) {
+    LynVal *insp = lyn_perms_inspect_as(p, user_id, role, expr);
     bool ok = lyn_obj_get_bool(insp, "allowed", false);
     lyn_free(insp);
     return ok;

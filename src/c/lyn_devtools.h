@@ -57,6 +57,23 @@ bool lyn_accounts_table(const LynApp *app, char out[97]);
 /* Up to limit accounts, without secrets; [] without a table */
 LynVal *lyn_accounts_list(const LynApp *app, int limit);
 
+/* The Admin Console's Access Control (lyn_admin_rbac.c) */
+LynVal *lyn_rbac_permissions(LynApp *app);                      /* [{key, label, category, description, sources, isCustom}] */
+LynVal *lyn_rbac_save_permission(LynDb *db, const LynVal *body, char *err, size_t cap);
+bool    lyn_rbac_delete_permission(LynDb *db, const char *key);
+LynVal *lyn_rbac_roles(LynDb *db);                              /* [{id, slug, name, description, permissions, ...}] */
+LynVal *lyn_rbac_role(LynDb *db, int64_t id);
+LynVal *lyn_rbac_save_role(LynDb *db, const LynVal *body, char *err, size_t cap);
+bool    lyn_rbac_delete_role(LynDb *db, int64_t id);
+LynVal *lyn_rbac_groups(LynDb *db);                             /* [{id, slug, name, description, roleIds, memberIds, ...}] */
+LynVal *lyn_rbac_group(LynDb *db, int64_t id);
+LynVal *lyn_rbac_save_group(LynDb *db, const LynVal *body, char *err, size_t cap);
+bool    lyn_rbac_delete_group(LynDb *db, int64_t id);
+LynVal *lyn_rbac_effective(LynDb *db, const char *uid, const char *role);
+LynVal *lyn_rbac_users(const LynApp *app);                      /* [{id, name, email, role}] */
+LynVal *lyn_rbac_inspect(LynApp *app, const char *uid, const char *check);
+bool    lyn_rbac_matches(const char *grant, const char *needed);
+
 #ifdef __cplusplus
 }
 #endif

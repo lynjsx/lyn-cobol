@@ -130,8 +130,14 @@ try {
   check(fs.existsSync(path.join(dir, 'data/storage/terms.txt')), 'is in data/storage');
 
   // admin.md, components.md, browser-code.md
-  const stats = await ask(s, '/_lyn/admin');
-  check(stats.status === 200 && /Today/.test(stats.text) && /Stock/.test(stats.text), 'the Admin Console lists them');
+  // the app has accounts: the console is for an administrator (Ann for a moment), here by the quick sign-in of development
+  const role = r => run(['-batch', path.join(dir, 'data/app.sqlite'), '.timeout 5000', `UPDATE users SET role='${r}' WHERE email='ann@example.com'`], { bin: 'sqlite3' });
+  await role('admin');
+  const login = JSON.parse(/const LOGIN = (.*);/.exec((await ask(s, '/_lyn/admin')).text)[1]);
+  const picked = await ask(s, '/_lyn/admin/api/dev-login', { method: 'POST', headers: { 'X-Lyn-Admin': '1', 'Content-Type': 'application/json' }, body: JSON.stringify({ id: login.devAccounts[0]?.id }) });
+  const stats = await ask(s, '/_lyn/admin/api/schema', { headers: { 'X-Lyn-Admin': '1', Cookie: picked.cookie } });
+  await role('staff');
+  check(stats.status === 200 && /Today/.test(stats.text) && /Stock/.test(stats.text), 'the Admin Console lists them', stats.text.slice(0, 300));
   const panels = (await text('/panels')).replace(/<!--.*?-->/g, '');
   check(/class="panel level-2"><h2>People/.test(panels) && /1\. Ann/.test(panels) && /Untitled/.test(panels), 'values from the tag, and children', panels);
   const price = await text('/price');

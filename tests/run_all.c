@@ -821,13 +821,32 @@ static void test_demo_kanban(void) {
     lyn_http_resp_free(&r); lyn_free(q);
 
     /* All kanban pages & Admin API */
-    const char *kpages[] = {"/sprints", "/team", "/insights", "/jobs", "/login", "/_lyn/admin", "/_lyn/admin/api/schema", NULL};
+    const char *kpages[] = {"/sprints", "/team", "/insights", "/jobs", "/login", "/_lyn/admin", NULL};
     for (int i = 0; kpages[i]; i++) {
         q = mk_req("GET", kpages[i], NULL, NULL, NULL, admin_cookie, "127.0.0.1");
         lyn_http_handle(app, q, &r);
         CHECK(r.status == 200, kpages[i]);
         lyn_http_resp_free(&r); lyn_free(q);
     }
+    /* The app has accounts: the console asks for an administrator's sign-in, here the quick one of development */
+    q = mk_req("GET", "/_lyn/admin/api/schema", NULL, NULL, NULL, admin_cookie, "127.0.0.1");
+    lyn_obj_set_str(lyn_obj_get(q, "headers"), "X-Lyn-Admin", "1");
+    lyn_http_handle(app, q, &r);
+    CHECK(r.status == 401, "kanban Admin schema waits for the console's sign-in");
+    lyn_http_resp_free(&r); lyn_free(q);
+    q = mk_req("POST", "/_lyn/admin/api/dev-login", NULL, "{\"id\":1}", "application/json", NULL, "127.0.0.1");
+    lyn_obj_set_str(lyn_obj_get(q, "headers"), "X-Lyn-Admin", "1");
+    lyn_http_handle(app, q, &r);
+    CHECK(r.status == 200 && strstr(r.body, "Maya Lin") != NULL, "kanban Admin quick sign-in as Maya Lin");
+    char *console_cookie = extract_session_cookie(&r);
+    lyn_http_resp_free(&r); lyn_free(q);
+    q = mk_req("GET", "/_lyn/admin/api/schema", NULL, NULL, NULL, console_cookie, "127.0.0.1");
+    lyn_obj_set_str(lyn_obj_get(q, "headers"), "X-Lyn-Admin", "1");
+    lyn_http_handle(app, q, &r);
+    CHECK(r.status == 200 && strstr(r.body, "\"title\":\"Workspace Health\"") != NULL && strstr(r.body, "\"title\":\"Team Directory\"") != NULL &&
+          strstr(r.body, "\"loggedIn\":true") != NULL, "kanban Admin schema lists the @Admin programs");
+    lyn_http_resp_free(&r); lyn_free(q);
+    free(console_cookie);
 
     free(admin_cookie); free(member_cookie);
     lyn_app_free(app);

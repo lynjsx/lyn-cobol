@@ -53,20 +53,37 @@ else {
     await page.until(`document.querySelector('p').innerText === 'hello'`, 'and after "back"');
     same([await page.js('location.pathname'), await page.js('__lyn.hmrMode()')], ['/eight', 'push'], '"back" shows the page before, and it listens again');
 
+    // The Admin Console: the page every port shares (no accounts here, so it is open to this computer)
     await page.go(`${base}/_lyn/admin`);
-    const view = async label => { await page.js(`[...document.querySelectorAll('section')].find(x => x.querySelector('h3')?.innerText === '${label}').querySelector('button').click()`); const at = `[...document.querySelectorAll('section')].find(x => x.querySelector('h3')?.innerText === '${label}').querySelector('.out')`; await page.until(`${at}.children.length > 0`, label); return page.js(`${at}.innerHTML`); };
-    same(await view('Table'), '<table><thead><tr><th>name</th><th>n</th><th>x</th></tr></thead><tbody><tr><td>&lt;b&gt;Ann&lt;/b&gt;</td><td>1</td><td></td></tr><tr><td>Bob</td><td></td><td></td></tr></tbody></table>', 'table, with markup as text');
-    same(await view('Stats'), '<div class="grid"><div class="card"><div>members</div><strong>7</strong></div><div class="card"><div>open</div><strong>0</strong></div></div>', 'stats');
-    same(await view('Kv'), '<table><tr><th>a</th><td>b</td></tr></table>', 'kv');
-    check(/width: 50%[^]*width: 100%/.test(await view('Chart')), 'chart');
-    check((await view('Cards')).split('class="card"').length === 3, 'cards');
-    same(await view('Timeline'), '<ol><li>9:00 · open</li></ol>', 'timeline');
-    same(await view('Json'), '<pre>{\n  "a": [\n    1\n  ]\n}</pre>', 'json');
-    same(await view('Markdown'), '<pre># Title</pre>', 'markdown');
-    check(/<iframe sandbox=""/.test(await view('Html')) && await page.js('document.title') !== '1', 'html, apart from the page');
-    same(await view('Empty'), '<p>Nothing here</p>', 'an empty table');
-    same(await view('Broken'), '<p>No access &lt;i&gt;here&lt;/i&gt;</p>', 'an error');
-    same(page.errors.filter(e => !/sandbox/.test(e)), [], 'no errors in the browser');
+    await page.until('typeof schema === "object" && schema !== null && Array.isArray(schema.items) && schema.items.length === 11', 'the console loads its schema');
+    same(await page.js(`[...document.querySelectorAll('.top-nav')].map(b => b.dataset.tab).join(',')`), 'overview,one,two,rbac,docs', 'tabs: the overview, both groups, Access Control and Docs');
+    const card = name => `document.getElementById('card-wrap-' + cssId('admin_rpc:${name}'))`;
+    const shows = async (name, text) => { await page.until(`(${card(name)}?.innerText || '').includes(${JSON.stringify(text)})`, `${name} shows ${text}`); return page.js(`${card(name)}.innerHTML`); };
+    const run = name => page.js(`${card(name)}.querySelector('form button[type=submit]').click()`);
+    await page.js(`switchTab('one')`);
+    const table = await shows('a-table', 'Bob');
+    check(/&lt;b&gt;Ann&lt;\/b&gt;/.test(table) && !/<b>Ann/.test(table), 'table, with markup as text', table.slice(0, 300));
+    await shows('a-stats', '7');
+    check((await page.js(`${card('a-stats')}.innerText`)).includes('Members'), 'stats');
+    await page.until(`${card('a-kv')}?.querySelector('td')?.innerText === 'b'`, 'kv');
+    check(true, 'kv');
+    await page.js(`switchTab('two')`);
+    await page.until(`${card('a-chart')}?.querySelectorAll('.bar-row').length === 2`, 'chart');
+    check(true, 'chart');
+    await shows('a-cards', '2');
+    await shows('a-timeline', 'open');
+    await shows('a-empty', '0 rows');
+    const broken = await shows('a-broken', 'No access <i>here</i>');
+    check(!/<i>here/.test(broken), 'an error, as text', broken.slice(0, 300));
+    for (const [name, text] of [['a-json', '"a"'], ['a-markdown', '# Title'], ['a-html', '<script>']]) { await run(name); await shows(name, text); }
+    check(!(await page.js(`!!${card('a-html')}.querySelector('script, iframe')`)) && await page.js('document.title') !== '1', 'html returned by a program stays text');
+    await page.js(`switchTab('docs', 'quickstart')`);
+    await page.until(`document.getElementById('admin-main').innerText.includes('IDENTIFICATION DIVISION')`, 'the docs, in COBOL');
+    check(true, 'the docs, in COBOL');
+    await page.js(`switchTab('rbac', 'roles')`);
+    await page.until(`document.getElementById('admin-main').innerText.includes('Roles')`, 'Access Control');
+    check(true, 'Access Control');
+    same(page.errors, [], 'no errors in the browser');
   } finally { await browser.close(); between.close(); await s.stop(); }
 }
 done('Browser pages');

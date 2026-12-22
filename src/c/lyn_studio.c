@@ -100,9 +100,8 @@ static const char *refused(LynApp *app, LynReqCtx *rc, int *status) {
                    "you allow, so that a page on another site can't reach it through DNS rebinding. To open Studio at this "
                    "name, add LYN_STUDIO_HOSTS=<name> to .env";
     }
-    const char *site = lyn_http_header(hdrs, "Sec-Fetch-Site");
-    if (site && lyn_strcasecmp(site, "cross-site") == 0) return "Lyn dev tools do not answer requests from other sites. Open the URL directly.";
-    if (lyn_origin_mismatch(rc->req)) return "Cross-origin requests to Lyn Studio are not allowed";
+    /* Stricter than a browser's cross-site: same-site (another port on this computer) and Origin: null too */
+    if (lyn_http_is_cross_site(rc->req)) return "Lyn dev tools do not answer requests from other sites. Open the URL directly.";
     /* Who: this computer only, not through a proxy */
     if (!lyn_peer_is_loopback(rc->req)) return "Lyn Studio is restricted to localhost";
     return NULL;
@@ -114,12 +113,7 @@ static bool studio_call(LynReqCtx *rc, LynHttpResponse *resp) {
     const LynVal *hdrs = lyn_obj_get(rc->req, "headers");
     const char *x = lyn_http_header(hdrs, "X-Lyn-Studio");
     if (!x || strcmp(x, "1") != 0) { fail(resp, 403, "Missing X-Lyn-Studio header"); return false; }
-    const char *site = lyn_http_header(hdrs, "Sec-Fetch-Site");
-    if (site && lyn_strcasecmp(site, "same-origin") != 0 && lyn_strcasecmp(site, "none") != 0) {
-        fail(resp, 403, "Cross-site requests to Lyn Studio are not allowed");
-        return false;
-    }
-    if (lyn_origin_mismatch(rc->req)) { fail(resp, 403, "Cross-origin requests to Lyn Studio are not allowed"); return false; }
+    if (lyn_http_is_cross_site(rc->req)) { fail(resp, 403, "Cross-site requests to Lyn Studio are not allowed"); return false; }
     return true;
 }
 

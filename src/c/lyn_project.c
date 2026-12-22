@@ -46,7 +46,6 @@ void lyn_source_files(const char *dir, LynVal *out_paths) {
 /* ================= Where the parts of a project are ================= */
 
 static bool is_dir(const char *p) { struct stat st; return stat(p, &st) == 0 && S_ISDIR(st.st_mode); }
-static bool exists(const char *p) { return access(p, F_OK) == 0; }
 
 /* lyn.json's path value: relative to the project, or absolute */
 static void project_path(const char *root, const char *v, char *out, size_t cap) {
@@ -135,18 +134,21 @@ void lyn_paths_resolve(const char *root, const LynVal *config, LynPaths *p, bool
     int64_t port = lyn_obj_get_int(config, "port", 8080);
     p->port = port >= 0 && port <= 65535 ? (int)port : 8080;
 
-    /* What the app writes as it runs: storage/ and the cache folder; data/ of the old layout while it is there */
-    bool old = false;
-    snprintf(tmp, sizeof(tmp), "%s/data/storage", root);
-    if (is_dir(tmp)) { snprintf(p->storage, sizeof(p->storage), "%s", tmp); old = true; }
-    else snprintf(p->storage, sizeof(p->storage), "%s/storage", root);
-    snprintf(tmp, sizeof(tmp), "%s/data/cache", root);
-    if (is_dir(tmp)) { snprintf(p->file_cache, sizeof(p->file_cache), "%s", tmp); old = true; }
-    else snprintf(p->file_cache, sizeof(p->file_cache), "%s/data", p->cache);
-    snprintf(tmp, sizeof(tmp), "%s/data/mail.log", root);
-    if (exists(tmp)) { snprintf(p->mail_log, sizeof(p->mail_log), "%s", tmp); old = true; }
-    else snprintf(p->mail_log, sizeof(p->mail_log), "%s/mail.log", p->cache);
-    if (old && notices) notice_once(root, "data/ is now storage/ (uploaded files) and .lyn-cache/ (file cache, mail.log): move them; data/ is used while it is there");
+    /* What the app writes as it runs: storage/ and the cache folder. A project of the old layout (a data/ folder, or
+     * its database in data/) keeps data/storage, data/cache and data/mail.log, so that it works as it did */
+    snprintf(tmp, sizeof(tmp), "%s/data", root);
+    size_t tl = strlen(tmp);
+    bool old = is_dir(tmp) || (strncmp(p->database, tmp, tl) == 0 && p->database[tl] == '/');
+    if (old) {
+        snprintf(p->storage, sizeof(p->storage), "%s/data/storage", root);
+        snprintf(p->file_cache, sizeof(p->file_cache), "%s/data/cache", root);
+        snprintf(p->mail_log, sizeof(p->mail_log), "%s/data/mail.log", root);
+        if (notices) notice_once(root, "data/ is now database/ (the database), storage/ (files the app writes) and .lyn-cache/ (file cache, mail.log): move them; data/ is used while it is there");
+    } else {
+        snprintf(p->storage, sizeof(p->storage), "%s/storage", root);
+        snprintf(p->file_cache, sizeof(p->file_cache), "%s/data", p->cache);
+        snprintf(p->mail_log, sizeof(p->mail_log), "%s/mail.log", p->cache);
+    }
     lyn_free(own);
 }
 

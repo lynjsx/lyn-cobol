@@ -7,6 +7,7 @@
 #include "lyn_runtime_files.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -171,7 +172,7 @@ int lyn_guard(LynReqCtx *rc, const LynVal *anns, const char *what, char *err, si
 bool lyn_req_can(LynReqCtx *rc, const char *perm) {
     if (!rc->user || !rc->app || !rc->app->perms || !perm || !*perm) return false;
     char *uid = lyn_to_cstr_alloc(lyn_obj_get(rc->user, "id"));
-    bool ok = *uid && lyn_perms_can(rc->app->perms, uid, perm);
+    bool ok = *uid && lyn_perms_can_as(rc->app->perms, uid, lyn_obj_get_str(rc->user, "role", ""), perm);
     free(uid);
     return ok;
 }
@@ -240,6 +241,78 @@ static LynVal *run_program(LynReqCtx *rc, const char *prog, const LynVal *args, 
 LynVal *lyn_eval_function(LynReqCtx *rc, const char *fn_name, const LynVal *args,
                           bool is_rpc, int *http_status_out, char *err_buf, size_t err_cap) {
     return lyn_call_function(rc, fn_name, args, is_rpc ? LYN_CALL_BROWSER : LYN_CALL_SERVER, http_status_out, err_buf, err_cap);
+}
+
+/* A value as a @Params type wants it (form values come as text); *ok false when it can't be */
+static LynVal *coerce_arg(const LynVal *v, const char *type, bool *ok) {
+    *ok = true;
+    if (!v || v->type == LYN_NULL) {
+        if (strcmp(type, "int") == 0) return lyn_int(0);
+        if (strcmp(type, "float") == 0) return lyn_double(0);
+        if (strcmp(type, "bool") == 0) return lyn_bool(false);
+        if (strcmp(type, "array") == 0) return lyn_arr();
+        if (strcmp(type, "object") == 0) return lyn_obj();
+        return lyn_str("");
+    }
+    if (strcmp(type, "int") == 0) {
+        if (v->type == LYN_INT) return lyn_clone(v);
+        if (v->type == LYN_DOUBLE && v->u.d >= -9.2e18 && v->u.d <= 9.2e18 && v->u.d == (double)(int64_t)v->u.d) return lyn_int((int64_t)v->u.d);
+        if (v->type == LYN_STR) {
+            char *t = lyn_trim_alloc(v->u.s.ptr), *end = NULL;
+            errno = 0;
+            long long n = *t ? strtoll(t, &end, 10) : 0;
+            bool good = *t && end && !*end && errno == 0 && strlen(v->u.s.ptr) == v->u.s.len; /* (no NUL inside) */
+            bool empty = !*t;
+            free(t);
+            if (good) return lyn_int(n);
+            if (empty) return lyn_int(0);
+        }
+        *ok = false;
+        return NULL;
+    }
+    if (strcmp(type, "float") == 0) {
+        if (v->type == LYN_INT || v->type == LYN_DOUBLE) return lyn_clone(v);
+        if (v->type == LYN_STR) {
+            char *t = lyn_trim_alloc(v->u.s.ptr), *end = NULL;
+            double d = *t ? strtod(t, &end) : 0;
+            bool good = *t && end && !*end && d == d && d - d == 0 && strlen(v->u.s.ptr) == v->u.s.len;
+            bool empty = !*t;
+            free(t);
+            if (good) return lyn_double(d);
+            if (empty) return lyn_double(0);
+        }
+        *ok = false;
+        return NULL;
+    }
+    if (strcmp(type, "bool") == 0) {
+        if (v->type == LYN_BOOL) return lyn_clone(v);
+        if (v->type == LYN_INT) return lyn_bool(v->u.i != 0);
+        if (v->type == LYN_STR) return lyn_bool(strcmp(v->u.s.ptr, "true") == 0 || strcmp(v->u.s.ptr, "1") == 0 || strcmp(v->u.s.ptr, "on") == 0);
+        *ok = false;
+        return NULL;
+    }
+    if (strcmp(type, "string") == 0) {
+        if (v->type == LYN_STR) return lyn_clone(v);
+        if (v->type == LYN_INT || v->type == LYN_DOUBLE || v->type == LYN_BOOL) { char *s = lyn_to_cstr_alloc(v); LynVal *r = lyn_str(s); free(s); return r; }
+        *ok = false;
+        return NULL;
+    }
+    if (strcmp(type, "array") == 0 && v->type != LYN_ARR) { *ok = false; return NULL; }
+    if (strcmp(type, "object") == 0 && v->type != LYN_OBJ) { *ok = false; return NULL; }
+    return lyn_clone(v);
+}
+
+LynVal *lyn_args_from_object(const LynVal *params, const LynVal *args, char *bad, size_t cap) {
+    LynVal *out = lyn_arr();
+    for (size_t i = 0; i < lyn_arr_len(params); i++) {
+        const LynVal *p = lyn_arr_get(params, i);
+        const char *name = lyn_obj_get_str(p, "name", "");
+        bool ok = true;
+        LynVal *v = coerce_arg(args && args->type == LYN_OBJ ? lyn_obj_get(args, name) : NULL, lyn_obj_get_str(p, "type", "string"), &ok);
+        if (!ok) { snprintf(bad, cap, "%s", name); lyn_free(out); return NULL; }
+        lyn_arr_push(out, v);
+    }
+    return out;
 }
 
 LynVal *lyn_call_function(LynReqCtx *rc, const char *fn_name, const LynVal *args,

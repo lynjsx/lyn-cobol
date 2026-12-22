@@ -116,7 +116,7 @@ try {
   let seed = 7;
   const random = n => { seed = (seed * 1103515245 + 12345) % 2147483648; return Math.floor(seed / 2147483648 * n); };
   const bases = [get('GET / HTTP/1.1'), get('GET /?q=%zz%0&n=1 HTTP/1.1', 'Cookie: a=b; =; lyn_session=x.y\r\n'), post('Content-Length: 25\r\n', '{"fn":"size","args":["a"]}'),
-    post('Content-Type: multipart/form-data; boundary=q\r\nContent-Length: 60\r\n', '--q\r\nContent-Disposition: form-data; name="a"; filename="b"\r\n\r\nx\r\n--q--'), get('GET /_lyn/live?channels=a,b,,&since=-1 HTTP/1.1'), get('GET /_lyn/admin/api/export.csv?table=items HTTP/1.1')];
+    post('Content-Type: multipart/form-data; boundary=q\r\nContent-Length: 60\r\n', '--q\r\nContent-Disposition: form-data; name="a"; filename="b"\r\n\r\nx\r\n--q--'), get('GET /_lyn/live?channels=a,b,,&since=-1 HTTP/1.1'), get('GET /_lyn/admin/api/schema HTTP/1.1', 'X-Lyn-Admin: 1\r\n')];
   const broken = Array.from({ length: 400 }, () => {
     let b = Buffer.from(bases[random(bases.length)], 'latin1');
     for (let k = random(5) + 1; k--;) { const at = random(b.length); const x = random(3); b = x === 0 ? Buffer.concat([b.subarray(0, at), Buffer.from([random(256)]), b.subarray(at + 1)]) : x === 1 ? Buffer.concat([b.subarray(0, at), b.subarray(at + random(30))]) : Buffer.concat([b.subarray(0, at), Buffer.from(Array.from({ length: [1, 5, 300, 5000][random(4)] }, () => random(256))), b.subarray(at)]); if (!b.length) b = Buffer.from('x'); }

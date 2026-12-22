@@ -27,6 +27,7 @@ static void print_help(void) {
            "  ui:list                   List built-in UiKit components\n"
            "  ui:add <Name> [dir]       Scaffold a UiKit .lyncb component\n"
            "  service:keygen            Generate RFC 8032 Ed25519 keypair + HMAC service secret\n"
+           "  admin:hash                Read a password from stdin, print LYN_ADMIN_PASSWORD_HASH for .env\n"
            "  split:plan [dir]          Print microservice split plan from @Service annotations\n"
            "  lsp                       Start LSP 3.17 language server over stdio\n"
            "  --version                 Show GnuCOBOL engine version\n",
@@ -70,6 +71,23 @@ static int ui_add(int nargs, char **argv) {
     else printf("Added %s\nWrite *> @Use(\"App.Components\") above the first program of a page to use it there.\n", path);
     free(code);
     return rc;
+}
+
+/* The password comes on stdin (not as an argument, which the shell's history and ps would keep): its first line */
+static int admin_hash(void) {
+    if (isatty(STDIN_FILENO)) fprintf(stderr, "Password (10 characters or more), then Enter: ");
+    char line[4098];
+    if (!fgets(line, sizeof(line), stdin)) { fprintf(stderr, "No password on stdin\n"); return 1; }
+    size_t n = strlen(line);
+    if (n == sizeof(line) - 1 && line[n - 1] != '\n') { fprintf(stderr, "The password is longer than 4096 characters\n"); return 1; }
+    while (n && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = '\0';
+    if (n < 10) { fprintf(stderr, "The password needs 10 characters or more\n"); return 1; }
+    char *hash = lyn_password_hash(line);
+    for (volatile char *z = line; z < line + sizeof(line); z++) *z = 0;
+    if (!hash) { fprintf(stderr, "Could not hash the password\n"); return 1; }
+    printf("LYN_ADMIN_PASSWORD_HASH='%s'\n", hash);
+    free(hash);
+    return 0;
 }
 
 static int serve(int nargs, char **argv) {
@@ -172,6 +190,8 @@ int32_t lyn_c_cli_main(int32_t *argc_ptr, char *cmdline, int32_t *cmdlen_ptr) {
         char *hmac = lyn_random_hex(32);
         printf("ED25519_PUBLIC_KEY=%s\nED25519_SECRET_KEY=%s\nSERVICE_HMAC_SECRET=%s\n", pk_b64, sk_b64, hmac);
         free(pk_b64); free(sk_b64); free(hmac);
+    } else if (strcmp(cmd, "admin:hash") == 0) {
+        rc = admin_hash();
     } else if (strcmp(cmd, "schedule:list") == 0) {
         LynApp *app = open_app(nargs, argv, &rc);
         if (app) {

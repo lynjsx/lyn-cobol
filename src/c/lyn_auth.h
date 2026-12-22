@@ -102,6 +102,11 @@ bool lyn_perms_revoke_user_perm(LynPermissions *p, const char *user_id, const ch
 bool    lyn_perm_match_pattern(const char *pattern, const char *target);
 bool    lyn_perms_can(LynPermissions *p, const char *user_id, const char *expr);
 LynVal *lyn_perms_inspect(LynPermissions *p, const char *user_id, const char *expr);
+/* The same, counting also role (the users table's role column) as one of the user's roles */
+bool    lyn_perms_can_as(LynPermissions *p, const char *user_id, const char *role, const char *expr);
+LynVal *lyn_perms_inspect_as(LynPermissions *p, const char *user_id, const char *role, const char *expr);
+/* Gives every role without one an id (lyn_roles.rid) */
+void    lyn_perms_number_roles(LynDb *db);
 LynVal *lyn_perms_user_roles(LynPermissions *p, const char *user_id);
 LynVal *lyn_perms_effective_set(LynPermissions *p, const char *user_id);
 LynVal *lyn_perms_snapshot(LynPermissions *p);
