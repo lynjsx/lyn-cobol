@@ -424,6 +424,16 @@ static bool admin_call(LynReqCtx *rc, LynHttpResponse *resp) {
     if (!x || strcmp(x, "1") != 0) { fail(resp, 403, "Missing X-Lyn-Admin header"); return false; }
     /* Sec-Fetch-Site other than same-origin or none, or an Origin (also "null") that isn't this host */
     if (lyn_http_is_cross_site(rc->req)) { fail(resp, 403, "Cross-site requests to Lyn Admin are not allowed"); return false; }
+    /* The body: a JSON object, or nothing. Broken JSON, a list or a text is a mistake, not {} */
+    const LynVal *rawv = lyn_obj_get(rc->req, "raw_body");
+    const char *raw = rawv && rawv->type == LYN_STR ? rawv->u.s.ptr : "";
+    size_t len = rawv && rawv->type == LYN_STR ? rawv->u.s.len : 0, at = 0;
+    while (at < len && isspace((unsigned char)raw[at])) at++;
+    if (at < len) {
+        LynVal *body = lyn_json_parse_ex(raw, len, LYN_JSON_MAX_SIZE, LYN_JSON_MAX_DEPTH, NULL, 0);
+        if (!body || body->type != LYN_OBJ) { lyn_free(body); fail(resp, 400, "Send a JSON object"); return false; }
+        lyn_obj_set(rc->req, "body", body); /* also without Content-Type: application/json */
+    }
     return true;
 }
 

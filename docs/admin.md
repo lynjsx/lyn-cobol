@@ -205,6 +205,7 @@ a spreadsheet would read as a formula (`=`, `+`, `-`, `@`) starts with `'`.
   quick sign-in works only at `localhost`: see [This computer](security.md#this-computer).
 - Every call of the page carries `X-Lyn-Admin: 1` and is refused from other sites. No answer of the console may be
   put in a frame or kept in a cache.
+- A call sends a JSON object, or nothing: broken JSON, a list or a text is `400 Send a JSON object`.
 
 ## lyn.json
 

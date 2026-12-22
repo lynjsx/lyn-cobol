@@ -2102,12 +2102,24 @@ static void test_admin_signin(LynApp *app) {
     /* the users table: administrators sign in with their password */
     static const char *const MISSING[] = {"{}", "{\"email\":\"\",\"password\":\"x\"}", "{\"email\":\"ann@example.com\"}", "{\"email\":\"ann@example.com\",\"password\":\"\"}",
                                           "{\"email\":\"ann@example.com\",\"password\":5}", "{\"email\":[1],\"password\":\"x\"}", "{\"email\":null,\"username\":null,\"password\":\"x\"}",
-                                          "{\"email\":\"   \",\"password\":\"x\"}", "[]", "nope", NULL};
+                                          "{\"email\":\"   \",\"password\":\"x\"}", "", NULL};
     for (int i = 0; MISSING[i]; i++) {
         R r = go(app, "POST", "/_lyn/admin/api/login", MISSING[i], NULL, ADMIN_IP("127.0.1.1"));
         CHECK(r.status == 422 && strstr(err_of(&r), "required"), "login with %s: 422 (%d)", MISSING[i], r.status);
         done(&r);
     }
+    /* a body that isn't a JSON object is a mistake, not {}: every call of the console */
+    static const char *const NOT_OBJECT[] = {"[]", "nope", "\"x\"", "5", "{\"email\":", "null", NULL};
+    static const char *const CALLS[] = {"login", "dev-login", "logout", NULL};
+    for (int i = 0; NOT_OBJECT[i]; i++)
+        for (int k = 0; CALLS[k]; k++) {
+            char url[80];
+            snprintf(url, sizeof(url), "/_lyn/admin/api/%s", CALLS[k]);
+            R r = go(app, "POST", url, NOT_OBJECT[i], NULL, ADMIN_IP("127.0.1.1"));
+            CHECK(r.status == 400 && strcmp(err_of(&r), "Send a JSON object") == 0, "%s with %s: 400 Send a JSON object (%d %s)", CALLS[k], NOT_OBJECT[i], r.status, r.body);
+            done(&r);
+        }
+    CHECK(status_of(app, "POST", "/_lyn/admin/api/invoke", "nope", NULL, ADMIN_IP("127.0.1.1")) == 401, "signed out: 401 before the body is looked at");
     char longer[700];
     memset(longer, 'a', sizeof(longer));
     snprintf(longer, sizeof(longer), "{\"email\":\"%0330d\",\"password\":\"x\"}", 1);
@@ -2152,7 +2164,7 @@ static void test_admin_signin(LynApp *app) {
     free(cookie);
 
     /* the quick sign-in of development: no password, so the account itself is checked on every request */
-    static const char *const NOID[] = {"{}", "{\"id\":\"\"}", "{\"id\":null}", "{\"id\":[1]}", "[]", NULL};
+    static const char *const NOID[] = {"{}", "{\"id\":\"\"}", "{\"id\":null}", "{\"id\":[1]}", "", NULL};
     for (int i = 0; NOID[i]; i++) CHECK(status_of(app, "POST", "/_lyn/admin/api/dev-login", NOID[i], NULL, ADMIN) == 422, "dev-login with %s: 422", NOID[i]);
     r = dev_login(app, "3");
     CHECK(r.status == 403 && strstr(err_of(&r), "does not have an admin role"), "dev-login as a member: 403");
@@ -2381,12 +2393,25 @@ static void test_admin_schema(LynApp *app, const char *cookie) {
 
 static void test_admin_invoke(LynApp *app, const char *cookie) {
     printf("[17] Admin: invoke\n");
-    static const char *const NOID[] = {"{}", "{\"id\":5}", "{\"id\":\"  \"}", "{\"id\":null}", "[]", "\"admin_rpc:ADMIN-POKE\"", "nope", NULL};
+    static const char *const NOID[] = {"{}", "{\"id\":5}", "{\"id\":\"  \"}", "{\"id\":null}", "", NULL};
     for (int i = 0; NOID[i]; i++) {
         R r = go(app, "POST", "/_lyn/admin/api/invoke", NOID[i], cookie, ADMIN);
         CHECK(r.status == 400 && strcmp(err_of(&r), "Specify an admin item id") == 0, "invoke with %s: 400", NOID[i]);
         done(&r);
     }
+    static const char *const NOT_OBJECT[] = {"[]", "\"admin_rpc:ADMIN-POKE\"", "nope", "{\"id\":", NULL};
+    static const char *const CALLS[] = {"invoke", "rbac/permissions", "rbac/roles", "rbac/groups", "nothing-here", NULL};
+    for (int i = 0; NOT_OBJECT[i]; i++)
+        for (int k = 0; CALLS[k]; k++) {
+            char url[80];
+            snprintf(url, sizeof(url), "/_lyn/admin/api/%s", CALLS[k]);
+            R r = go(app, "POST", url, NOT_OBJECT[i], cookie, ADMIN);
+            CHECK(r.status == 400 && strcmp(err_of(&r), "Send a JSON object") == 0, "%s with %s: 400 Send a JSON object (%d)", CALLS[k], NOT_OBJECT[i], r.status);
+            done(&r);
+        }
+    R ok = go(app, "POST", "/_lyn/admin/api/invoke", "{\"id\":\"admin_rpc:ADMIN-POKE\"}", cookie, (const char *const[]){"X-Lyn-Admin", "1", "Content-Type", "text/plain", NULL});
+    CHECK(ok.status == 200, "a JSON object sent as text/plain: read (%d %s)", ok.status, ok.body);
+    done(&ok);
     R r = go(app, "POST", "/_lyn/admin/api/invoke", "{\"id\":\"admin_rpc:NOPE </script>\"}", cookie, ADMIN);
     CHECK(r.status == 404 && strstr(err_of(&r), "Unknown admin action"), "an unknown item: 404");
     done(&r);
@@ -2529,7 +2554,7 @@ static void test_admin_rbac(LynApp *app, const char *cookie) {
         done(&r);
     }
     CHECK(status_of(app, "POST", "/_lyn/admin/api/rbac/permissions", "[\"tasks.delete\"]", cookie, ADMIN) == 400, "a list for a body: 400");
-    CHECK(status_of(app, "POST", "/_lyn/admin/api/rbac/permissions", "nope", cookie, ADMIN) == 422, "not JSON (an empty object, as the server reads it): 422");
+    CHECK(status_of(app, "POST", "/_lyn/admin/api/rbac/permissions", "nope", cookie, ADMIN) == 400, "not JSON: 400");
     r = go(app, "POST", "/_lyn/admin/api/rbac/permissions", "{\"key\":\"Tasks.Delete\",\"label\":\"Delete </script> tasks\",\"category\":\"Tasks\",\"description\":\"d\"}", cookie, ADMIN);
     const LynVal *p = lyn_obj_get(r.json, "permission");
     CHECK(r.status == 200 && strcmp(lyn_obj_get_str(p, "key", ""), "tasks.delete") == 0 && strcmp(lyn_obj_get_str(p, "label", ""), "Delete </script> tasks") == 0,
