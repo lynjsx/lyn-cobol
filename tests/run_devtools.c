@@ -4008,9 +4008,10 @@ static void load_wrong_twice(void) {
     }
 }
 
+static bool g_built;
 static void build_wrong(void) {
     LynVal *errs = NULL;
-    lyn_app_build(TMP "/wrong", &errs);
+    g_built = lyn_app_build(TMP "/wrong", &errs);
     lyn_free(errs);
 }
 
@@ -4061,6 +4062,7 @@ static void test_wrong_keys(void) {
     lyn_free(errs);
     unlink(TMP "/wrong/ui/pages/Broken.lyncb");
     said = stderr_of(build_wrong);
+    CHECK(!g_built, "the wrong keys alone stop lyncb check");
     CHECK(!strstr(said, "(the default is used)"), "check doesn't also say it as a notice: %s", said);
     free(said);
     errs = NULL;
