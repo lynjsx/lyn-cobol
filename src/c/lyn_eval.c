@@ -27,6 +27,7 @@ void lyn_req_init(LynReqCtx *rc, LynApp *app, LynVal *req_obj) {
     rc->used_comps = lyn_obj();
 
     const char *cname = app && app->config ? lyn_obj_get_str(app->config, "sessionCookie", "lyn_session") : "lyn_session";
+    if (!lyn_cookie_name_ok(cname)) cname = "lyn_session";
     const char *secret = app ? lyn_env_app_key(&app->env) : ""; /* no app: no session is accepted */
     bool secure = app ? lyn_env_is_prod(&app->env) : false;
     lyn_session_init(&rc->session, cname, secret, secure);

@@ -144,7 +144,7 @@ static int serve(int nargs, char **argv) {
     LynVal *cfg = raw ? lyn_json_parse(raw, NULL, 0) : NULL;
     /* lyn.json's "port" must be a whole number: "x" or 80.5 isn't one (and isn't port 0) */
     const LynVal *pv = lyn_obj_get(cfg, "port");
-    bool bad = !port && pv && pv->type != LYN_INT;
+    bool bad = !port && pv && pv->type != LYN_INT && pv->type != LYN_NULL;
     long n = port ? strtol(port, &end, 10) : pv && pv->type == LYN_INT ? (long)pv->u.i : 8080;
     lyn_free(cfg);
     free(raw);

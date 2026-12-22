@@ -42,6 +42,10 @@ typedef struct {
 /* Fills p for the project in root (config: its lyn.json, or NULL to read it). notices: print, once, a line for
  * each old key or folder that is still in use. */
 void    lyn_paths_resolve(const char *root, const LynVal *config, LynPaths *p, bool notices);
+/* What is wrong in lyn.json, key by key: [{key, message: "\"pages\" is a folder path, or false for none"}]. Such a key is
+ * as if it weren't there; the rest of the file counts */
+LynVal *lyn_config_problems(const LynVal *config);
+bool    lyn_cookie_name_ok(const char *name); /* letters, digits, - _ . */
 /* A path below the project as the project shows it: "ui/pages/Index.lyncb" */
 const char *lyn_paths_rel(const LynPaths *p, const char *abs_path);
 

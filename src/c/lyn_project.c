@@ -72,6 +72,70 @@ static void notice_once(const char *root, const char *msg) {
     if (first) fprintf(stderr, "[lyn] %s\n", msg);
 }
 
+/* A cookie's name: letters, digits and - _ . (no ; = or space, which would break the header) */
+bool lyn_cookie_name_ok(const char *name) {
+    if (!name || !*name || strlen(name) > 64) return false;
+    for (const char *c = name; *c; c++) if (!isalnum((unsigned char)*c) && !strchr("-_.", *c)) return false;
+    return true;
+}
+
+LynVal *lyn_config_problems(const LynVal *config) {
+    enum { TEXT, PATH, SOURCES, PAGES, NAV, PORT, COOKIE, OBJECT };
+    static const struct { const char *key, *what; int kind; } K[] = {
+        {"name", "the app's name, a string", TEXT},
+        {"sources", "a list of folders", SOURCES},
+        {"pages", "a folder path, or false for none", PAGES},
+        {"components", "the path of a folder", PATH},
+        {"public", "the path of a folder", PATH},
+        {"cache", "the path of a folder", PATH},
+        {"database", "the path of a SQLite file, or \":memory:\"", PATH},
+        {"migrations", "the path of a folder", PATH},
+        {"navigation", "\"spa\" or \"mpa\"", NAV},
+        {"port", "a port number (0-65535)", PORT},
+        {"lang", "a language, such as \"en\"", TEXT},
+        {"sessionCookie", "the name of a cookie (letters, digits, - _ .)", COOKIE},
+        {"auth", "an object: {\"table\": \"users\"}", OBJECT},
+        {"admin", "an object: {\"title\", \"ability\", \"groups\"}", OBJECT},
+    };
+    LynVal *out = lyn_arr();
+    for (size_t i = 0; config && config->type == LYN_OBJ && i < sizeof(K) / sizeof(K[0]); i++) {
+        const LynVal *v = lyn_obj_get(config, K[i].key);
+        if (!v || v->type == LYN_NULL) continue; /* null: not there */
+        bool text = v->type == LYN_STR && strlen(v->u.s.ptr) == v->u.s.len && v->u.s.ptr[strspn(v->u.s.ptr, " \t\r\n")];
+        bool ok = text;
+        if (K[i].kind == SOURCES) {
+            ok = text || v->type == LYN_OBJ || (v->type == LYN_ARR && v->u.a.len);
+            for (size_t k = 0; v->type == LYN_ARR && k < v->u.a.len; k++)
+                ok = ok && v->u.a.items[k]->type == LYN_STR && v->u.a.items[k]->u.s.len && strlen(v->u.a.items[k]->u.s.ptr) == v->u.a.items[k]->u.s.len;
+        } else if (K[i].kind == PAGES) ok = text || (v->type == LYN_BOOL && !v->u.b);
+        else if (K[i].kind == NAV) ok = text && (strcmp(v->u.s.ptr, "spa") == 0 || strcmp(v->u.s.ptr, "mpa") == 0 || strcmp(v->u.s.ptr, "ssr") == 0);
+        else if (K[i].kind == PORT) ok = v->type == LYN_INT && v->u.i >= 0 && v->u.i <= 65535;
+        else if (K[i].kind == COOKIE) ok = text && lyn_cookie_name_ok(v->u.s.ptr);
+        else if (K[i].kind == OBJECT) ok = v->type == LYN_OBJ;
+        if (ok) continue;
+        LynVal *pr = lyn_obj();
+        char msg[160];
+        snprintf(msg, sizeof(msg), "\"%s\" is %s", K[i].key, K[i].what);
+        lyn_obj_set_str(pr, "key", K[i].key);
+        lyn_obj_set_str(pr, "message", msg);
+        lyn_arr_push(out, pr);
+    }
+    return out;
+}
+
+/* Says once what is wrong in lyn.json: "<path>: "pages" is ...; "cache" is ... (the default is used)" */
+static void report_config_problems(const char *root, const LynVal *problems) {
+    if (!lyn_arr_len(problems)) return;
+    LynBuf b;
+    lynbuf_init(&b);
+    lynbuf_appendf(&b, "%s/lyn.json: ", root);
+    for (size_t i = 0; i < lyn_arr_len(problems); i++)
+        lynbuf_appendf(&b, "%s%s", i ? "; " : "", lyn_obj_get_str(lyn_arr_get(problems, i), "message", ""));
+    lynbuf_puts(&b, " (the default is used)");
+    notice_once(root, b.data);
+    lynbuf_free(&b);
+}
+
 void lyn_paths_resolve(const char *root, const LynVal *config, LynPaths *p, bool notices) {
     memset(p, 0, sizeof(*p));
     snprintf(p->root, sizeof(p->root), "%s", root);
@@ -582,6 +646,21 @@ LynVal *lyn_project_files(const char *root_dir) { return project_files(root_dir)
 
 LynVal *lyn_project_check(const char *root_dir) {
     LynVal *files = project_files(root_dir), *problems = lyn_arr();
+    char jp[PATH_MAX];
+    snprintf(jp, sizeof(jp), "%s/lyn.json", root_dir);
+    char *raw = lyn_read_file_alloc(jp, NULL);
+    LynVal *config = raw ? lyn_json_parse(raw, NULL, 0) : NULL, *wrong = lyn_config_problems(config);
+    for (size_t i = 0; i < lyn_arr_len(wrong); i++) {
+        LynVal *pr = lyn_obj();
+        lyn_obj_set_str(pr, "message", lyn_obj_get_str(lyn_arr_get(wrong, i), "message", ""));
+        lyn_obj_set_str(pr, "file", "lyn.json");
+        lyn_obj_set_int(pr, "line", 0);
+        lyn_obj_set_int(pr, "column", 0);
+        lyn_arr_push(problems, pr);
+    }
+    lyn_free(wrong);
+    lyn_free(config);
+    free(raw);
     size_t n = lyn_arr_len(files);
     const char **paths = calloc(n + 1, sizeof(char *));
     for (size_t i = 0; i < n; i++) paths[i] = lyn_as_str(lyn_arr_get(files, i), "");
@@ -834,6 +913,12 @@ static LynApp *load(const char *root_dir, bool check, LynVal **errors_out) {
         app->config = lyn_obj();
         lyn_obj_set_str(app->config, "name", "Lyn COBOL App");
     }
+
+    /* A key of the wrong type is as if it weren't there: said once, by name; the rest of the file counts */
+    LynVal *problems = lyn_config_problems(app->config);
+    report_config_problems(dir, problems);
+    for (size_t i = 0; i < lyn_arr_len(problems); i++) lyn_obj_del(app->config, lyn_obj_get_str(lyn_arr_get(problems, i), "key", ""));
+    lyn_free(problems);
 
     app->paths = malloc(sizeof(LynPaths));
     lyn_paths_resolve(dir, app->config, app->paths, !check);

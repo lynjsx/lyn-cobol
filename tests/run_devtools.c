@@ -3438,6 +3438,574 @@ static void test_units(void) {
     lyn_free(docs);
 }
 
+/* =========================================================================
+ * The profiler: what it keeps of a request, without its secrets (lyn-php's Profiler is the model)
+ * ========================================================================= */
+
+#define M "••••••••"
+
+static bool redacts_to(const LynVal *secrets, const char *in, const char *want) {
+    char *got = lyn_redact_text(secrets, in);
+    bool same = strcmp(got, want) == 0;
+    if (!same) fprintf(stderr, "    in:   %s\n    got:  %s\n    want: %s\n", in, got, want);
+    free(got);
+    return same;
+}
+
+/* The bindings of one statement as the profiler shows them, as JSON */
+static char *bindings_of(const LynVal *secrets, const char *sql, const char *bindings_json) {
+    LynVal *q = lyn_obj();
+    lyn_obj_set_str(q, "sql", sql);
+    lyn_obj_set(q, "bindings", lyn_json_parse(bindings_json, NULL, 0));
+    LynVal *o = lyn_profile_query(secrets, q);
+    char *out = lyn_json_stringify(lyn_obj_get(o, "bindings"));
+    lyn_free(o);
+    lyn_free(q);
+    return out;
+}
+
+static LynVal *body_req(const char *path, const char *ctype, const char *raw, const char *fields_json) {
+    LynVal *req = lyn_obj(), *h = lyn_obj();
+    if (ctype) lyn_obj_set_str(h, "Content-Type", ctype);
+    lyn_obj_set(req, "headers", h);
+    lyn_obj_set_str(req, "path", path);
+    lyn_obj_set_str(req, "raw_body", raw);
+    lyn_obj_set(req, "body", fields_json ? lyn_json_parse(fields_json, NULL, 0) : lyn_obj());
+    return req;
+}
+
+static char *profiled_body(LynVal *secrets, const LynApp *app, const char *path, const char *ctype, const char *raw, const char *fields_json) {
+    LynVal *req = body_req(path, ctype, raw, fields_json);
+    LynVal *b = lyn_profile_body(secrets, app, req);
+    char *out = b->type == LYN_STR ? lyn_strdup(b->u.s.ptr) : lyn_json_stringify(b);
+    lyn_free(b);
+    lyn_free(req);
+    return out;
+}
+
+static bool valid_utf8(const char *s) {
+    for (const unsigned char *p = (const unsigned char *)s; *p;) {
+        int n = *p < 0x80 ? 1 : (*p & 0xE0) == 0xC0 ? 2 : (*p & 0xF0) == 0xE0 ? 3 : (*p & 0xF8) == 0xF0 ? 4 : 0;
+        if (!n) return false;
+        for (int i = 1; i < n; i++) if ((p[i] & 0xC0) != 0x80) return false;
+        p += n;
+    }
+    return true;
+}
+
+static void test_profiler_units(void) {
+    printf("[26] the profiler: names, text, values and SQL without their secrets\n");
+    static const char *const SECRET[] = {"password", "Passwd", "user_pwd", "passphrase", "client_secret", "X-Auth-Token", "apiKey", "api-key",
+                                         "API_KEY", "privateKey", "credentials", "Authorization", "credit_card", "cardNumber", "cvv", "Cookie",
+                                         "sessionId", "csrf_token", "ssn", "user_ssn", "SSN", "ssnLast4", "pin", "userPin", "pin_code", "PIN",
+                                         "access.token", "x-api-key", NULL};
+    static const char *const PLAIN[] = {"email", "name", "className", "shipping", "pins", "opinion", "spinner", "assn", "id", "", "pinned", NULL};
+    for (int i = 0; SECRET[i]; i++) CHECK(lyn_sensitive_key(SECRET[i]), "%s is a sensitive name", SECRET[i]);
+    for (int i = 0; PLAIN[i]; i++) CHECK(!lyn_sensitive_key(PLAIN[i]), "%s is not", PLAIN[i]);
+    CHECK(!lyn_sensitive_key(NULL), "no name: not sensitive");
+
+    LynVal *none = lyn_arr();
+    /* text that isn't parsed */
+    static const char *const T[][2] = {
+        {"{\"user\":\"ann\",\"password\":\"hunter-cut", "{\"user\":\"ann\",\"password\":" M},
+        {"{\"a\":1,\"token\":\"x\\\"y\",\"b\":\"ok\"}", "{\"a\":1,\"token\":" M ",\"b\":\"ok\"}"},
+        {"{\"apiKey\": 12345, \"n\": 2}", "{\"apiKey\": " M ", \"n\": 2}"},
+        {"{\"password\" :\n \"abc\\", "{\"password\" :\n " M "\\"},
+        {"{\"note\": \"say \\\"password\\\": x\", \"pin\": 1234}", "{\"note\": \"say \\\"password\\\": x\", \"pin\": " M "}"},
+        {"it's 5\" tall, \"password\": \"abc\"", "it's 5\" tall, \"password\": " M},
+        {"{\"fn\":\"signIn\",\"args\":[\"ann\",\"hunter2\"", "{\"fn\":\"signIn\",\"args\":[" M},
+        {"{\"tokens\": {\"a\": 1}, \"b\": 2}", "{\"tokens\": {" M},
+        {"{\"list\": [1, 2], \"x\": {\"secret\": \"s\"}}", "{\"list\": [1, 2], \"x\": {\"secret\": " M "}}"},
+        {"{\"password\": [\"a\"]}", "{\"password\": [" M},
+        {"\"unclosed", "\"unclosed"},
+        {"\"key\" \"password\"", "\"key\" \"password\""},
+        {"\"password\":", "\"password\":"},
+        {"a=1&password=xyz&b=2", "a=1&password=" M "&b=2"},
+        {"/cb?code=1&access_token=abc;y=1", "/cb?code=1&access_token=" M ";y=1"},
+        {"pass%77ord=abc", "pass%77ord=" M},
+        {"x token=abc\ttoken2=def", "x token=" M "\ttoken2=" M},
+        {"password==x", "password=" M},
+        {"=x&password=", "=x&password="},
+        {"token=a?b=c", "token=" M},
+        {"--B\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nhunter2\r\n--B--", "--B\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\n" M "\r\n--B--"},
+        {"--B\nContent-Disposition: form-data; name=\"api_key\"\nContent-Type: text/plain\n\nk1\nk2\n--B--", "--B\nContent-Disposition: form-data; name=\"api_key\"\nContent-Type: text/plain\n\n" M "\n--B--"},
+        {"--B\r\nContent-Disposition: form-data; name=\"email\"\r\n\r\na@b.c\r\n--B--", "--B\r\nContent-Disposition: form-data; name=\"email\"\r\n\r\na@b.c\r\n--B--"},
+        {"name=\"password\"\r\n\r\n\r\n--B", "name=\"password\"\r\n\r\n\r\n--B"},
+        {"name=\"password\"\r\nx\r\r\n\r\nv", "name=\"password\"\r\nx\r\r\n\r\nv"},
+        {"name=\"password", "name=\"password"},
+        {"name=\"password\"", "name=\"password\""},
+        {"<input type=\"password\" name=\"password\" value=\"abc\">", "<input type=\"password\" name=\"password\" value=\"" M "\">"},
+        {"<meta name=\"csrf-token\" content=\"xyz\">", "<meta name=\"csrf-token\" content=\"" M "\">"},
+        {"<input name=\"email\" value=\"a@b\">", "<input name=\"email\" value=\"a@b\">"},
+        {"<input name=\"token\" value=\"\" data-value=\"x\" value=\"real\">", "<input name=\"token\" value=\"\" data-value=\"x\" value=\"" M "\">"},
+        {"<input name=\"token\"><p value=\"x\">", "<input name=\"token\"><p value=\"x\">"},
+        {"<input name=\"token\" value=\"\">", "<input name=\"token\" value=\"\">"},
+        {"<x data-name=\"token\" value=\"v\">", "<x data-name=\"token\" value=\"" M "\">"},
+        {"<x dataname=\"token\" value=\"v\">", "<x dataname=\"token\" value=\"v\">"},
+        {"hash $2y$10$abcdefghijk end", "hash " M " end"},
+        {"$argon2id$v=19$m=65536$salt$hash", M},
+        {"\"$argon2i$v=19\"", "\"" M "\""},
+        {"$lyn-pbkdf2-sha256$100000$c2FsdA$aGFzaA x", M " x"},
+        {"$2y$ alone, $5$x", "$2y$ alone, $5$x"},
+        {"Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln-_x end", "Bearer " M " end"},
+        {"eyJa.eyJb.", M},
+        {"xeyJa.eyJb.c", "xeyJa.eyJb.c"},
+        {"eyJa alone, eyJ.x.y, eyJa.b", "eyJa alone, eyJ.x.y, eyJa.b"},
+        {"", ""},
+    };
+    for (size_t i = 0; i < sizeof(T) / sizeof(T[0]); i++) CHECK(redacts_to(none, T[i][0], T[i][1]), "text %zu: %.60s", i, T[i][0]);
+
+    /* values remembered from the request, wherever they come back, in the forms a URL, JSON and HTML give them */
+    LynVal *secrets = lyn_arr();
+    LynVal *body = lyn_json_parse("{\"user\":{\"password\":\"my secret/<1>&\",\"pin\":98765,\"code\":12,\"apiKey\":\"\"},\"tokens\":[\"tok-one\",\"tok-two\"],"
+                                  "\"flag\":true,\"session\":null,\"deep\":[[[[[[[[{\"password\":\"too-deep-to-see\"}]]]]]]]]}", NULL, 0);
+    lyn_secrets_collect(secrets, body, NULL, 0);
+    lyn_secrets_collect(secrets, body, NULL, 0); /* twice: kept once */
+    char *all = lyn_json_stringify(secrets);
+    CHECK(strcmp(all, "[\"my secret/<1>&\",\"98765\",\"tok-one\",\"tok-two\"]") == 0, "remembered: texts, numbers of 4 digits or more, each once: %s", all);
+    free(all);
+    lyn_free(body);
+    char *enc = lyn_url_encode("my secret/<1>&", 14), *html = lyn_html_escape("my secret/<1>&");
+    char text[600];
+    snprintf(text, sizeof(text), "a my secret/<1>& b %s c my+secret%%2F%%3C1%%3E%%26 d %s e 98765 f tok-one tok-two tok", enc, html);
+    char *forgot = lyn_secrets_forget(secrets, text);
+    CHECK(strcmp(forgot, "a " M " b " M " c " M " d " M " e " M " f " M " " M " tok") == 0, "forgotten as they are, URL-encoded, form-encoded and HTML-escaped: %s", forgot);
+    free(forgot);
+    free(enc);
+    free(html);
+    lyn_secrets_remember(secrets, NULL);
+    LynVal *short_one = lyn_str("abc");
+    lyn_secrets_remember(secrets, short_one);
+    forgot = lyn_secrets_forget(secrets, "abc stays in text");
+    CHECK(strcmp(forgot, "abc stays in text") == 0, "a value under 4 bytes isn't taken out of text");
+    free(forgot);
+    forgot = lyn_secrets_forget(secrets, NULL);
+    CHECK(strcmp(forgot, "") == 0, "no text");
+    free(forgot);
+    LynVal *n = lyn_int(42), *d = lyn_double(1234.5), *b = lyn_bool(true);
+    lyn_secrets_remember(secrets, n);
+    lyn_secrets_remember(secrets, d);
+    lyn_secrets_remember(secrets, b);
+    all = lyn_json_stringify(secrets);
+    CHECK(strstr(all, "\"abc\"") && !strstr(all, "\"42\"") && strstr(all, "\"1234.5\"") && !strstr(all, "true"), "a short text yes, 42 and true no: %s", all);
+    free(all);
+    lyn_free(n); lyn_free(d); lyn_free(b); lyn_free(short_one);
+
+    /* SQL: the column a ? goes to, a remembered value, a password hash or a token */
+    static const char *const Q[][3] = {
+        {"SELECT * FROM users WHERE email = ? AND password = ?", "[\"a\",\"b\"]", "[\"a\",\"" M "\"]"},
+        {"INSERT INTO users (email, \"password_hash\") VALUES (?, ?), (?, ?)", "[\"a\",\"h1\",\"c\",\"h2\"]", "[\"a\",\"" M "\",\"c\",\"" M "\"]"},
+        {"insert into t (name, token) values (?, ?) ON CONFLICT (name) DO UPDATE SET name = ?", "[\"a\",\"t\",\"c\"]", "[\"a\",\"" M "\",\"c\"]"},
+        {"INSERT INTO t (name, token) VALUES (?, ?) ON DUPLICATE KEY UPDATE token = ?", "[\"a\",\"t\",\"c\"]", "[\"a\",\"" M "\",\"" M "\"]"},
+        {"INSERT INTO t (a, pin) VALUES (?, ?) RETURNING id, ?", "[\"a\",\"p\",\"r\"]", "[\"a\",\"" M "\",\"r\"]"},
+        {"INSERT INTO t(a, `api_key`) VALUES(?, ?)", "[\"a\",\"k\"]", "[\"a\",\"" M "\"]"},
+        {"INSERT INTO t (a) VALUES (?, ?)", "[\"a\",\"extra\"]", "[\"a\",\"extra\"]"},
+        {"INSERT INTO t (a) SELECT ? WHERE token = ?", "[\"a\",\"t\"]", "[\"a\",\"" M "\"]"},
+        {"INSERT t (a) VALUES (?)", "[\"a\"]", "[\"a\"]"},
+        {"INSERT INTO t (password VALUES (?)", "[\"a\"]", "[\"a\"]"},
+        {"UPDATE users SET password_hash=? WHERE id=?", "[\"h\",1]", "[\"" M "\",1]"},
+        {"SELECT * FROM t WHERE api_key IN (?, ?, ?)", "[\"a\",\"b\",\"c\"]", "[\"" M "\",\"" M "\",\"" M "\"]"},
+        {"SELECT * FROM t WHERE id IN (?, ?)", "[1,2]", "[1,2]"},
+        {"SELECT * FROM t WHERE secret_note LIKE ? OR x NOT LIKE ?", "[\"a\",\"b\"]", "[\"" M "\",\"b\"]"},
+        {"SELECT * FROM t WHERE token <> ? AND token != ? AND token >= ? AND token <= ? AND token < ? AND token > ?",
+         "[1,2,3,4,5,6]", "[\"" M "\",\"" M "\",\"" M "\",\"" M "\",\"" M "\",\"" M "\"]"},
+        {"SELECT 'what? token = ?' AS q FROM t WHERE \"token\" = ?", "[\"x\"]", "[\"" M "\"]"},
+        {"SELECT 'it''s?' FROM t WHERE a = ? AND [password] = ?", "[\"a\",\"b\"]", "[\"a\",\"" M "\"]"},
+        {"SELECT 'open ? token = ?", "[\"a\"]", "[\"a\"]"},
+        {"SELECT * FROM t WHERE 9token = ? AND x.pwd=?", "[\"a\",\"b\"]", "[\"" M "\",\"" M "\"]"},
+        {"SELECT ?, ? FROM t WHERE (? ) AND fn(?) AND tokenLIKE ? AND IN (?)", "[1,2,3,4,5,6]", "[1,2,3,4,5,6]"},
+        {"SELECT * FROM t WHERE token IN (x, ?)", "[1]", "[1]"},
+        {"SELECT * FROM t WHERE a = ? AND b = ? AND c = ?", "[\"my secret/<1>&\",\"abc\",\"$2y$10$abcdef\"]", "[\"" M "\",\"" M "\",\"" M "\"]"},
+        {"SELECT * FROM t WHERE a = ? AND b = ? AND c = ?", "[98765,\"eyJa.eyJb.c\",true]", "[\"" M "\",\"" M "\",true]"},
+        {"SELECT * FROM t WHERE a = ?", "[{\"password\":\"x\",\"n\":1}]", "[{\"password\":\"" M "\",\"n\":1}]"},
+        {"SELECT 1", "[]", "[]"},
+    };
+    for (size_t i = 0; i < sizeof(Q) / sizeof(Q[0]); i++) {
+        char *got = bindings_of(secrets, Q[i][0], Q[i][1]);
+        CHECK(strcmp(got, Q[i][2]) == 0, "SQL %zu: %s %s gives %s", i, Q[i][0], Q[i][1], got);
+        free(got);
+    }
+    char longsql[400];
+    snprintf(longsql, sizeof(longsql), "SELECT * FROM t WHERE token = %090d?", 0);
+    char *got = bindings_of(secrets, longsql, "[\"a\"]");
+    CHECK(strcmp(got, "[\"a\"]") == 0, "the column is looked for in the 80 characters before the ?: %s", got);
+    free(got);
+    snprintf(longsql, sizeof(longsql), "SELECT * FROM t WHERE %s = ?", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaapassword");
+    got = bindings_of(secrets, longsql, "[\"a\"]");
+    CHECK(strcmp(got, "[\"" M "\"]") == 0, "a long column name: its end counts: %s", got);
+    free(got);
+    LynVal *q = lyn_obj();
+    lyn_obj_set_str(q, "sql", "SELECT * FROM t WHERE note = 'tok-one'");
+    LynVal *o = lyn_profile_query(secrets, q);
+    CHECK(strcmp(lyn_obj_get_str(o, "sql", ""), "SELECT * FROM t WHERE note = '" M "'") == 0 && lyn_arr_len(lyn_obj_get(o, "bindings")) == 0,
+          "a remembered value written into the SQL itself, and no bindings: %s", lyn_obj_get_str(o, "sql", ""));
+    lyn_free(o);
+    lyn_free(q);
+
+    /* values: sensitive keys hidden at any depth, big ones cut */
+    LynVal *big = lyn_obj(), *list = lyn_arr();
+    for (int i = 0; i < 105; i++) {
+        char k[16];
+        snprintf(k, sizeof(k), "k%d", i);
+        lyn_obj_set_int(big, k, i);
+        lyn_arr_push(list, lyn_int(i));
+    }
+    lyn_obj_set(big, "list", list);
+    LynVal *clean = lyn_sanitize(big, 0);
+    CHECK(clean->u.o.len == 101 && strcmp(lyn_obj_get_str(clean, "…", ""), "(6 more)") == 0, "an object of 106 keys: 100 and \"(6 more)\"");
+    lyn_free(clean);
+    clean = lyn_sanitize(list, 0);
+    CHECK(lyn_arr_len(clean) == 101 && strcmp(lyn_as_str(lyn_arr_get(clean, 100), ""), "… (5 more)") == 0, "a list of 105: 100 and \"… (5 more)\"");
+    lyn_free(clean);
+    lyn_free(big);
+    char longs[1100];
+    memset(longs, 'a', 1022);
+    strcpy(longs + 1022, "\xc3\xa9\xc3\xa9"); /* é é: the cut at 1024 bytes is after the first */
+    LynVal *ls = lyn_str(longs);
+    clean = lyn_sanitize(ls, 0);
+    CHECK(clean->u.s.len == 1024 + 3 && valid_utf8(clean->u.s.ptr) && strcmp(clean->u.s.ptr + 1022, "\xc3\xa9…") == 0, "a long text: 1024 bytes and …, whole characters");
+    lyn_free(clean);
+    longs[1022] = 'a';
+    strcpy(longs + 1023, "\xe2\x82\xac"); /* € across the cut */
+    lyn_free(ls);
+    ls = lyn_str(longs);
+    clean = lyn_sanitize(ls, 0);
+    CHECK(clean->u.s.len == 1023 + 3 && valid_utf8(clean->u.s.ptr), "a character across the cut isn't cut in half");
+    lyn_free(clean);
+    lyn_free(ls);
+    clean = lyn_sanitize(NULL, 0);
+    CHECK(clean->type == LYN_NULL, "nothing: null");
+    lyn_free(clean);
+
+    /* bodies */
+    char *s = profiled_body(none, NULL, "/x", "application/json", "  \n ", NULL);
+    CHECK(strcmp(s, "null") == 0, "a body of spaces: none");
+    free(s);
+    LynVal *sec = lyn_arr();
+    s = profiled_body(sec, NULL, "/x", "application/json", "{\"password\":\"pw-12345\",\"confirm\":\"pw-12345\",\"name\":\"ann\"}", NULL);
+    CHECK(strcmp(s, "{\"password\":\"" M "\",\"confirm\":\"" M "\",\"name\":\"ann\"}") == 0, "JSON: the key, and the same value under another key: %s", s);
+    free(s);
+    s = profiled_body(sec, NULL, "/x", "text/plain", "[{\"token\":\"t-1\"},{\"n\":\"pw-12345 again\"}]", NULL);
+    CHECK(strcmp(s, "[{\"token\":\"" M "\"},{\"n\":\"" M " again\"}]") == 0, "a list body: %s", s);
+    free(s);
+    s = profiled_body(sec, NULL, "/x", "application/json", "{\"user\":\"ann\",\"password\":\"cut-off", NULL);
+    CHECK(strcmp(s, "{\"user\":\"ann\",\"password\":" M) == 0, "JSON that doesn't parse: as text: %s", s);
+    free(s);
+    s = profiled_body(sec, NULL, "/x", "application/x-www-form-urlencoded", "email=a%40b&password=form-pw", "{\"email\":\"a@b\",\"password\":\"form-pw\"}");
+    CHECK(strcmp(s, "{\"email\":\"a@b\",\"password\":\"" M "\"}") == 0, "a form: its fields: %s", s);
+    free(s);
+    s = profiled_body(sec, NULL, "/x", "multipart/form-data; boundary=B", "--B...", "{\"api_key\":\"k-1\",\"note\":\"form-pw\"}");
+    CHECK(strcmp(s, "{\"api_key\":\"" M "\",\"note\":\"" M "\"}") == 0, "multipart: its fields: %s", s);
+    free(s);
+    char huge[6000];
+    memset(huge, 'x', sizeof(huge) - 1);
+    huge[sizeof(huge) - 1] = '\0';
+    memcpy(huge, "password=early-secret&", 22);
+    memcpy(huge + 5000, "&token=late", 11);
+    s = profiled_body(sec, NULL, "/x", "text/plain", huge, NULL);
+    CHECK(strlen(s) == 4096 - strlen("early-secret") + strlen(M) + strlen("… (truncated)") && strcmp(s + strlen(s) - strlen("x… (truncated)"), "x… (truncated)") == 0 &&
+          strncmp(s, "password=" M "&", 9 + strlen(M) + 1) == 0 && !strstr(s, "late"),
+          "a long text body: 4096 bytes, \"… (truncated)\", its secrets hidden");
+    free(s);
+    s = profiled_body(sec, NULL, "/x", "text/plain", "\xff\xfe password=\xff bad bytes", NULL);
+    CHECK(strstr(s, "password=" M), "a body that isn't UTF-8: %s", s);
+    free(s);
+    lyn_free(sec);
+    lyn_free(secrets);
+
+    /* response previews */
+    secrets = lyn_arr();
+    LynVal *pw = lyn_str("hunter2-secret");
+    lyn_secrets_remember(secrets, pw);
+    lyn_free(pw);
+    LynVal *p = lyn_profile_preview(secrets, NULL, 0, "text/plain");
+    CHECK(p->type == LYN_NULL, "no body: no preview");
+    lyn_free(p);
+    const char *answer = "{\"ok\":true,\"result\":{\"saved\":\"hunter2-secret\",\"apiKey\":\"k\"}}";
+    p = lyn_profile_preview(secrets, answer, strlen(answer), "application/json");
+    char *ps = lyn_json_stringify(p);
+    CHECK(p->type == LYN_OBJ && strcmp(ps, "{\"ok\":true,\"result\":{\"saved\":\"" M "\",\"apiKey\":\"" M "\"}}") == 0, "JSON: an object without its secrets: %s", ps);
+    free(ps);
+    lyn_free(p);
+    const char *broken = "{\"password\": \"open";
+    p = lyn_profile_preview(secrets, broken, strlen(broken), "application/json");
+    CHECK(p->type == LYN_STR && strcmp(p->u.s.ptr, "{\"password\": " M) == 0, "JSON that doesn't parse: text: %s", p->u.s.ptr);
+    lyn_free(p);
+    char page[1200];
+    memset(page, 'y', sizeof(page) - 1);
+    page[sizeof(page) - 1] = '\0';
+    memcpy(page, "<p>hunter2-secret</p>", 21);
+    memcpy(page + 505, "hunter2-secret", 14); /* across the cut at 512 */
+    p = lyn_profile_preview(secrets, page, strlen(page), "text/html");
+    CHECK(p->type == LYN_STR && !strstr(p->u.s.ptr, "hunter") && strncmp(p->u.s.ptr, "<p>" M "</p>", 3 + strlen(M) + 4) == 0 && strstr(p->u.s.ptr, "…"),
+          "a page: 512 bytes and …, remembered values taken out before the cut");
+    lyn_free(p);
+    p = lyn_profile_preview(secrets, "[1, 2", 5, NULL);
+    CHECK(p->type == LYN_STR && strcmp(p->u.s.ptr, "[1, 2") == 0, "no type, a list that doesn't parse: text");
+    lyn_free(p);
+
+    /* headers */
+    LynVal *hs = lyn_json_parse("{\"X-Api-Key\":\"k\",\"Proxy-Authorization\":\"Basic x\",\"Set-Cookie\":\"a=b\",\"X-CSRF-Token\":\"c\",\"X-Lyn-Admin-Token\":\"t\","
+                                "\"Referer\":\"https://x.test/cb?code=1&token=abc\",\"Location\":\"/reset?token=zz\",\"Content-Type\":\"text/html\",\"X-Count\":3,"
+                                "\"X-Note\":\"hunter2-secret\"}", NULL, 0);
+    LynVal *out = lyn_profile_headers(secrets, hs);
+    ps = lyn_json_stringify(out);
+    CHECK(strcmp(ps, "{\"X-Api-Key\":\"" M "\",\"Proxy-Authorization\":\"" M "\",\"Set-Cookie\":\"" M "\",\"X-CSRF-Token\":\"" M "\",\"X-Lyn-Admin-Token\":\"" M "\","
+                     "\"Referer\":\"https://x.test/cb?code=1&token=" M "\",\"Location\":\"/reset?token=" M "\",\"Content-Type\":\"text/html\",\"X-Count\":\"3\","
+                     "\"X-Note\":\"" M "\"}") == 0, "headers: %s", ps);
+    free(ps);
+    lyn_free(out);
+    lyn_free(hs);
+    out = lyn_profile_headers(secrets, NULL);
+    CHECK(out->u.o.len == 0, "no headers");
+    lyn_free(out);
+    lyn_free(secrets);
+    lyn_free(none);
+}
+
+/* Through the app: a server function's arguments by position, a route's /reset/{token}, the SQL, errors and answers */
+static void test_profiler(void) {
+    printf("[27] the profiler through an app: nothing secret in what Studio shows\n");
+    rm_rf(TMP "/prof");
+    put(TMP "/prof/lyn.json", "{\"name\": \"Prof\", \"database\": \":memory:\"}");
+    put(TMP "/prof/.env", "APP_KEY=0123456789abcdef0123456789abcdef0123456789abcdef\n");
+    put(TMP "/prof/ui/pages/Index.lyncb",
+        "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. Index.\n       DATA DIVISION.\n       WORKING-STORAGE SECTION.\n"
+        "       01 WS-A               PIC X(40)   VALUE \"a\" IS STATE.\n       01 WS-B               PIC X(40)   VALUE \"b\" IS STATE.\n"
+        "       01 WS-R               PIC X(200)  VALUE SPACES IS STATE.\n       PROCEDURE DIVISION.\n"
+        "           RETURN ( <main><p>{WS-R}</p><button onClick={CALL \"SIGN-UP\" USING WS-A WS-B GIVING WS-R}>s</button>"
+        "<button onClick={CALL \"LEAKY\" USING WS-B GIVING WS-R}>l</button></main> ).\n       END PROGRAM Index.\n");
+    put(TMP "/prof/ui/Server.lyncb",
+        PROG("SIGN-UP", "*> @Public\n*> @Params(email: string, password: string)\n",
+             "       01 WS-EMAIL           PIC X(100)  VALUE SPACES.\n       01 WS-PW              PIC X(100)  VALUE SPACES.\n"
+             "       01 WS-HASH            PIC X(256)  VALUE SPACES.\n       01 WS-ARGS            PIC X(800)  VALUE \"[]\".\n"
+             "       01 WS-OUT             PIC X(600)  VALUE \"{}\".\n       01 WS-ROW             PIC X(600)  VALUE SPACES.\n",
+             "           CALL \"LYN-RPC-ARG-STR\" USING 1 WS-EMAIL\n           CALL \"LYN-RPC-ARG-STR\" USING 2 WS-PW\n"
+             "           CALL \"LYN-DB-EXEC\" USING \"CREATE TABLE IF NOT EXISTS accounts (email TEXT, password TEXT, pw TEXT)\" \"[]\"\n"
+             "           CALL \"LYN-AUTH-HASH\" USING WS-PW WS-HASH\n"
+             "           CALL \"LYN-JSON-ADD\" USING WS-ARGS WS-EMAIL\n           CALL \"LYN-JSON-ADD\" USING WS-ARGS WS-PW\n"
+             "           CALL \"LYN-JSON-ADD\" USING WS-ARGS WS-HASH\n"
+             "           CALL \"LYN-DB-EXEC\" USING \"INSERT INTO accounts (email, password, pw) VALUES (?, ?, ?)\" WS-ARGS\n"
+             "           MOVE \"[]\" TO WS-ARGS\n           CALL \"LYN-JSON-ADD\" USING WS-ARGS WS-PW\n"
+             "           CALL \"LYN-DB-ONE\" USING \"SELECT email FROM accounts WHERE password = ?\" WS-ARGS WS-ROW\n"
+             "           CALL \"LYN-JSON-SET-TEXT\" USING WS-OUT \"saved\" WS-PW\n           CALL \"LYN-RPC-RETURN-JSON\" USING WS-OUT\n           GOBACK.\n")
+        PROG("LEAKY", "*> @Public\n*> @Params(password: string)\n",
+             "       01 WS-PW              PIC X(100)  VALUE SPACES.\n       01 WS-MSG             PIC X(200)  VALUE SPACES.\n",
+             "           CALL \"LYN-RPC-ARG-STR\" USING 1 WS-PW\n"
+             "           STRING \"No account has the password \" DELIMITED BY SIZE WS-PW DELIMITED BY SPACE INTO WS-MSG\n"
+             "           CALL \"LYN-RPC-THROW\" USING WS-MSG\n           GOBACK.\n")
+        PROG("API-RESET", "*> @Endpoint(GET, \"/reset/{token}\")\n",
+             "       01 WS-TOK             PIC X(100)  VALUE SPACES.\n       01 WS-ARGS            PIC X(300)  VALUE \"[]\".\n"
+             "       01 WS-ROW             PIC X(300)  VALUE SPACES.\n",
+             "           CALL \"LYN-PARAM-GET\" USING \"token\" WS-TOK\n           CALL \"LYN-JSON-ADD\" USING WS-ARGS WS-TOK\n"
+             "           CALL \"LYN-DB-ONE\" USING \"SELECT ? AS t\" WS-ARGS WS-ROW\n"
+             "           CALL \"LYN-RES-TEXT\" USING 200 WS-TOK\n           GOBACK.\n")
+        PROG("API-ECHO", "*> @Endpoint(POST, \"/api/echo\")\n", NOFIELDS,
+             "           CALL \"LYN-RES-TEXT\" USING 200 \"<input name=\"\"password\"\" value=\"\"in-page\"\"> token=in-text eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln\"\n"
+             "           GOBACK.\n"));
+    LynVal *errs = NULL;
+    LynApp *a = lyn_app_load(TMP "/prof", &errs);
+    CHECK(a != NULL, "the profiler's app loads: %s", errs ? lyn_json_stringify(errs) : "");
+    lyn_free(errs);
+    if (!a) return;
+    const char *const RPC[] = {"X-Lyn-Rpc", "1", NULL};
+    R r = go(a, "POST", "/_lyn/rpc", "{\"fn\":\"SIGN-UP\",\"args\":[\"ann@example.com\",\"hunter2-secret\"]}", NULL, RPC);
+    CHECK(r.status == 200 && strstr(r.body, "hunter2-secret"), "a server function that answers with what it was given: %s", r.body);
+    done(&r);
+    r = go(a, "POST", "/_lyn/rpc", "{\"fn\":\"LEAKY\",\"args\":[\"leaky-pass\"]}", NULL, RPC);
+    CHECK(r.status >= 400 && strstr(r.body, "leaky-pass"), "one that fails with it in its message: %d %s", r.status, r.body);
+    done(&r);
+    r = go(a, "POST", "/_lyn/rpc", "{\"fn\":\"NOT-THERE\",\"args\":[\"unknown-fn-arg\",5]}", NULL, RPC);
+    done(&r);
+    r = go(a, "POST", "/_lyn/rpc", "{\"batch\":[{\"fn\":\"SIGN-UP\",\"args\":[\"b@example.com\",\"batch-pass-1\"]},{\"fn\":\"NOT-THERE\",\"args\":[\"batch-unknown\"]},7]}", NULL, RPC);
+    done(&r);
+    r = go(a, "GET", "/reset/tok-abc-123?x=1&api_key=K-QUERY-1&q=hello", NULL, NULL,
+           (const char *const[]){"Referer", "http://127.0.0.1:8080/from?token=ref-tok-9", "X-Api-Key", "hdr-key-1", "Authorization", "Bearer auth-hdr-1", NULL});
+    CHECK(r.status == 200 && strstr(r.body, "tok-abc-123"), "/reset/{token} answers with the token: %s", r.body);
+    done(&r);
+    r = go(a, "POST", "/api/echo", "{\"user\":\"ann\",\"password\":\"cut-body-pw", NULL, (const char *const[]){"Content-Type", "text/plain", NULL});
+    done(&r);
+
+    r = go(a, "GET", "/_lyn/studio/api/profiler", NULL, NULL, NULL);
+    const LynVal *entries = lyn_obj_get(r.json, "entries");
+    CHECK(r.status == 200 && lyn_arr_len(entries) == 6, "6 requests kept: %zu", lyn_arr_len(entries));
+    static const char *const NEVER[] = {"hunter2-secret", "leaky-pass", "unknown-fn-arg", "batch-pass-1", "batch-unknown", "tok-abc-123", "K-QUERY-1",
+                                        "ref-tok-9", "hdr-key-1", "auth-hdr-1", "cut-body-pw", "in-page", "in-text", "eyJhbGciOiJIUzI1NiJ9", "$lyn-pbkdf2", NULL};
+    for (int i = 0; NEVER[i]; i++) CHECK(r.body && !strstr(r.body, NEVER[i]), "%s is nowhere in the profiler's answer", NEVER[i]);
+    CHECK(r.body && strstr(r.body, "ann@example.com") && strstr(r.body, "hello"), "what isn't secret is there");
+    const LynVal *e = lyn_arr_get(entries, 5); /* the oldest: SIGN-UP */
+    char *js = lyn_json_stringify(lyn_obj_get(lyn_obj_get(e, "params"), "body"));
+    CHECK(strcmp(js, "{\"fn\":\"SIGN-UP\",\"args\":[\"ann@example.com\",\"" M "\"]}") == 0, "positional arguments by the parameters' names: %s", js);
+    free(js);
+    CHECK(lyn_obj_get(lyn_obj_get(e, "params"), "rpc") && lyn_obj_get(lyn_obj_get(e, "params"), "rpc")->type == LYN_OBJ, "params.rpc: the call");
+    const LynVal *qs = lyn_obj_get(e, "queries");
+    const LynVal *ins = find_by(qs, "sql", "INSERT INTO accounts (email, password, pw) VALUES (?, ?, ?)");
+    js = lyn_json_stringify(lyn_obj_get(ins, "bindings"));
+    CHECK(ins && strcmp(js, "[\"ann@example.com\",\"" M "\",\"" M "\"]") == 0, "INSERT: the password by its column, the hash by its look: %s", js);
+    free(js);
+    const LynVal *sel = find_by(qs, "sql", "SELECT email FROM accounts WHERE password = ?");
+    CHECK(sel && strcmp(lyn_as_str(lyn_arr_get(lyn_obj_get(sel, "bindings"), 0), ""), M) == 0, "SELECT ... WHERE password = ?");
+    const LynVal *resp = lyn_obj_get(e, "response");
+    js = lyn_json_stringify(lyn_obj_get(resp, "preview"));
+    CHECK(strstr(js, "\"saved\":\"" M "\""), "the answer: an object, the password taken out: %s", js);
+    free(js);
+    e = lyn_arr_get(entries, 4); /* LEAKY */
+    CHECK(strcmp(lyn_obj_get_str(e, "error", ""), "No account has the password " M) == 0, "the error without the argument: %s", lyn_obj_get_str(e, "error", ""));
+    e = lyn_arr_get(entries, 3);
+    js = lyn_json_stringify(lyn_obj_get(lyn_obj_get(e, "params"), "body"));
+    CHECK(strcmp(js, "{\"fn\":\"NOT-THERE\",\"args\":[\"" M "\",5]}") == 0, "a function that isn't there: every text argument hidden: %s", js);
+    free(js);
+    e = lyn_arr_get(entries, 2);
+    js = lyn_json_stringify(lyn_obj_get(lyn_obj_get(e, "params"), "body"));
+    CHECK(strcmp(js, "{\"batch\":[{\"fn\":\"SIGN-UP\",\"args\":[\"b@example.com\",\"" M "\"]},{\"fn\":\"NOT-THERE\",\"args\":[\"" M "\"]},7]}") == 0,
+          "a batch: each call: %s", js);
+    free(js);
+    e = lyn_arr_get(entries, 1); /* /reset/{token} */
+    CHECK(strcmp(lyn_obj_get_str(e, "path", ""), "/reset/" M) == 0, "the path without the route's token: %s", lyn_obj_get_str(e, "path", ""));
+    CHECK(strcmp(lyn_obj_get_str(e, "uri", ""), "/reset/" M "?x=1&api_key=" M "&q=hello") == 0, "the URL: %s", lyn_obj_get_str(e, "uri", ""));
+    CHECK(strcmp(lyn_obj_get_str(lyn_obj_get(lyn_obj_get(e, "route"), "params"), "token", ""), M) == 0 &&
+          strcmp(lyn_obj_get_str(lyn_obj_get(lyn_obj_get(e, "params"), "route"), "token", ""), M) == 0 &&
+          strcmp(lyn_obj_get_str(lyn_obj_get(e, "route"), "pattern", ""), "/reset/{token}") == 0, "the route's params");
+    const LynVal *h = lyn_obj_get(e, "headers");
+    CHECK(strcmp(lyn_obj_get_str(h, "X-Api-Key", ""), M) == 0 && strcmp(lyn_obj_get_str(h, "Authorization", ""), M) == 0 &&
+          strcmp(lyn_obj_get_str(h, "Referer", ""), "http://127.0.0.1:8080/from?token=" M) == 0, "X-Api-Key, Authorization, a token in Referer");
+    CHECK(strcmp(lyn_as_str(lyn_arr_get(lyn_obj_get(lyn_arr_get(lyn_obj_get(e, "queries"), 0), "bindings"), 0), ""), M) == 0, "SELECT ?: the token again");
+    CHECK(strcmp(lyn_obj_get_str(lyn_obj_get(e, "response"), "preview", ""), M) == 0, "a text answer: the token taken out");
+    e = lyn_arr_get(entries, 0); /* a body cut off, a page with fields */
+    CHECK(strcmp(lyn_obj_get_str(lyn_obj_get(e, "params"), "body", ""), "{\"user\":\"ann\",\"password\":" M) == 0, "a body cut off: %s",
+          lyn_obj_get_str(lyn_obj_get(e, "params"), "body", ""));
+    CHECK(strcmp(lyn_obj_get_str(lyn_obj_get(e, "response"), "preview", ""), "<input name=\"password\" value=\"" M "\"> token=" M " " M) == 0,
+          "an answer with a field, a token= and a token: %s", lyn_obj_get_str(lyn_obj_get(e, "response"), "preview", ""));
+    done(&r);
+    lyn_app_free(a);
+}
+
+/* stderr into a file while f runs: what the server would print */
+static char *stderr_of(void (*f)(void)) {
+    fflush(stderr);
+    int saved = dup(2), fd = open(TMP "/stderr.txt", O_CREAT | O_TRUNC | O_WRONLY, 0644);
+    dup2(fd, 2);
+    close(fd);
+    f();
+    fflush(stderr);
+    dup2(saved, 2);
+    close(saved);
+    char *out = slurp(TMP "/stderr.txt");
+    return out ? out : lyn_strdup("");
+}
+
+static size_t count_of(const char *text, const char *what) {
+    size_t n = 0;
+    for (const char *p = text; (p = strstr(p, what)); p += strlen(what)) n++;
+    return n;
+}
+
+static void load_wrong_twice(void) {
+    for (int i = 0; i < 2; i++) {
+        LynVal *errs = NULL;
+        LynApp *a = lyn_app_load(TMP "/wrong", &errs);
+        if (a) lyn_app_free(a);
+        lyn_free(errs);
+    }
+    LynVal *errs = NULL;
+    lyn_app_build(TMP "/wrong", &errs); /* lyncb check */
+    lyn_free(errs);
+}
+
+static void load_old_twice(void) {
+    for (int i = 0; i < 2; i++) {
+        LynVal *errs = NULL;
+        LynApp *a = lyn_app_load(TMP "/oldkeys", &errs);
+        if (a) lyn_app_free(a);
+        lyn_free(errs);
+    }
+}
+
+/* One key of the wrong type: said once, by name; the rest of lyn.json counts */
+static void test_wrong_keys(void) {
+    printf("[28] lyn.json: a key of the wrong type is named, the rest counts; old keys are told once\n");
+    rm_rf(TMP "/wrong");
+    put(TMP "/wrong/lyn.json", "{\"name\": 5, \"pages\": 7, \"cache\": \"  \", \"navigation\": \"fast\", \"sessionCookie\": \"a b\", \"auth\": \"users\",\n"
+                               " \"port\": \"x\", \"sources\": [\"ui\", 3], \"admin\": [], \"lang\": \"\", \"public\": \"a\\u0000b\",\n"
+                               " \"components\": \"ui/parts\", \"database\": \"database/w.sqlite\", \"migrations\": null}");
+    put(TMP "/wrong/.env", "APP_KEY=0123456789abcdef0123456789abcdef0123456789abcdef\n");
+    put(TMP "/wrong/ui/pages/Index.lyncb", HELLO_SRC);
+    put(TMP "/wrong/ui/parts/Card.lyncb", CARD_SRC);
+    char *said = stderr_of(load_wrong_twice);
+    static const char *const NAMED[] = {"\"name\" is the app's name, a string", "\"pages\" is a folder path, or false for none", "\"cache\" is the path of a folder",
+                                        "\"navigation\" is \"spa\" or \"mpa\"", "\"sessionCookie\" is the name of a cookie", "\"auth\" is an object",
+                                        "\"port\" is a port number (0-65535)", "\"sources\" is a list of folders", "\"admin\" is an object", "\"lang\" is a language",
+                                        "\"public\" is the path of a folder", NULL};
+    for (int i = 0; NAMED[i]; i++) CHECK(count_of(said, NAMED[i]) == 1, "said once, by name: %s", NAMED[i]);
+    CHECK(count_of(said, "lyn.json: ") == 1 && strstr(said, "(the default is used)") && !strstr(said, "\"components\" is") && !strstr(said, "\"database\" is") &&
+          !strstr(said, "\"migrations\" is"), "one line for the file, only the wrong keys: %s", said);
+    free(said);
+    LynVal *errs = NULL;
+    LynApp *a = lyn_app_load(TMP "/wrong", &errs);
+    CHECK(a != NULL, "the app loads all the same: %s", errs ? lyn_json_stringify(errs) : "");
+    lyn_free(errs);
+    if (a) {
+        CHECK(strstr(a->paths->components, "/wrong/ui/parts") && strstr(a->paths->database, "/wrong/database/w.sqlite") && strstr(a->paths->pages, "/wrong/ui/pages") &&
+              strstr(a->paths->cache, "/wrong/.lyn-cache") && strstr(a->paths->public_dir, "/wrong/public") && strcmp(a->paths->navigation, "mpa") == 0 && a->paths->port == 8080,
+              "the right keys count, the wrong ones are their defaults: %s %s %s", a->paths->components, a->paths->database, a->paths->pages);
+        CHECK(!lyn_obj_has(a->config, "sessionCookie") && !lyn_obj_has(a->config, "name") && strcmp(lyn_obj_get_str(a->config, "components", ""), "ui/parts") == 0,
+              "the app sees no wrong key");
+        R r = go(a, "GET", "/_lyn/studio/api/diagnostics", NULL, NULL, NULL);
+        const LynVal *pr = find_by(lyn_obj_get(r.json, "problems"), "message", "\"pages\" is a folder path, or false for none");
+        CHECK(r.status == 200 && pr && strcmp(lyn_obj_get_str(pr, "file", ""), "lyn.json") == 0 && lyn_obj_get_int(pr, "line", -1) == 0,
+              "Studio's Diagnostics name it too: %s", r.body);
+        done(&r);
+        r = go(a, "GET", "/_lyn/studio/api/overview", NULL, NULL, NULL);
+        CHECK(r.status == 200, "and Studio works");
+        done(&r);
+        lyn_app_free(a);
+    }
+    /* what is right gives nothing to say */
+    static const char *const RIGHT[] = {
+        "{\"name\": \"A\", \"sources\": [\"ui\"], \"pages\": \"ui/pages\", \"components\": \"ui/components\", \"public\": \"public\", \"cache\": \".lyn-cache\","
+        " \"navigation\": \"mpa\", \"database\": \"database/app.sqlite\", \"migrations\": \"database/migrations\", \"port\": 8080}",
+        "{\"pages\": false, \"navigation\": \"ssr\", \"sources\": {\"ui\": \"App.Ui\"}, \"port\": 0, \"database\": \":memory:\", \"sessionCookie\": \"club_session\","
+        " \"auth\": {\"table\": \"users\"}, \"admin\": {\"title\": \"T\"}, \"lang\": \"fr\"}",
+        "{\"sources\": \"ui\", \"navigation\": \"spa\", \"name\": null, \"port\": 65535}",
+        "{}", "[1]", "{\"unknown\": [1, 2]}",
+    };
+    for (size_t i = 0; i < sizeof(RIGHT) / sizeof(RIGHT[0]); i++) {
+        LynVal *c = lyn_json_parse(RIGHT[i], NULL, 0), *p = lyn_config_problems(c);
+        CHECK(lyn_arr_len(p) == 0, "nothing wrong in %.80s", RIGHT[i]);
+        lyn_free(p);
+        lyn_free(c);
+    }
+    LynVal *p = lyn_config_problems(NULL);
+    CHECK(lyn_arr_len(p) == 0, "no lyn.json: nothing wrong");
+    lyn_free(p);
+    static const char *const WRONG[] = {"{\"port\": 70000}", "{\"port\": -1}", "{\"port\": 80.5}", "{\"sources\": []}", "{\"sources\": [\"\"]}",
+                                        "{\"pages\": true}", "{\"sessionCookie\": \"a;b\"}", "{\"sessionCookie\": \"\"}", "{\"database\": false}", NULL};
+    for (int i = 0; WRONG[i]; i++) {
+        LynVal *c = lyn_json_parse(WRONG[i], NULL, 0);
+        p = lyn_config_problems(c);
+        CHECK(lyn_arr_len(p) == 1, "wrong: %s", WRONG[i]);
+        lyn_free(p);
+        lyn_free(c);
+    }
+    static const char *const COOKIES[][2] = {{"lyn_session", "1"}, {"club-session.v2", "1"}, {"a b", ""}, {"a=b", ""}, {"", ""},
+                                             {"x123456789x123456789x123456789x123456789x123456789x123456789x1234", ""}};
+    for (size_t i = 0; i < sizeof(COOKIES) / sizeof(COOKIES[0]); i++)
+        CHECK(lyn_cookie_name_ok(COOKIES[i][0]) == (*COOKIES[i][1] == '1'), "cookie name \"%s\"", COOKIES[i][0]);
+    CHECK(!lyn_cookie_name_ok(NULL), "no cookie name");
+    rm_rf(TMP "/wrong");
+
+    /* old folders: each told once, however often the app loads */
+    rm_rf(TMP "/oldkeys");
+    put(TMP "/oldkeys/lyn.json", "{\"name\": \"Old\", \"database\": \"data/app.sqlite\"}");
+    put(TMP "/oldkeys/.env", "APP_KEY=0123456789abcdef0123456789abcdef0123456789abcdef\n");
+    put(TMP "/oldkeys/src/pages/Index.lyncb", HELLO_SRC);
+    said = stderr_of(load_old_twice);
+    CHECK(count_of(said, "src/ is now ui/") == 1 && count_of(said, "data/ is now database/") == 1 && !strstr(said, "lyn.json: "),
+          "src/ and data/ told once each: %s", said);
+    free(said);
+    rm_rf(TMP "/oldkeys");
+}
+
 /* A port that is taken, and a "port" in lyn.json that isn't one: lyncb serve says so and stops */
 static void test_ports(void) {
     printf("[21] ports\n");
@@ -3495,6 +4063,9 @@ int main(int argc, char **argv) {
     test_ports();
     test_small_apps();
     test_units();
+    test_profiler_units();
+    test_profiler();
+    test_wrong_keys();
     test_project_odds();
     LynApp *app = load_fixture(TMP "/app");
     test_shared_pages(app);

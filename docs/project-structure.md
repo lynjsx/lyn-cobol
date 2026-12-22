@@ -64,6 +64,10 @@ change. Paths are relative to the folder lyn.json is in (absolute paths work too
 | `migrations` | The migrations folder: `lyncb migrate` and Studio's Migrations tab run its `.sql` files, and Studio's CRUD generator writes there | `database/migrations` |
 | `port` | The port `lyncb serve` listens on unless `--port` is given | `8080` |
 
+A key whose value is of the wrong kind (`"pages": 7`, `"navigation": "fast"`) is as if it weren't there: the server
+and `lyncb check` say so once, by name (`lyn.json: "pages" is a folder path, or false for none (the default is
+used)`), Studio's Diagnostics list it, and the rest of the file counts. A `"port"` that isn't one stops `lyncb serve`.
+
 lyn-cobol: `"ssr"` is accepted as another name for `"mpa"`. Links always load a whole page: `"spa"` is read and
 Studio shows it, but it changes nothing yet. A migration's part after a line `-- down` undoes it.
 
