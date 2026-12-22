@@ -53,13 +53,16 @@ static const LynVal *body_of(LynReqCtx *rc) {
     return b && b->type == LYN_OBJ ? b : empty;
 }
 
-static bool truthy(const LynVal *v) {
-    if (!v) return false;
+/* A field that turns something on: true (also 1 and "1"); false, 0, "0", "" and null are off. Anything else ("yes", 2,
+ * [1]) is refused before the action runs (mutation()), so it never turns writing on by its type */
+static int flag_value(const LynVal *v) {
+    if (!v || v->type == LYN_NULL) return 0;
     if (v->type == LYN_BOOL) return v->u.b;
-    if (v->type == LYN_INT) return v->u.i != 0;
-    if (v->type == LYN_STR) return v->u.s.len && strcmp(v->u.s.ptr, "0") != 0 && strcmp(v->u.s.ptr, "false") != 0;
-    return false;
+    if (v->type == LYN_INT && (v->u.i == 0 || v->u.i == 1)) return (int)v->u.i;
+    if (v->type == LYN_STR && (strcmp(v->u.s.ptr, "1") == 0 || strcmp(v->u.s.ptr, "0") == 0 || !v->u.s.len)) return v->u.s.len && v->u.s.ptr[0] == '1';
+    return -1;
 }
+static bool truthy(const LynVal *v) { return flag_value(v) == 1; }
 
 static int64_t int_of(const LynVal *v, int64_t fallback) {
     if (!v) return fallback;
@@ -128,7 +131,26 @@ static bool mutation(LynReqCtx *rc, LynHttpResponse *resp) {
         fail(resp, 405, "Method Not Allowed");
         return false;
     }
-    return studio_call(rc, resp);
+    if (!studio_call(rc, resp)) return false;
+    /* The body: a JSON object, or nothing. Broken JSON, a list or a text is a mistake, not {} */
+    const LynVal *rawv = lyn_obj_get(rc->req, "raw_body");
+    const char *raw = rawv && rawv->type == LYN_STR ? rawv->u.s.ptr : "";
+    size_t len = rawv && rawv->type == LYN_STR ? rawv->u.s.len : 0, at = 0;
+    while (at < len && isspace((unsigned char)raw[at])) at++;
+    if (at < len) {
+        LynVal *body = lyn_json_parse_ex(raw, len, LYN_JSON_MAX_SIZE, LYN_JSON_MAX_DEPTH, NULL, 0);
+        if (!body || body->type != LYN_OBJ) { lyn_free(body); fail(resp, 400, "Send a JSON object"); return false; }
+        lyn_obj_set(rc->req, "body", body); /* also without Content-Type: application/json */
+    }
+    static const char *const FLAGS[] = {"allowWrite", "all", "force", "virtual", "auth", NULL};
+    for (int i = 0; FLAGS[i]; i++) {
+        if (flag_value(lyn_obj_get(body_of(rc), FLAGS[i])) >= 0) continue;
+        char msg[80];
+        snprintf(msg, sizeof(msg), "\"%s\" must be true or false", FLAGS[i]);
+        fail(resp, 422, msg);
+        return false;
+    }
+    return true;
 }
 
 /* A page Studio shows in its own frame, which can't carry a header: the browser must say it is same-origin */

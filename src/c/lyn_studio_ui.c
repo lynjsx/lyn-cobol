@@ -62,12 +62,9 @@ static const LynVal *body_of(LynReqCtx *rc) {
     return b && b->type == LYN_OBJ ? b : empty;
 }
 
+/* true, 1 or "1" (Studio's mutation() has refused any other value that isn't off) */
 static bool truthy(const LynVal *v) {
-    if (!v) return false;
-    if (v->type == LYN_BOOL) return v->u.b;
-    if (v->type == LYN_INT) return v->u.i != 0;
-    if (v->type == LYN_STR) return v->u.s.len && strcmp(v->u.s.ptr, "0") != 0 && strcmp(v->u.s.ptr, "false") != 0;
-    return false;
+    return v && ((v->type == LYN_BOOL && v->u.b) || (v->type == LYN_INT && v->u.i == 1) || (v->type == LYN_STR && strcmp(v->u.s.ptr, "1") == 0));
 }
 
 /* A trimmed copy of a text field of o */
@@ -1153,6 +1150,13 @@ static void api_remote_install(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp
     bool force = truthy(lyn_obj_get(b, "force"));
     if (!*file) { free(file); free(commit); fail(resp, 400, "Component file is required"); return; }
     if (!check_repo_branch(repo, branch, resp)) { free(file); free(commit); return; }
+    /* the commit the list was read at: never replaced by the branch's newest code when it is malformed */
+    const LynVal *cv = lyn_obj_get(b, "commit");
+    if (cv && cv->type != LYN_NULL && (cv->type != LYN_STR || (*commit && !is_sha(commit)))) {
+        free(file); free(commit);
+        fail(resp, 422, "\"commit\" must be a commit id: 40 (or 64) hexadecimal digits");
+        return;
+    }
     while (*file == '/') memmove(file, file + 1, strlen(file));
     if (!component_file(file)) {
         snprintf(err, sizeof(err), "Only .lyncb or .lyn-ui.json component files can be installed: '%.300s'", file);

@@ -866,7 +866,7 @@ static void test_studio_overview(LynApp *app) {
     CHECK(status_of(app, "POST", "/_lyn/studio/api/env/reveal", "{\"key\":\"NOPE\"}", NULL, STUDIO) == 404, "env/reveal of an unknown key");
     CHECK(status_of(app, "POST", "/_lyn/studio/api/env/reveal", "{}", NULL, STUDIO) == 404, "env/reveal without a key");
     CHECK(status_of(app, "POST", "/_lyn/studio/api/env/reveal", "{\"key\":5}", NULL, STUDIO) == 404, "env/reveal with a number");
-    CHECK(status_of(app, "POST", "/_lyn/studio/api/env/reveal", "[\"APP_KEY\"]", NULL, STUDIO) == 404, "env/reveal with a list");
+    CHECK(status_of(app, "POST", "/_lyn/studio/api/env/reveal", "[\"APP_KEY\"]", NULL, STUDIO) == 400, "env/reveal with a list: not a JSON object, 400");
 
     r = go(app, "GET", "/_lyn/studio/api/routes", NULL, NULL, NULL);
     const LynVal *pages = lyn_obj_get(r.json, "pages"), *eps = lyn_obj_get(r.json, "endpoints"), *fns = lyn_obj_get(r.json, "serverFunctions");
@@ -1067,12 +1067,39 @@ static void test_studio_db(LynApp *app) {
     CHECK(r.status == 200 && row && lyn_obj_get(row, "big")->type == LYN_INT && lyn_obj_get(row, "big")->u.i == 9007199254740993LL &&
           strcmp(lyn_obj_get_str(row, "s", ""), "9007199254740993") == 0, "2^53+1 stays exact, as a number and as a string: %s", r.body);
     done(&r);
-    static const char *const EMPTY[] = {"{}", "{\"sql\":\"\"}", "{\"sql\":\"   \"}", "{\"sql\":null}", "{\"sql\":5}", "[\"SELECT 1\"]", "nope", NULL};
+    static const char *const EMPTY[] = {"{}", "{\"sql\":\"\"}", "{\"sql\":\"   \"}", "{\"sql\":null}", "{\"sql\":5}", "", "  \n", NULL};
     for (int i = 0; EMPTY[i]; i++) {
         r = go(app, "POST", "/_lyn/studio/api/db/query", EMPTY[i], NULL, STUDIO);
         CHECK(r.status == 400 && strcmp(err_of(&r), "SQL query is required") == 0, "db/query with %s: 400 (%d %s)", EMPTY[i], r.status, r.body);
         done(&r);
     }
+    /* a body that isn't a JSON object is a mistake, not {}: for every action that changes something */
+    static const char *const NOT_OBJECT[] = {"[\"SELECT 1\"]", "nope", "\"SELECT 1\"", "5", "{\"sql\":", "[]", "null", "{\"sql\":\"SELECT 1\"} x", NULL};
+    static const char *const ACTIONS[] = {"db/query", "queue/retry", "cache/forget", "env/reveal", "ui/add", "ui/crud", "ui/remote/install", "migrations/run", NULL};
+    for (int i = 0; NOT_OBJECT[i]; i++)
+        for (int k = 0; ACTIONS[k]; k++) {
+            char url[80];
+            snprintf(url, sizeof(url), "/_lyn/studio/api/%s", ACTIONS[k]);
+            r = go(app, "POST", url, NOT_OBJECT[i], NULL, STUDIO);
+            CHECK(r.status == 400 && strcmp(err_of(&r), "Send a JSON object") == 0, "%s with %s: 400 Send a JSON object (%d %s)", ACTIONS[k], NOT_OBJECT[i], r.status, r.body);
+            done(&r);
+        }
+    /* a JSON object without Content-Type: application/json is read all the same */
+    r = go(app, "POST", "/_lyn/studio/api/db/query", "{\"sql\":\"SELECT 7 AS n\"}", NULL, (const char *const[]){"X-Lyn-Studio", "1", "Content-Type", "text/plain", NULL});
+    CHECK(r.status == 200 && lyn_obj_get_int(lyn_arr_get(lyn_obj_get(r.json, "rows"), 0), "n", 0) == 7, "a JSON object sent as text/plain: read: %s", r.body);
+    done(&r);
+    /* a read that fails, as it runs or before, leaves nothing behind: the app writes as before (correction 10) */
+    static const char *const FAILING[] = {"SELECT abs(-9223372036854775808)", "SELECT * FROM no_such_table", "SELECT json('{')", "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c) SELECT x FROM c WHERE x = 'a' LIMIT 1 OFFSET (SELECT abs(-9223372036854775808))", NULL};
+    for (int i = 0; FAILING[i]; i++) {
+        char b[400];
+        snprintf(b, sizeof(b), "{\"sql\":\"%s\"}", FAILING[i]);
+        r = go(app, "POST", "/_lyn/studio/api/db/query", b, NULL, STUDIO);
+        CHECK(r.status == 400, "a read that fails: 400 (%s): %s", FAILING[i], r.body);
+        done(&r);
+        CHECK(lyn_db_exec(app->db, "CREATE TABLE IF NOT EXISTS after_failed_read (n INTEGER)", NULL) >= 0 &&
+              lyn_db_exec(app->db, "INSERT INTO after_failed_read VALUES (1)", NULL) == 1, "and the app's connection still writes");
+    }
+    lyn_db_exec(app->db, "DROP TABLE after_failed_read", NULL);
     /* nested deeper than the parser takes, and bytes that aren't UTF-8: as if there were no body */
     LynBuf deep;
     lynbuf_init(&deep);
@@ -1124,17 +1151,20 @@ static void test_studio_db(LynApp *app) {
     r = go(app, "POST", "/_lyn/studio/api/db/query", "{\"sql\":\"SELECT 1; DELETE FROM teas\"}", NULL, STUDIO);
     CHECK(r.status == 403 && strstr(err_of(&r), "more than one statement"), "a read followed by a write isn't run as a read: %d %s", r.status, r.body);
     done(&r);
-    r = go(app, "POST", "/_lyn/studio/api/db/query", "{\"sql\":\"DELETE FROM teas\",\"allowWrite\":\"false\"}", NULL, STUDIO);
-    CHECK(r.status == 403, "allowWrite \"false\" is no");
-    done(&r);
-    r = go(app, "POST", "/_lyn/studio/api/db/query", "{\"sql\":\"DELETE FROM teas\",\"allowWrite\":0}", NULL, STUDIO);
-    CHECK(r.status == 403, "allowWrite 0 is no");
-    done(&r);
-    static const char *const NOT_YES[] = {"[true]", "{\"a\":1}", "1.5", "null", "\"\"", NULL};
+    static const char *const OFF[] = {"0", "false", "null", "\"\"", "\"0\"", NULL};
+    for (int i = 0; OFF[i]; i++) {
+        char b[200];
+        snprintf(b, sizeof(b), "{\"sql\":\"DELETE FROM teas\",\"allowWrite\":%s}", OFF[i]);
+        CHECK(status_of(app, "POST", "/_lyn/studio/api/db/query", b, NULL, STUDIO) == 403, "allowWrite %s is off: 403", OFF[i]);
+    }
+    /* only true (1, "1") turns writing on: "yes", 2, [1] are refused, never taken for yes (correction 23) */
+    static const char *const NOT_YES[] = {"[true]", "[1]", "{\"a\":1}", "1.5", "2", "-1", "\"yes\"", "\"true\"", "\"false\"", "\"on\"", NULL};
     for (int i = 0; NOT_YES[i]; i++) {
         char b[200];
         snprintf(b, sizeof(b), "{\"sql\":\"DELETE FROM teas\",\"allowWrite\":%s}", NOT_YES[i]);
-        CHECK(status_of(app, "POST", "/_lyn/studio/api/db/query", b, NULL, STUDIO) == 403, "allowWrite %s is no", NOT_YES[i]);
+        r = go(app, "POST", "/_lyn/studio/api/db/query", b, NULL, STUDIO);
+        CHECK(r.status == 422 && strcmp(err_of(&r), "\"allowWrite\" must be true or false") == 0, "allowWrite %s: 422 (%d %s)", NOT_YES[i], r.status, r.body);
+        done(&r);
     }
     LynVal *n = lyn_db_query_one(app->db, "SELECT COUNT(*) AS n FROM teas", NULL);
     CHECK(lyn_obj_get_int(n, "n", 0) == 2, "teas are all still there");
@@ -1285,7 +1315,9 @@ static void test_studio_queue(LynApp *app) {
     r = go(app, "POST", "/_lyn/studio/api/queue/retry", "{\"id\":999}", NULL, STUDIO);
     CHECK(r.status == 200 && lyn_obj_get_int(r.json, "retried", 1) == 0 && !lyn_obj_has(r.json, "jobId"), "retry a job that isn't there: 0");
     done(&r);
-    static const char *const NOID[] = {"{}", "{\"id\":0}", "{\"id\":-1}", "{\"id\":\"x\"}", "{\"all\":false}", "{\"all\":\"false\"}", "{\"all\":\"0\"}", "[]", NULL};
+    static const char *const NOID[] = {"{}", "{\"id\":0}", "{\"id\":-1}", "{\"id\":\"x\"}", "{\"all\":false}", "{\"all\":\"0\"}", "{\"all\":0}", "", NULL};
+    CHECK(status_of(app, "POST", "/_lyn/studio/api/queue/retry", "{\"all\":\"false\"}", NULL, STUDIO) == 422, "retry with all \"false\": 422");
+    CHECK(status_of(app, "POST", "/_lyn/studio/api/queue/forget", "{\"all\":2}", NULL, STUDIO) == 422, "forget with all 2: 422");
     for (int i = 0; NOID[i]; i++) {
         CHECK(status_of(app, "POST", "/_lyn/studio/api/queue/retry", NOID[i], NULL, STUDIO) == 400, "retry with %s: 400", NOID[i]);
         CHECK(status_of(app, "POST", "/_lyn/studio/api/queue/forget", NOID[i], NULL, STUDIO) == 400, "forget with %s: 400", NOID[i]);
@@ -1373,7 +1405,9 @@ static void test_studio_ui(LynApp *app) {
     char *src = slurp(TMP "/app/ui/components/Badge.lyncb");
     CHECK(src && strncmp(src, "*> @Namespace(\"App.Components\")\n", 32) == 0, "with the components namespace");
     free(src);
-    CHECK(status_of(app, "POST", "/_lyn/studio/api/ui/add", "{\"name\":\"Badge\",\"force\":[true]}", NULL, STUDIO) == 409, "force [true] isn't yes: 409");
+    CHECK(status_of(app, "POST", "/_lyn/studio/api/ui/add", "{\"name\":\"Badge\",\"force\":[true]}", NULL, STUDIO) == 422, "force [true] isn't yes: 422");
+    CHECK(status_of(app, "POST", "/_lyn/studio/api/ui/add", "{\"name\":\"Badge\",\"force\":false}", NULL, STUDIO) == 409, "force false: 409, it is there");
+    CHECK(status_of(app, "POST", "/_lyn/studio/api/ui/crud", "{\"model\":\"x\",\"virtual\":\"yes\"}", NULL, STUDIO) == 422, "ui/crud virtual \"yes\": 422");
     r = go(app, "POST", "/_lyn/studio/api/ui/add", "{\"name\":\"Badge\",\"force\":true}", NULL, STUDIO);
     CHECK(r.status == 200, "force: replaced");
     done(&r);
@@ -1933,7 +1967,16 @@ static void test_studio_remote(LynApp *app) {
     free(now);
     snprintf(g_badge_src, sizeof(g_badge_src), "%s", COMP_SRC);
     /* a commit given: that one, not the branch's */
-    r = go(app, "POST", "/_lyn/studio/api/ui/remote/install", "{\"repo\":\"t/reg\",\"file\":\"Badge2.lyncb\",\"commit\":\"" SHA2 "\",\"force\":\"true\"}", NULL, STUDIO);
+    /* a malformed commit id is refused, never replaced by the branch's newest code (correction 23) */
+    static const char *const BAD_COMMIT[] = {"\"abc\"", "\"" SHA2 "x\"", "\"g" SHA2 "\"", "5", "[\"" SHA2 "\"]", "true", "\"../" SHA2 "\"", NULL};
+    for (int i = 0; BAD_COMMIT[i]; i++) {
+        char b[300];
+        snprintf(b, sizeof(b), "{\"repo\":\"t/reg\",\"file\":\"Badge2.lyncb\",\"commit\":%s,\"force\":true}", BAD_COMMIT[i]);
+        r = go(app, "POST", "/_lyn/studio/api/ui/remote/install", b, NULL, STUDIO);
+        CHECK(r.status == 422 && strstr(err_of(&r), "\"commit\" must be a commit id"), "commit %s: 422: %s", BAD_COMMIT[i], r.body);
+        done(&r);
+    }
+    r = go(app, "POST", "/_lyn/studio/api/ui/remote/install", "{\"repo\":\"t/reg\",\"file\":\"Badge2.lyncb\",\"commit\":\"" SHA2 "\",\"force\":\"1\"}", NULL, STUDIO);
     CHECK(r.status == 200 && strcmp(lyn_obj_get_str(r.json, "commit", ""), SHA2) == 0, "a commit given: installed from it: %s", r.body);
     done(&r);
     r = go(app, "POST", "/_lyn/studio/api/ui/remote/install", "{\"repo\":\"t/reg\",\"file\":\"Chip.lyn-ui.json\"}", NULL, STUDIO);

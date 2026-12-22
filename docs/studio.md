@@ -110,3 +110,8 @@ Everything the page shows comes from `/_lyn/studio/api/...` as JSON: `overview`,
 `impersonation`, `db/tables`, `db/rows?table=teas`, `migrations`, `queue`, `cache`, `profiler`, `diagnostics`,
 `ui/catalog`, and the calls that change something. Every Lyn port answers the same API; the
 [Admin Console](admin.md) has its own.
+
+A call that changes something sends a JSON object, or nothing: broken JSON, a list or a text is `400 Send a JSON
+object`. A field that turns something on (`allowWrite`, `force`, `all`, `virtual`, `auth`) is `true` (also `1` and
+`"1"`); `false`, `0`, `"0"`, `""` and `null` are off, and anything else (`"yes"`, `2`, `[1]`) is `422`. A `commit` for
+`ui/remote/install` is a commit id (40 hexadecimal digits) or nothing: never the branch's newest code in its place.
