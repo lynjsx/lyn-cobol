@@ -13,6 +13,7 @@
 #include "lyn_eval.h"
 #include "lyn_html.h"
 #include "lyn_http.h"
+#include "lyn_lsp.h"
 #include "lyn_project.h"
 #include "lyn_runtime_files.h"
 
@@ -4247,6 +4248,170 @@ static void test_crud_layout(void) {
     rm_rf(TMP "/crudapp");
 }
 
+/* What the branch changed below Studio: typed arguments by name, the file cache's keys, the queue in memory, the LSP's app */
+static void test_beneath(void) {
+    printf("[31] Below Studio and the console: arguments by name, the file cache, the queue in memory, the editor's app\n");
+    rm_rf(TMP "/args");
+    put(TMP "/args/lyn.json", "{\"name\": \"Args\", \"database\": \":memory:\"}");
+    put(TMP "/args/.env", "APP_KEY=0123456789abcdef0123456789abcdef0123456789abcdef\n");
+    put(TMP "/args/ui/pages/Index.lyncb",
+        "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. Index.\n       DATA DIVISION.\n       WORKING-STORAGE SECTION.\n"
+        "       01 WS-A               PIC X(40)   VALUE \"1\" IS STATE.\n       01 WS-R               PIC X(200)  VALUE SPACES IS STATE.\n"
+        "       PROCEDURE DIVISION.\n"
+        "           RETURN ( <main><p>{WS-R}</p><button onClick={CALL \"TYPED\" USING WS-A WS-A WS-A WS-A GIVING WS-R}>t</button></main> ).\n"
+        "       END PROGRAM Index.\n");
+    put(TMP "/args/ui/Server.lyncb",
+        PROG("TYPED", "*> @Admin(group=\"Args\", type=\"form\", title=\"Typed\")\n*> @Public\n*> @Params(price: float, ok: bool, n: int, s: string)\n",
+             "       01 WS-V               PIC X(100)  VALUE SPACES.\n       01 WS-OUT             PIC X(600)  VALUE \"{}\".\n",
+             "           CALL \"LYN-RPC-ARG-STR\" USING 1 WS-V\n           CALL \"LYN-JSON-SET-TEXT\" USING WS-OUT \"price\" WS-V\n"
+             "           CALL \"LYN-RPC-ARG-STR\" USING 2 WS-V\n           CALL \"LYN-JSON-SET-TEXT\" USING WS-OUT \"ok\" WS-V\n"
+             "           CALL \"LYN-RPC-ARG-STR\" USING 3 WS-V\n           CALL \"LYN-JSON-SET-TEXT\" USING WS-OUT \"n\" WS-V\n"
+             "           CALL \"LYN-RPC-ARG-STR\" USING 4 WS-V\n           CALL \"LYN-JSON-SET-TEXT\" USING WS-OUT \"s\" WS-V\n"
+             "           CALL \"LYN-RPC-RETURN-JSON\" USING WS-OUT\n           GOBACK.\n"));
+    LynVal *errs = NULL;
+    LynApp *a = lyn_app_load(TMP "/args", &errs);
+    CHECK(a != NULL, "the app loads: %s", errs ? lyn_json_stringify(errs) : "");
+    lyn_free(errs);
+    if (a) {
+        R r = go(a, "GET", "/_lyn/admin/api/schema", NULL, NULL, ADMIN);
+        const LynVal *it = find_by(lyn_obj_get(r.json, "items"), "fn", "TYPED");
+        char id[120];
+        snprintf(id, sizeof(id), "%s", lyn_obj_get_str(it, "id", "rpc:TYPED"));
+        CHECK(r.status == 200 && it, "TYPED is in the console: %s", id);
+        done(&r);
+        /* {name: value}, as text from a form or as JSON: each @Params type takes what it can */
+        static const struct { const char *args, *want; } OK[] = {
+            {"{\"price\":\"2.5\",\"ok\":\"on\",\"n\":\" 7 \",\"s\":5}", "{\"price\":\"2.5\",\"ok\":\"true\",\"n\":\"7\",\"s\":\"5\"}"},
+            {"{\"price\":3,\"ok\":1,\"n\":4.0,\"s\":true}", "{\"price\":\"3\",\"ok\":\"true\",\"n\":\"4\",\"s\":\"true\"}"},
+            {"{\"price\":\"\",\"ok\":\"no\",\"n\":\"\",\"s\":1.5}", "{\"price\":\"0\",\"ok\":\"false\",\"n\":\"0\",\"s\":\"1.5\"}"},
+            {"{\"ok\":false,\"n\":0}", "{\"price\":\"0\",\"ok\":\"false\",\"n\":\"0\",\"s\":\"\"}"},
+            {"{\"price\":-0.25,\"ok\":\"1\",\"n\":\"-3\",\"s\":\"x\"}", "{\"price\":\"-0.25\",\"ok\":\"true\",\"n\":\"-3\",\"s\":\"x\"}"},
+        };
+        for (size_t i = 0; i < sizeof(OK) / sizeof(OK[0]); i++) {
+            char body[400];
+            snprintf(body, sizeof(body), "{\"id\":\"%s\",\"args\":%s}", id, OK[i].args);
+            r = go(a, "POST", "/_lyn/admin/api/invoke", body, NULL, ADMIN);
+            char *got = lyn_json_stringify(lyn_obj_get(r.json, "result"));
+            CHECK(r.status == 200 && strcmp(got, OK[i].want) == 0, "invoke %s: %s (%s)", OK[i].args, got, r.body);
+            free(got);
+            done(&r);
+            snprintf(body, sizeof(body), "{\"fn\":\"TYPED\",\"args\":%s}", OK[i].args);
+            r = go(a, "POST", "/_lyn/rpc", body, NULL, (const char *const[]){"X-Lyn-Rpc", "1", NULL});
+            got = lyn_json_stringify(lyn_obj_get(r.json, "result") ? lyn_obj_get(r.json, "result") : r.json);
+            CHECK(r.status == 200 && strstr(r.body, OK[i].want + 1), "/_lyn/rpc with {name: value} %s: %s", OK[i].args, r.body);
+            free(got);
+            done(&r);
+        }
+        static const char *const BAD[] = {"{\"price\":\"abc\"}", "{\"price\":\"1e999\"}", "{\"price\":\"nan\"}", "{\"price\":[1]}", "{\"ok\":[true]}",
+                                          "{\"ok\":2.5}", "{\"n\":\"7x\"}", "{\"n\":1.5}", "{\"n\":\"99999999999999999999\"}", "{\"s\":{}}", "{\"s\":[\"a\"]}", NULL};
+        for (int i = 0; BAD[i]; i++) {
+            char body[300];
+            snprintf(body, sizeof(body), "{\"id\":\"%s\",\"args\":%s}", id, BAD[i]);
+            r = go(a, "POST", "/_lyn/admin/api/invoke", body, NULL, ADMIN);
+            CHECK(r.status == 422 && strstr(err_of(&r), "has the wrong type"), "invoke %s: 422 (%d %s)", BAD[i], r.status, r.body);
+            done(&r);
+            snprintf(body, sizeof(body), "{\"fn\":\"TYPED\",\"args\":%s}", BAD[i]);
+            r = go(a, "POST", "/_lyn/rpc", body, NULL, (const char *const[]){"X-Lyn-Rpc", "1", NULL});
+            CHECK(r.status == 422 && strstr(r.body, "Type mismatch for parameter"), "/_lyn/rpc %s: 422 (%d %s)", BAD[i], r.status, r.body);
+            done(&r);
+        }
+        r = go(a, "POST", "/_lyn/rpc", "{\"fn\":\"NOT-THERE\",\"args\":{\"x\":1}}", NULL, (const char *const[]){"X-Lyn-Rpc", "1", NULL});
+        CHECK(r.status == 404 && strstr(r.body, "Unknown function"), "/_lyn/rpc {name: value} of an unknown function: 404 (%d)", r.status);
+        done(&r);
+        lyn_app_free(a);
+    }
+
+    /* the file cache: its keys and when they end; files of other kinds stay; an entry of before keys were kept shows its file */
+    char cdir[PATH_MAX];
+    snprintf(cdir, sizeof(cdir), "%s/args/fcache", TMP);
+    LynCache c;
+    lyn_cache_init_file(&c, cdir);
+    LynVal *v = lyn_str("never shown");
+    lyn_cache_set(&c, "report:1", v, 600);
+    lyn_cache_set(&c, "forever", v, 0);
+    lyn_free(v);
+    char hex[65], p[PATH_MAX + 80];
+    lyn_sha256_hex((const uint8_t *)"old", 3, hex);
+    snprintf(p, sizeof(p), "%s/%s.cache", cdir, hex);
+    put(p, "{\"v\": 1, \"exp\": 0}");
+    lyn_sha256_hex((const uint8_t *)"gone", 4, hex);
+    snprintf(p, sizeof(p), "%s/%s.cache", cdir, hex);
+    put(p, "{\"k\": \"gone\", \"v\": 1, \"exp\": 1}");
+    snprintf(p, sizeof(p), "%s/notes.txt", cdir);
+    put(p, "mine");
+    LynVal *ls = lyn_cache_list(&c, 10);
+    char *lj = lyn_json_stringify(ls);
+    const LynVal *rep = find_by(ls, "key", "report:1"), *fe = find_by(ls, "key", "forever");
+    CHECK(lyn_arr_len(ls) == 3 && rep && lyn_obj_get_int(rep, "expiresAt", 0) > (int64_t)time(NULL) && fe && lyn_obj_get(fe, "expiresAt")->type == LYN_NULL &&
+          strstr(lj, ".cache") && !strstr(lj, "never shown") && !strstr(lj, "gone") && strcmp(lyn_cache_store_name(&c), "file") == 0,
+          "the file cache lists keys (an old entry by its file), not values, not what ended: %s", lj);
+    free(lj);
+    lyn_free(ls);
+    ls = lyn_cache_list(&c, 1);
+    CHECK(lyn_arr_len(ls) == 1, "no more than asked for");
+    lyn_free(ls);
+    lyn_cache_flush(&c);
+    ls = lyn_cache_list(&c, 10);
+    snprintf(p, sizeof(p), "%s/notes.txt", cdir);
+    CHECK(lyn_arr_len(ls) == 0 && exists(p), "flushed: no entry left, other files stay");
+    lyn_free(ls);
+    lyn_cache_free(&c);
+
+    /* the queue in memory (no database): a job that failed for good runs again, or is removed */
+    LynQueue q;
+    lyn_queue_init(&q, NULL, NULL);
+    LynVal *payload = lyn_obj();
+    int64_t j1 = lyn_queue_push(&q, "mail", payload, 0, 0, NULL, NULL, 1), j2 = lyn_queue_push(&q, "mail", payload, 0, 0, NULL, NULL, 1);
+    lyn_free(payload);
+    for (int i = 0; i < 2; i++) {
+        LynVal *job = lyn_queue_pop(&q, 60);
+        CHECK(job && lyn_queue_fail(&q, lyn_obj_get_int(job, "id", 0), lyn_obj_get_str(job, "lease", ""), "boom"), "a job fails (%d)", i);
+        lyn_free(job);
+    }
+    LynVal *st = lyn_queue_stats(&q);
+    char *sj = lyn_json_stringify(st);
+    CHECK(strstr(sj, "\"dead\":2") || strstr(sj, "\"failed\":2"), "both failed for good: %s", sj);
+    free(sj);
+    lyn_free(st);
+    CHECK(lyn_queue_retry(&q, 999) == 0 && lyn_queue_retry(&q, j1) == 1 && lyn_queue_retry(&q, j1) == 0, "retry one: 1, again: 0");
+    LynVal *job = lyn_queue_pop(&q, 60);
+    CHECK(job && lyn_obj_get_int(job, "id", 0) == j1 && lyn_obj_get_int(job, "attempts", 0) == 1, "it runs again from attempt 1");
+    if (job) lyn_queue_complete(&q, j1, lyn_obj_get_str(job, "lease", ""), NULL);
+    lyn_free(job);
+    CHECK(lyn_queue_forget(&q, j1) == 0 && lyn_queue_forget(&q, 0) == 1, "forget: only what failed for good (%lld)", (long long)j2);
+    LynVal *left = lyn_queue_list(&q, 10);
+    CHECK(lyn_arr_len(left) == 1 && lyn_obj_get_int(lyn_arr_get(left, 0), "id", 0) == j1, "the done job stays, the failed one is gone");
+    lyn_free(left);
+    lyn_queue_retry(&q, 0);
+    lyn_queue_free(&q);
+
+    /* the editor (LSP): a file of an app is checked with the app's other files (lyn.json's "sources"), a file elsewhere alone */
+    rm_rf(TMP "/lspapp");
+    put(TMP "/lspapp/lyn.json", "{\"name\": \"Lsp\", \"sources\": [\"app\"], \"pages\": \"app/pages\", \"components\": \"app/parts\"}");
+    put(TMP "/lspapp/app/parts/Card.lyncb", CARD_SRC);
+    char rp[PATH_MAX];
+    if (!realpath(TMP "/lspapp", rp)) snprintf(rp, sizeof(rp), "%s/lspapp", TMP);
+    /* in the app, <Card /> is found and <Nope /> isn't; a file elsewhere is compiled alone, which leaves components to the app */
+    static const struct { const char *file, *tag; bool told; } LSP[] = {
+        {"app/pages/Index.lyncb", "Card", false}, {"app/pages/Index.lyncb", "Nope", true}, {"elsewhere/Index.lyncb", "Nope", false}};
+    for (int i = 0; i < 3; i++) {
+        char msg[2000];
+        snprintf(msg, sizeof(msg), "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file://%s/%s\",\"text\":\""
+                 "       IDENTIFICATION DIVISION.\\n       PROGRAM-ID. Index.\\n       PROCEDURE DIVISION.\\n           RETURN ( <main><%s /></main> ).\\n"
+                 "       END PROGRAM Index.\\n\"}}}", strncmp(LSP[i].file, "app/", 4) == 0 ? rp : TMP, LSP[i].file, LSP[i].tag);
+        LynVal *m = lyn_json_parse(msg, NULL, 0), *notif = NULL;
+        lyn_free(lyn_lsp_handle_message(m, &notif));
+        const LynVal *diags = lyn_obj_get(lyn_obj_get(notif, "params"), "diagnostics");
+        char *dj = lyn_json_stringify(diags);
+        CHECK(m && notif && (LSP[i].told ? strstr(dj, "no component Nope") != NULL : lyn_arr_len(diags) == 0), "LSP: %s with <%s />: %s", LSP[i].file, LSP[i].tag, dj);
+        free(dj);
+        lyn_free(notif);
+        lyn_free(m);
+    }
+    rm_rf(TMP "/lspapp");
+    rm_rf(TMP "/args");
+}
+
 /* The entry of a folder with exactly this name (also on a disk that ignores case) */
 static bool entry_named(const char *dir, const char *name) {
     DIR *d = opendir(dir);
@@ -4353,6 +4518,7 @@ int main(int argc, char **argv) {
     test_wrong_keys();
     test_crud_layout();
     test_lowercase_folders();
+    test_beneath();
     test_project_odds();
     LynApp *app = load_fixture(TMP "/app");
     test_shared_pages(app);
