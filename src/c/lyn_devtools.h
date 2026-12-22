@@ -68,6 +68,19 @@ LynFetcher lyn_remote_fetcher(void);
 /* lyncb studio:demo <dir>: the page / of a remote demo, printed by a process of its own; 0, or 3 when it doesn't compile */
 int lyn_studio_print_demo(const char *dir);
 
+/* What Studio's profiler keeps of a request, without its secrets (lyn_profiler.c). secrets is a list of the values
+ * hidden so far in this request, to hide them again where they come back (the path, SQL, the response). */
+bool    lyn_sensitive_key(const char *key);                         /* password, api_key, X-Auth-Token, user_ssn ... */
+void    lyn_secrets_remember(LynVal *secrets, const LynVal *value);
+void    lyn_secrets_collect(LynVal *secrets, const LynVal *v, const char *key, int depth); /* under sensitive keys */
+char   *lyn_secrets_forget(const LynVal *secrets, const char *text);
+char   *lyn_redact_text(const LynVal *secrets, const char *text);    /* text that isn't parsed: forms, URLs, cut JSON */
+LynVal *lyn_sanitize(const LynVal *v, int depth);                   /* sensitive keys hidden, long values cut */
+LynVal *lyn_profile_body(LynVal *secrets, const LynApp *app, const LynVal *req); /* server function arguments by name */
+LynVal *lyn_profile_preview(const LynVal *secrets, const char *body, size_t len, const char *ctype);
+LynVal *lyn_profile_headers(const LynVal *secrets, const LynVal *headers);
+LynVal *lyn_profile_query(const LynVal *secrets, const LynVal *query); /* {sql, bindings} */
+
 /* The table of the app's accounts: lyn.json's auth.table, else "users" when there is one; false when none */
 bool lyn_accounts_table(const LynApp *app, char out[97]);
 /* Up to limit accounts, without secrets; [] without a table */

@@ -275,6 +275,26 @@ try {
   await sql("UPDATE users SET role='member' WHERE id=1");
   check(isLogin(await admin('/_lyn/admin', { Cookie: annIn })), 'S3: a demoted administrator is out of the console at once');
   await sql("UPDATE users SET role='admin' WHERE id=1");
+
+  // The profiler, through the real server: forms and multipart as the server reads them, text cut off, arguments by position
+  same((await ask(s, '/_lyn/studio/api/profiler/clear', { method: 'POST', headers: { 'X-Lyn-Studio': '1' } })).status, 200, 'S9: profiler/clear');
+  const form = 'email=a%40b.example&password=form-secret-1&confirm=form-secret-1';
+  await ask(s, '/api/open', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'Content-Length': form.length }, body: form });
+  const multipart = '--XyZ\r\nContent-Disposition: form-data; name="api_key"\r\n\r\nmulti-secret-2\r\n--XyZ\r\nContent-Disposition: form-data; name="note"\r\n\r\nplain-note\r\n--XyZ--\r\n';
+  await ask(s, '/api/open', { method: 'POST', headers: { 'Content-Type': 'multipart/form-data; boundary=XyZ', 'Content-Length': multipart.length }, body: multipart });
+  await ask(s, '/api/open', { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: '{"user":"ann","password":"text-secret-3' });
+  await rpc(s, 'no-such-function', ['rpc-secret-4', 5]);
+  await ask(s, '/api/open?token=query-secret-5&q=visible-query', { headers: { Referer: `http://127.0.0.1:${PORT}/from?access_token=ref-secret-6`, 'X-Api-Key': 'hdr-secret-7' } });
+  const prof = await ask(s, '/_lyn/studio/api/profiler');
+  check(prof.status === 200 && prof.json?.entries?.length === 5, 'S9: the profiler kept the 5 requests', prof.text.slice(0, 300));
+  for (const secret of ['form-secret-1', 'multi-secret-2', 'text-secret-3', 'rpc-secret-4', 'query-secret-5', 'ref-secret-6', 'hdr-secret-7'])
+    check(!prof.text.includes(secret), `S9: ${secret} is nowhere in what Studio shows`);
+  check(['a@b.example', 'plain-note', 'visible-query'].every(t => prof.text.includes(t)), 'S9: what is not secret is there');
+  const bodies = (prof.json?.entries || []).map(e => e.params?.body);
+  same(bodies[4], { email: 'a@b.example', password: '••••••••', confirm: '••••••••' }, 'S9: a form: its fields, a repeated secret too');
+  same(bodies[3], { api_key: '••••••••', note: 'plain-note' }, 'S9: multipart: its fields');
+  same(bodies[2], '{"user":"ann","password":••••••••', 'S9: JSON cut off: text without the secret');
+  same(bodies[1], { fn: 'no-such-function', args: ['••••••••', 5] }, 'S9: a function that is not there: its text arguments hidden');
 } finally { await s.stop(); }
 
 // ---- production ----

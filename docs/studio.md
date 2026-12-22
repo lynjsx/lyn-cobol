@@ -30,6 +30,12 @@ page sends.
   For scripts, `/_lyn/studio/api/db?table=users` still gives the tables and the first 100 rows of one, the same way.
 - **SQL**: one statement that only reads runs read-only, and shows its first 200 rows. Anything else runs only with
   **Allow write queries** ticked.
+- **Profiler**: what is secret shows as `••••••••`: values under names such as `password`, `token`, `api_key`,
+  `secret`, `ssn` or `pin`; the arguments of a function whose `@Params` name is one of those (the browser sends them
+  by position), and every text argument of a function that isn't there; these values again wherever they come back
+  (the path of `/reset/{token}`, the address, SQL, an error, the answer); values for such a column (`password = ?`,
+  an `INSERT`'s columns); password hashes and tokens (`eyJ…`). A body that isn't JSON or a form is text, cut at
+  4 KB, and the answer's preview at 512 bytes, with the values of those names taken out.
 - **Migrations**: the `.sql` files of `database/migrations` (lyn.json's `migrations`), in file-name order. **Run** does
   those not done yet, as one batch; **Rollback** undoes the last batch with the part of each file after a line
   `-- down`.
