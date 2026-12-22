@@ -48,6 +48,12 @@ DROP TABLE suppliers;
 - **Online**: components of a GitHub repository, `lynjsx/cobol-components` unless you name another, with their demo
   and docs. An install reads every file at one commit and writes it down in `lyn-ui.lock.json` with the file's
   hashes: commit that file. Installing again at that commit must give the same file, or nothing is written.
+  A demo is someone else's code: for a repository other than `lynjsx/cobol-components` the page asks before it runs
+  one. It is compiled and drawn by a process of its own (`lyncb studio:demo`, which only Studio starts), never by the
+  server: in a folder of its own as its home and working folder, with only what cobc and the C compiler need of the
+  environment (no `.env`, no keys or tokens), 90 seconds to compile and 10 to run, 4 MB of output. Then it and what it
+  started are stopped. One run of a demo at a time. The page shows it in `<iframe sandbox="allow-scripts">`, where it
+  reaches neither Studio nor the app. That is a layer, not a container: the process runs as you.
 - **CRUD**: a page in `ui/pages` that lists a table (25 rows a page, or a scrolling list), adds a row and deletes
   one, with `*> @Auth` if you tick it. For a table that isn't there yet, give its fields (`name:string, price:float`):
   a migration that makes it is written too, for **Run**.

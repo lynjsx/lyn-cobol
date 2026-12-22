@@ -2,6 +2,8 @@
  * Explorer of components on GitHub (remote, preview, demo, install). Studio's guards have run before any of this
  * (lyn_studio.c). Files are only written below the project's components and pages folders. */
 #define _POSIX_C_SOURCE 200809L
+#define _DARWIN_C_SOURCE /* flock */
+#define _DEFAULT_SOURCE
 #include "lyn_http.h"
 #include "lyn_cobol_abi.h"
 #include "lyn_compiler.h"
@@ -11,18 +13,27 @@
 #include "lyn_runtime_files.h"
 
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <limits.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
+
+extern char **environ;
 
 #define REMOTE_MAX_BYTES (5 * 1024 * 1024)
 #define REMOTE_CACHE_TTL 300
@@ -1228,8 +1239,231 @@ static void api_remote_install(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp
     free(file);
 }
 
-/* The component and its demo page, compiled as an app of their own (in .lyn-cache/studio-demos/) and drawn; the
- * page runs in Studio's frame. Their namespaces are made unique, so no program of theirs meets one of the app's. */
+/* ---- A demo runs in a process of its own: when it crashes or never ends, the app goes on, and it gets neither the
+ * app's memory, its database, nor what is set in its environment (.env, keys, tokens). It is a layer, not a container:
+ * the process runs as the same user. So Studio's page asks before it runs another repository's code, and shows the
+ * answer in <iframe sandbox="allow-scripts">: it reaches neither Studio nor the app. ---- */
+
+enum { DEMO_BROKEN = 3, DEMO_SLOW = 200, DEMO_ENDED = 201, DEMO_LARGE = 202, DEMO_BUSY = 203 };
+/* cobc and the C compiler may take a while; the demo itself has DEMO_RUNS seconds once it is compiled */
+enum { DEMO_SECONDS = 90, DEMO_RUNS = 10, DEMO_MAX = 4 * 1024 * 1024, DEMO_KEPT = 24 * 3600 };
+#define DEMO_MAX_FILE (64L * 1024 * 1024)
+
+/* Removes a folder and what is in it (links themselves, not what they point to); true when it isn't there afterwards */
+static bool delete_tree(const char *path) {
+    struct stat st;
+    if (lstat(path, &st) != 0) return errno == ENOENT;
+    if (!S_ISDIR(st.st_mode)) return unlink(path) == 0;
+    DIR *d = opendir(path);
+    if (d) {
+        struct dirent *de;
+        while ((de = readdir(d))) {
+            if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+            char p[PATH_MAX];
+            if ((size_t)snprintf(p, sizeof(p), "%s/%s", path, de->d_name) < sizeof(p)) delete_tree(p);
+        }
+        closedir(d);
+    }
+    return rmdir(path) == 0;
+}
+
+/* lyncb studio:demo <dir>: prints the page / of the demo app in dir. Only Studio starts it. */
+int lyn_studio_print_demo(const char *dir) {
+    LynVal *errors = NULL;
+    struct rlimit none = {0, 0}, file = {DEMO_MAX_FILE, DEMO_MAX_FILE};
+    setrlimit(RLIMIT_CORE, &none);
+    setrlimit(RLIMIT_FSIZE, &file); /* it doesn't fill the disk with one file */
+#if defined(__linux__)
+    struct rlimit memory = {4UL * 1024 * 1024 * 1024, 4UL * 1024 * 1024 * 1024};
+    setrlimit(RLIMIT_AS, &memory);
+#endif
+    fflush(stdout);
+    int page = dup(STDOUT_FILENO); /* what the demo displays doesn't get into its page */
+    dup2(STDERR_FILENO, STDOUT_FILENO);
+    LynApp *d = lyn_app_load(dir, &errors);
+    if (!d) {
+        for (size_t i = 0; i < lyn_arr_len(errors); i++) fprintf(stderr, "%s\n", lyn_obj_get_str(lyn_arr_get(errors, i), "message", ""));
+        lyn_free(errors);
+        return DEMO_BROKEN;
+    }
+    lyn_free(errors);
+    alarm(DEMO_RUNS);
+    const char *index = NULL;
+    for (size_t i = 0; i < lyn_arr_len(d->routes) && !index; i++)
+        if (strcmp(lyn_obj_get_str(lyn_arr_get(d->routes, i), "path", ""), "/") == 0) index = lyn_obj_get_str(lyn_arr_get(d->routes, i), "component", NULL);
+    LynVal *req = lyn_obj();
+    lyn_obj_set_str(req, "method", "GET");
+    lyn_obj_set_str(req, "path", "/");
+    lyn_obj_set(req, "query", lyn_obj());
+    lyn_obj_set(req, "headers", lyn_obj());
+    LynReqCtx drc;
+    lyn_req_init(&drc, d, req);
+    drc.dev = false; /* no reloading in the frame: Studio draws it again */
+    char *body = index ? lyn_render_page(&drc, index, NULL, "") : lyn_strdup("<p>The demo has no page.</p>");
+    char *doc = lyn_render_document(&drc, body);
+    bool ok = true;
+    for (size_t at = 0, n = strlen(doc); ok && at < n;) {
+        ssize_t w = write(page, doc + at, n - at);
+        if (w > 0) at += (size_t)w;
+        else ok = w < 0 && errno == EINTR;
+    }
+    free(body);
+    free(doc);
+    lyn_req_free(&drc);
+    lyn_free(req);
+    lyn_app_free(d);
+    return ok ? 0 : 1;
+}
+
+/* This program: lyncb, or a test program that knows studio:demo too */
+static bool own_path(char *out, size_t cap) {
+#if defined(__APPLE__)
+    uint32_t room = (uint32_t)cap;
+    return _NSGetExecutablePath(out, &room) == 0;
+#else
+    return (size_t)snprintf(out, cap, "/proc/self/exe") < cap && access(out, X_OK) == 0;
+#endif
+}
+
+/* What the process gets of this one's environment: what cobc and the C compiler need, nothing of the app's */
+static bool demo_may_have(const char *entry) {
+    static const char *const GIVE[] = {"PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "COBC", "CC", "SDKROOT", "DEVELOPER_DIR", "LD_LIBRARY_PATH",
+                                       "DYLD_LIBRARY_PATH", "LIBRARY_PATH", "CPATH", "C_INCLUDE_PATH", NULL};
+    const char *eq = strchr(entry, '=');
+    if (!eq) return false;
+    size_t n = (size_t)(eq - entry);
+    if (n > 4 && strncmp(entry, "COB_", 4) == 0) return true; /* GnuCOBOL's own: COB_CONFIG_DIR, COB_COPY_DIR, COB_CFLAGS... */
+    for (int i = 0; GIVE[i]; i++)
+        if (strlen(GIVE[i]) == n && strncmp(entry, GIVE[i], n) == 0) return true;
+    return false;
+}
+
+/* 0 and the page in out, or why not: DEMO_*, or how the program ended; what it said is in says */
+static int run_apart(const char *dir, LynBuf *out, LynBuf *says) {
+    char self[PATH_MAX], tmp[PATH_MAX];
+    int o[2], e[2];
+    if (!own_path(self, sizeof(self))) { lynbuf_puts(says, "lyncb doesn't find itself\n"); return DEMO_ENDED; }
+    /* a home, a temporary folder and a working folder of its own: ~/.ssh, ~/.netrc and the app's files aren't where it looks */
+    if ((size_t)snprintf(tmp, sizeof(tmp), "%s/tmp", dir) >= sizeof(tmp) || !delete_tree(tmp) || !lyn_mkdir_p(tmp)) return DEMO_ENDED;
+    if (pipe(o) != 0) return DEMO_ENDED;
+    if (pipe(e) != 0) { close(o[0]); close(o[1]); return DEMO_ENDED; }
+    size_t n = 0, cap = 8;
+    for (char **v = environ; v && *v; v++) cap++;
+    char **envp = (char **)calloc(cap, sizeof(char *));
+    for (char **v = environ; v && *v && n + 3 < cap; v++)
+        if (demo_may_have(*v)) envp[n++] = lyn_strdup(*v);
+    for (int i = 0; i < 2; i++) {
+        size_t room = strlen(tmp) + 8;
+        envp[n] = (char *)malloc(room);
+        snprintf(envp[n++], room, "%s=%s", i ? "TMPDIR" : "HOME", tmp);
+    }
+    envp[n] = NULL;
+    char *const argv[] = {"lyncb", "studio:demo", (char *)dir, NULL};
+    long fds_max = sysconf(_SC_OPEN_MAX);
+    if (fds_max < 256 || fds_max > 65536) fds_max = 65536;
+    fflush(NULL);
+    pid_t pid = fork();
+    if (pid == 0) {
+        setpgid(0, 0); /* it and what it starts are stopped together */
+        dup2(o[1], STDOUT_FILENO);
+        dup2(e[1], STDERR_FILENO);
+        int null = open("/dev/null", O_RDONLY);
+        if (null >= 0) dup2(null, STDIN_FILENO);
+        for (int fd = 3; fd < (int)fds_max; fd++) close(fd); /* the app's connections and its database */
+        if (chdir(tmp) != 0) _exit(DEMO_ENDED);
+        execve(self, argv, envp);
+        _exit(127);
+    }
+    close(o[1]);
+    close(e[1]);
+    while (n) free(envp[--n]);
+    free(envp);
+    struct pollfd fds[2] = {{.fd = o[0], .events = POLLIN}, {.fd = e[0], .events = POLLIN}};
+    LynBuf *into[2] = {out, says};
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    time_t until = now.tv_sec + DEMO_SECONDS;
+    bool stop = pid < 0, large = false, ended = false;
+    int st = 0, quiet = 0;
+    /* until both pipes close, or it has ended and what it wrote is read (a program it left behind may keep them open) */
+    while (!stop && (fds[0].fd >= 0 || fds[1].fd >= 0) && quiet < 2) {
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        if (now.tv_sec >= until) { stop = true; break; }
+        if (!ended && waitpid(pid, &st, WNOHANG) == pid) ended = true;
+        int ready = poll(fds, 2, ended ? 0 : 200);
+        if (ready < 0 && errno != EINTR) break;
+        if (ended && ready == 0) quiet++;
+        for (int i = 0; i < 2; i++) {
+            if (fds[i].fd < 0 || !fds[i].revents) continue;
+            char buf[8192];
+            ssize_t got = read(fds[i].fd, buf, sizeof(buf));
+            if (got > 0) {
+                if (into[i]->len + (size_t)got <= DEMO_MAX) lynbuf_append(into[i], buf, (size_t)got);
+                else stop = large = true;
+            } else if (got == 0 || errno != EINTR) fds[i].fd = -1;
+        }
+    }
+    close(o[0]);
+    close(e[0]);
+    if (pid < 0) return DEMO_ENDED;
+    kill(-pid, SIGKILL); /* it, and whatever it started and left behind */
+    if (!ended) while (waitpid(pid, &st, 0) < 0 && errno == EINTR) { }
+    delete_tree(tmp);
+    if (stop) return large ? DEMO_LARGE : DEMO_SLOW;
+    return WIFEXITED(st) ? WEXITSTATUS(st) : WIFSIGNALED(st) && WTERMSIG(st) == SIGALRM ? DEMO_SLOW : DEMO_ENDED;
+}
+
+/* Deletes the demos nobody has looked at for a day: one is made again when it is opened */
+static void clean_demos(const char *all, const char *but) {
+    DIR *d = opendir(all);
+    if (!d) return;
+    struct dirent *de;
+    while ((de = readdir(d))) {
+        char p[PATH_MAX];
+        struct stat st;
+        if (strncmp(de->d_name, "StudioDemo", 10) != 0 || strncmp(de->d_name, but, strlen(but)) == 0) continue;
+        if ((size_t)snprintf(p, sizeof(p), "%s/%s", all, de->d_name) < sizeof(p) && lstat(p, &st) == 0 && time(NULL) - st.st_mtime > DEMO_KEPT) {
+            if (S_ISDIR(st.st_mode)) delete_tree(p);
+            else unlink(p);
+        }
+    }
+    closedir(d);
+}
+
+/* One run of a demo at a time (also between this server's threads): the next waits for it, then finds it compiled */
+static int demo_lock(const char *path) {
+    int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (fd < 0) return -1;
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    time_t until = now.tv_sec + DEMO_SECONDS;
+    while (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        if (now.tv_sec >= until) { close(fd); return -2; }
+        struct timespec t = {0, 100000000L};
+        nanosleep(&t, NULL);
+    }
+    futimens(fd, NULL); /* clean_demos keeps it while it is in use */
+    return fd;
+}
+
+/* What the browser is told about everything ui/remote/demo answers, errors too: another's code runs in an origin of its
+ * own, where it reaches neither Studio nor the app, also when its address is opened outside of Studio's frame. */
+static void demo_headers(LynHttpResponse *resp) {
+    lyn_obj_set_str(resp->headers, "Content-Security-Policy", "sandbox allow-scripts; frame-ancestors 'self'; form-action 'none'; base-uri 'none'");
+    lyn_obj_set_str(resp->headers, "X-Frame-Options", "SAMEORIGIN");
+    lyn_obj_set_str(resp->headers, "Referrer-Policy", "no-referrer");
+    lyn_obj_set_str(resp->headers, "X-Content-Type-Options", "nosniff");
+    lyn_obj_set_str(resp->headers, "Cache-Control", "no-store");
+}
+
+static void demo_text(LynHttpResponse *resp, int status, const char *text, size_t len) {
+    lyn_http_resp_set_body(resp, status, "text/plain; charset=utf-8", text, len);
+    demo_headers(resp);
+}
+
+/* The component and its demo page, compiled as an app of their own (in .lyn-cache/studio-demos/) and drawn by a
+ * process of its own (run_apart). Their namespaces are made unique, so no program of theirs meets one of the app's. */
 static void api_demo(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
     const LynVal *q = lyn_obj_get(rc->req, "query");
     char repo[256], branch[256], err[600] = "";
@@ -1239,22 +1473,30 @@ static void api_demo(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
     if (!*file || !*demo) text_err = "Both file and demo parameters are required";
     else if (!valid_repo(repo) || !valid_branch(branch)) text_err = "Invalid repository or branch";
     if (text_err) {
-        lyn_http_resp_set_body(resp, 400, "text/plain; charset=utf-8", text_err, strlen(text_err));
+        demo_text(resp, 400, text_err, strlen(text_err));
         free(file); free(demo);
         return;
     }
     LynVal *cp = remote_preview(file, repo, branch, err, sizeof(err));
-    LynVal *dp = cp ? remote_preview(demo, repo, branch, err, sizeof(err)) : NULL;
+    /* the demo from the commit the component is from */
+    const char *commit = cp ? lyn_obj_get_str(cp, "commit", "") : "";
+    LynVal *dp = cp ? remote_preview(demo, repo, is_sha(commit) ? commit : branch, err, sizeof(err)) : NULL;
     if (!cp || !dp) {
-        lyn_http_resp_set_body(resp, 502, "text/plain; charset=utf-8", err, strlen(err));
+        demo_text(resp, 500, err, strlen(err));
         lyn_free(cp); lyn_free(dp); free(file); free(demo);
         return;
     }
-    char key[1200], hex[65], ns[64], dir[PATH_MAX], p[PATH_MAX];
+    char key[1200], hex[65], ns[64], all[PATH_MAX], dir[PATH_MAX], p[PATH_MAX];
     snprintf(key, sizeof(key), "%s@%s:%s:%s:%s:%s", repo, branch, file, demo, lyn_obj_get_str(cp, "sha256", ""), lyn_obj_get_str(dp, "sha256", ""));
     lyn_sha256_hex((const uint8_t *)key, strlen(key), hex);
     snprintf(ns, sizeof(ns), "StudioDemo%.12s", hex);
-    snprintf(dir, sizeof(dir), "%s/studio-demos/%s", app->paths->cache, ns);
+    snprintf(all, sizeof(all), "%s/studio-demos", app->paths->cache);
+    bool ok = lyn_mkdir_p(all);
+    char *real = ok ? realpath(all, NULL) : NULL; /* the process works in a folder of its own */
+    if (real) snprintf(all, sizeof(all), "%s", real);
+    free(real);
+    clean_demos(all, ns);
+    snprintf(dir, sizeof(dir), "%s/%s", all, ns);
     char comp_ns[96], page_ns[96];
     snprintf(comp_ns, sizeof(comp_ns), "%s.Components", ns);
     snprintf(page_ns, sizeof(page_ns), "%s.Pages", ns);
@@ -1273,9 +1515,26 @@ static void api_demo(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
         line += len;
     }
     free(page_raw);
+    lyn_free(cp);
+    lyn_free(dp);
+    free(demo);
     char stem[128];
     stem_of(file, stem, sizeof(stem));
-    bool ok = safe_name(stem);
+    free(file);
+    ok = ok && safe_name(stem);
+    /* one run of this demo at a time; others are drawn meanwhile, and the app answers */
+    snprintf(p, sizeof(p), "%s.lock", dir);
+    lyn_cobol_unlock();
+    int lock = ok ? demo_lock(p) : -1;
+    if (lock == -2) {
+        lyn_cobol_lock();
+        free(comp_src);
+        lynbuf_free(&page_src);
+        const char *m = "This demo is still running. Try again in a moment.";
+        demo_text(resp, 500, m, strlen(m));
+        return;
+    }
+    ok = ok && lock >= 0;
     snprintf(p, sizeof(p), "%s/ui/components", dir);
     ok = ok && lyn_mkdir_p(p);
     snprintf(p, sizeof(p), "%s/ui/components/%s.lyncb", dir, stem);
@@ -1295,55 +1554,38 @@ static void api_demo(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
     }
     free(comp_src);
     lynbuf_free(&page_src);
-    lyn_free(cp);
-    lyn_free(dp);
-    free(file);
-    free(demo);
-    if (!ok) { const char *m = "The demo can't be written to .lyn-cache"; lyn_http_resp_set_body(resp, 500, "text/plain; charset=utf-8", m, strlen(m)); return; }
-    /* cobc compiles it; meanwhile the app answers others (an @Init of the demo takes the lock itself) */
-    LynVal *errors = NULL;
-    lyn_cobol_unlock();
-    LynApp *d = lyn_app_load(dir, &errors);
+    LynBuf doc, says;
+    lynbuf_init(&doc);
+    lynbuf_init(&says);
+    int code = ok ? run_apart(dir, &doc, &says) : -1;
+    if (code == 0 && !doc.len) code = DEMO_ENDED; /* STOP RUN, or an end of its own before the page */
+    if (lock >= 0) close(lock); /* and so unlocked */
     lyn_cobol_lock();
-    if (!d) {
+    if (code != 0) {
+        const char *why = code < 0 ? "The demo can't be written to .lyn-cache\n" : code == DEMO_BROKEN ? "The demo doesn't compile:\n"
+                        : code == DEMO_SLOW ? "The demo took too long: it was stopped.\n" : code == DEMO_LARGE ? "The demo printed more than 4 MB: it was stopped.\n"
+                        : "The demo ended before its page was done.\n";
         LynBuf m;
         lynbuf_init(&m);
-        lynbuf_puts(&m, "The demo doesn't compile:\n");
-        for (size_t i = 0; i < lyn_arr_len(errors); i++) lynbuf_appendf(&m, "%s\n", lyn_obj_get_str(lyn_arr_get(errors, i), "message", ""));
-        lyn_http_resp_set_body(resp, 422, "text/plain; charset=utf-8", m.data, m.len);
-        lynbuf_free(&m);
-        lyn_free(errors);
+        lynbuf_puts(&m, why);
+        lynbuf_append(&m, says.data ? says.data : "", says.len < 8000 ? says.len : 8000);
+        demo_text(resp, 500, m.data, m.len);
+        lynbuf_free(&m); lynbuf_free(&doc); lynbuf_free(&says);
         return;
     }
-    lyn_free(errors);
-    const char *index = NULL;
-    for (size_t i = 0; i < lyn_arr_len(d->routes) && !index; i++)
-        if (strcmp(lyn_obj_get_str(lyn_arr_get(d->routes, i), "path", ""), "/") == 0) index = lyn_obj_get_str(lyn_arr_get(d->routes, i), "component", NULL);
-    LynVal *req = lyn_obj();
-    lyn_obj_set_str(req, "method", "GET");
-    lyn_obj_set_str(req, "path", "/");
-    lyn_obj_set(req, "query", lyn_obj());
-    lyn_obj_set(req, "headers", lyn_obj());
-    LynReqCtx drc;
-    lyn_req_init(&drc, d, req);
-    char *body = index ? lyn_render_page(&drc, index, NULL, "") : lyn_strdup("<p>The demo has no page.</p>");
-    char *doc = lyn_render_document(&drc, body);
-    free(body);
-    lyn_req_free(&drc);
-    lyn_free(req);
-    lyn_app_free(d);
     /* some room inside the frame */
-    const char *at = strstr(doc, "<body>");
+    const char *page = doc.data ? doc.data : "", *at = strstr(page, "<body>");
     LynBuf out;
     lynbuf_init(&out);
     if (at) {
-        lynbuf_append(&out, doc, (size_t)(at - doc));
+        lynbuf_append(&out, page, (size_t)(at - page));
         lynbuf_puts(&out, "<body style=\"margin:0;padding:16px;background:#f8fafc;font-family:ui-sans-serif,system-ui,sans-serif\">");
         lynbuf_puts(&out, at + 6);
-    } else lynbuf_puts(&out, doc);
-    free(doc);
-    lyn_obj_set_str(resp->headers, "X-Frame-Options", "SAMEORIGIN");
+    } else lynbuf_puts(&out, page);
+    lynbuf_free(&doc);
+    lynbuf_free(&says);
     lyn_http_resp_set_body(resp, 200, "text/html; charset=utf-8", out.data, out.len);
+    demo_headers(resp);
     lynbuf_free(&out);
 }
 

@@ -75,8 +75,8 @@ development) are for the developer at this computer. A request is from this comp
 - `X-Forwarded-Host`, when it is sent, is `localhost`, a `*.localhost` name, a loopback address or the Host itself.
 
 The quick sign-in also needs the Host to be `localhost`, a `*.localhost` name or a loopback address: a name of
-`LYN_ADMIN_HOSTS` doesn't do. Its session works from this computer only, and ends when a password, a token or an
-ability is set. A tunnel (ngrok, cloudflared) connects from `127.0.0.1` for anyone, but names the visitor in one of
+`LYN_ADMIN_HOSTS` doesn't do: the sign-in page then says to open it at `localhost`. Its session works from this
+computer only, and ends when a password, a token or an ability is set, or when the account's password or role changes. A tunnel (ngrok, cloudflared) connects from `127.0.0.1` for anyone, but names the visitor in one of
 these headers, so it gets 403.
 
 What passes on no header can't be told from a browser here: a raw TCP forward (`ssh -R`, `ngrok tcp`, `socat`), and

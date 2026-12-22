@@ -5,6 +5,7 @@
 #include "lyn_lsp.h"
 #include "lyn_serve.h"
 #include "lyn_http.h"
+#include "lyn_devtools.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -213,6 +214,9 @@ int32_t lyn_c_cli_main(int32_t *argc_ptr, char *cmdline, int32_t *cmdlen_ptr) {
         }
     } else if (strcmp(cmd, "serve") == 0) {
         rc = serve(nargs, argv);
+    } else if (strcmp(cmd, "studio:demo") == 0) { /* Studio's own: a remote demo, apart from the dev server */
+        if (nargs < 2) { fprintf(stderr, "Usage: lyncb studio:demo <dir> (Studio starts it)\n"); rc = 1; }
+        else rc = lyn_studio_print_demo(argv[1]);
     } else if (strcmp(cmd, "ui:list") == 0) {
         LynVal *cat = lyn_uikit_catalog();
         for (size_t i = 0; i < lyn_arr_len(cat); i++) {

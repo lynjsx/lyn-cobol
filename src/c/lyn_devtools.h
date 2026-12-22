@@ -65,6 +65,8 @@ void lyn_studio_ui(LynApp *app, LynReqCtx *rc, const char *action, LynHttpRespon
 typedef int (*LynFetcher)(const char *url, LynBuf *out);
 void lyn_remote_set_fetcher(LynFetcher f);   /* NULL: curl again */
 LynFetcher lyn_remote_fetcher(void);
+/* lyncb studio:demo <dir>: the page / of a remote demo, printed by a process of its own; 0, or 3 when it doesn't compile */
+int lyn_studio_print_demo(const char *dir);
 
 /* The table of the app's accounts: lyn.json's auth.table, else "users" when there is one; false when none */
 bool lyn_accounts_table(const LynApp *app, char out[97]);

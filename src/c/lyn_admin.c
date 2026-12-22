@@ -26,7 +26,7 @@
 #define PREFIX "/_lyn/admin"
 #define SESSION_KEY "_lyn_admin_auth"
 #define MARK_KEY "_lyn_admin_auth_mark"
-#define QUICK_MARK "quick"
+#define QUICK_MARK "quick:" /* and the account's own mark: a new password or role ends the session */
 #define RBAC_ABILITY "admin.rbac"
 #define ACCOUNT_ATTEMPTS 20
 #define ACCOUNT_WINDOW 300
@@ -262,27 +262,24 @@ static char *current_mark(const LynApp *app, const LynVal *user, const char *mar
     return lyn_strdup(hex);
 }
 
-/* A session of the quick sign-in: its account must still be there, and still an administrator's */
-static bool account_row_exists(const LynApp *app, const LynVal *u) {
-    LynVal *row = account_row(app, lyn_obj_get(u, "id"));
-    bool ok = row && is_admin_role(lyn_obj_get_str(row, "role", ""));
-    lyn_free(row);
-    return ok;
-}
-
 static bool dev_login_allowed(const LynApp *app, LynReqCtx *rc);
 
 /* The console's own signed-in user, or NULL (and the session forgets it when its mark no longer holds).
- * Every sign-in leaves a mark: which password it was made with (see current_mark), or QUICK_MARK for the quick
- * sign-in, which holds only while this request could sign in that way too (from this computer, with no password set).
+ * Every sign-in leaves a mark: which password it was made with (see current_mark), or QUICK_MARK and the account's own
+ * for the quick sign-in, which holds only while this request could sign in that way too (from this computer, with no
+ * password set) and the account is as it was (still an administrator's, the same password).
  * A session without a mark is one from before marks, when the quick sign-in also worked through a tunnel: it ends. */
 static const LynVal *admin_session_user(const LynApp *app, LynReqCtx *rc) {
     const LynVal *u = lyn_session_get(&rc->session, SESSION_KEY);
     if (!u || u->type != LYN_OBJ) return NULL;
     const LynVal *mark = lyn_session_get(&rc->session, MARK_KEY);
     bool valid = false;
-    if (mark && mark->type == LYN_STR && strcmp(mark->u.s.ptr, QUICK_MARK) == 0) valid = dev_login_allowed(app, rc) && account_row_exists(app, u);
-    else if (mark && mark->type == LYN_STR) {
+    size_t ql = strlen(QUICK_MARK);
+    if (mark && mark->type == LYN_STR && strncmp(mark->u.s.ptr, QUICK_MARK, ql) == 0) {
+        char *now = dev_login_allowed(app, rc) ? current_mark(app, u, NULL) : NULL;
+        valid = now && lyn_ct_equal(now, strlen(now), mark->u.s.ptr + ql, mark->u.s.len - ql);
+        free(now);
+    } else if (mark && mark->type == LYN_STR) {
         char *now = current_mark(app, u, mark->u.s.ptr);
         valid = now && lyn_ct_equal(now, strlen(now), mark->u.s.ptr, mark->u.s.len);
         free(now);
@@ -382,6 +379,10 @@ static void login_page(const LynApp *app, LynReqCtx *rc, LynHttpResponse *resp, 
     /* Studio is only there in development */
     lyn_obj_set(login, "studioUrl", lyn_env_is_prod(&app->env) ? lyn_null() : lyn_str("/_lyn/studio"));
     lyn_obj_set(login, "devAccounts", list);
+    /* the developer, at a name such as myapp.test: the page says where the quick sign-in works */
+    char table[97];
+    if (loopback_dev(app) && lyn_local_visitor(rc->req) && !lyn_asks_for_this_computer(rc->req) && lyn_accounts_table(app, table))
+        lyn_obj_set_bool(login, "openAtLocalhost", true);
     char *js = lyn_script_json(login);
     lyn_free(login);
     page(resp, 200, "admin-login.html", app, "__LOGIN_JSON__", js, head);
@@ -659,7 +660,10 @@ static void api_dev_login(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
     if (!lyn_req_login(rc, picked)) lyn_session_regenerate(&rc->session);
     LynVal *user = summary(picked);
     lyn_session_set(&rc->session, SESSION_KEY, lyn_clone(user));
-    lyn_session_set(&rc->session, MARK_KEY, lyn_str(QUICK_MARK));
+    char *own = current_mark(app, user, NULL), quick[120];
+    snprintf(quick, sizeof(quick), "%s%s", QUICK_MARK, own ? own : "");
+    free(own);
+    lyn_session_set(&rc->session, MARK_KEY, lyn_str(quick));
     lyn_free(accounts);
     LynVal *o = lyn_obj();
     lyn_obj_set_bool(o, "ok", true);

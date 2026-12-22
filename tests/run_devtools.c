@@ -19,6 +19,7 @@
 #include <libcob.h>
 
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -27,7 +28,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #define TMP "build/tmp/devtools"
@@ -324,13 +327,13 @@ static LynApp *load_fixture(const char *dir) {
  * The shared pages: lyn-php's files byte for byte, served with only their placeholders filled
  * ========================================================================= */
 
-/* lyn-php shared-ui (99b6b55): src/Dev/ui/<file> */
+/* lyn-php shared-ui (7adb0c0): src/Dev/ui/<file> */
 static const char *const SHARED[][2] = {
-    {"studio.html", "18136b00fac241a9c38bb8352c265a16e8da3c09d256f6bf4f479a3464d09d50"},
-    {"studio-graph.js", "71d0298774f8b8eef55f4b50b224fe12932a836da0423ee31b69691ea014965b"},
-    {"admin.html", "772b71a19cf9163d590966d125b33591aff79c19c3789fba5a34605f84ee336f"},
-    {"admin-login.html", "6ec58299edf61010c0d5f6d60b669fe87d29d733fedf72f6148bfcea0823a644"},
-    {"admin-forbidden.html", "f3c1a9a6bf00745ce78b66305f3e0f0d41d7d054f67c0551dfe97d77e8636311"},
+    {"studio.html", "3776d6deeff10f5fd40b8dc81bd443c0c27f824defcc4ae16db61a1179f2940d"},
+    {"studio-graph.js", "69291bbca5b3c031b65b1c10d7aaad0e07db6b8586d3515fb286b7e72dd87d3c"},
+    {"admin.html", "e927c948e6e49327b034ca443c6d42137931a48a15de495912d6897e5975b58a"},
+    {"admin-login.html", "6bf88d207a20a44813e0b7640e2326c5bbe7a8d5819b4a17a820387a6501e530"},
+    {"admin-forbidden.html", "c0b658c5f8856905640bf945a088e5dd4a6d3075995d7f436e794ab0940e8bcc"},
 };
 
 static char *shared_file(const char *name) {
@@ -1560,6 +1563,21 @@ static const char *DEMO_SRC =
     "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. Index.\n       PROCEDURE DIVISION.\n"
     "           RETURN ( <main><Badge2 /></main> ).\n       END PROGRAM Index.\n";
 
+/* Demos that try what a demo may not do */
+#define DEMO_PAGE(fields, body) "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. Index.\n       DATA DIVISION.\n       WORKING-STORAGE SECTION.\n" fields \
+                                "       PROCEDURE DIVISION.\n" body "       END PROGRAM Index.\n"
+static const char *DEMO_ENV = DEMO_PAGE("       01 WS-S PIC X(80) VALUE SPACES.\n       01 WS-H PIC X(400) VALUE SPACES.\n       01 WS-D PIC X(400) VALUE SPACES.\n",
+    "           ACCEPT WS-S FROM ENVIRONMENT \"LYN_TEST_SECRET\"\n           ACCEPT WS-H FROM ENVIRONMENT \"HOME\"\n"
+    "           ACCEPT WS-D FROM ENVIRONMENT \"APP_KEY\"\n"
+    "           RETURN ( <p>secret=[{WS-S}] home=[{WS-H}] key=[{WS-D}]</p> ).\n");
+static const char *DEMO_LOOP = DEMO_PAGE("       01 WS-N PIC 9(9) VALUE 0.\n",
+    "           PERFORM UNTIL WS-N > 999999999\n               MOVE 1 TO WS-N\n           END-PERFORM\n           RETURN ( <p>never</p> ).\n");
+static const char *DEMO_LOUD = DEMO_PAGE("       01 WS-N PIC 9(9) VALUE 0.\n",
+    "           PERFORM 100000 TIMES\n               DISPLAY \"0123456789012345678901234567890123456789012345678901234567890123456789\"\n           END-PERFORM\n"
+    "           RETURN ( <p>loud</p> ).\n");
+static const char *DEMO_QUIT = DEMO_PAGE("", "           CALL \"SYSTEM\" USING \"kill -9 $PPID\"\n           RETURN ( <p>never</p> ).\n");
+static const char *DEMO_ORPHAN = DEMO_PAGE("", "           CALL \"SYSTEM\" USING \"sleep 97 &\"\n           RETURN ( <p>left a program behind</p> ).\n");
+
 static int fake_fetch(const char *url, LynBuf *out) {
     g_fetches++;
     struct { const char *url; int status; const char *body; } T[] = {
@@ -1571,6 +1589,11 @@ static int fake_fetch(const char *url, LynBuf *out) {
         {"https://raw.githubusercontent.com/t/reg/" SHA "/Badge2.lyncb", 200, g_badge_src},
         {"https://raw.githubusercontent.com/t/reg/" SHA "/demo/Index.lyncb", 200, DEMO_SRC},
         {"https://raw.githubusercontent.com/t/reg/" SHA "/demo/Broken.lyncb", 200, "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. Index.\n       PROCEDURE DIVISION.\n           RETURN ( <p>x</b> ).\n       END PROGRAM Index.\n"},
+        {"https://raw.githubusercontent.com/t/reg/" SHA "/demo/Env.lyncb", 200, DEMO_ENV},
+        {"https://raw.githubusercontent.com/t/reg/" SHA "/demo/Loop.lyncb", 200, DEMO_LOOP},
+        {"https://raw.githubusercontent.com/t/reg/" SHA "/demo/Loud.lyncb", 200, DEMO_LOUD},
+        {"https://raw.githubusercontent.com/t/reg/" SHA "/demo/Quit.lyncb", 200, DEMO_QUIT},
+        {"https://raw.githubusercontent.com/t/reg/" SHA "/demo/Orphan.lyncb", 200, DEMO_ORPHAN},
         {"https://raw.githubusercontent.com/t/reg/" SHA "/README.md", 200, "# Badge2\n"},
         {"https://raw.githubusercontent.com/t/reg/" SHA "/Chip.lyn-ui.json", 200, "{\"schema\":\"lyn-ui/v1\",\"name\":\"Chip\",\"source\":\"       IDENTIFICATION DIVISION.\\n       PROGRAM-ID. Chip.\\n       PROCEDURE DIVISION.\\n           RETURN ( <b>chip</b> ).\\n       END PROGRAM Chip.\\n\"}"},
         {"https://raw.githubusercontent.com/t/reg/" SHA "/Junk.lyn-ui.json", 200, "not a bundle"},
@@ -1610,6 +1633,119 @@ static int fake_fetch(const char *url, LynBuf *out) {
         return T[i].status;
     }
     return 404;
+}
+
+/* What every answer of ui/remote/demo carries, errors too */
+static bool demo_headers_ok(const R *r) {
+    return strcmp(hdr(r, "Content-Security-Policy"), "sandbox allow-scripts; frame-ancestors 'self'; form-action 'none'; base-uri 'none'") == 0 &&
+           strcmp(hdr(r, "X-Frame-Options"), "SAMEORIGIN") == 0 && strcmp(hdr(r, "Referrer-Policy"), "no-referrer") == 0 &&
+           strcmp(hdr(r, "X-Content-Type-Options"), "nosniff") == 0 && strcmp(hdr(r, "Cache-Control"), "no-store") == 0;
+}
+
+static R demo_of(LynApp *app, const char *demo) {
+    char url[300];
+    snprintf(url, sizeof(url), "/_lyn/studio/api/ui/remote/demo?repo=t/reg&file=Badge2.lyncb&demo=%s", demo);
+    return go(app, "GET", url, NULL, NULL, HDR("Sec-Fetch-Site", "same-origin"));
+}
+
+static void test_demos(LynApp *app) {
+    R r = demo_of(app, "demo/Index.lyncb");
+    CHECK(r.status == 200 && strstr(r.body, "badge2") && strstr(r.body, "padding:16px") && demo_headers_ok(&r),
+          "ui/remote/demo: the component drawn by its demo page, for a sandboxed frame: %d %.300s", r.status, r.body);
+    done(&r);
+    /* the process gets none of this one's environment, and a home of its own */
+    setenv("LYN_TEST_SECRET", "s3cret-of-the-app", 1);
+    setenv("APP_KEY", "the-app-key-of-this-process", 1);
+    r = demo_of(app, "demo/Env.lyncb");
+    CHECK(r.status == 200 && strstr(r.body, "secret=[]") && strstr(r.body, "key=[]") && !strstr(r.body, "s3cret") && !strstr(r.body, "the-app-key") &&
+          strstr(r.body, "studio-demos/StudioDemo") && strstr(r.body, "/tmp]"), "a demo sees no secret of the app, and its own home: %.400s", r.body);
+    done(&r);
+    unsetenv("LYN_TEST_SECRET");
+    unsetenv("APP_KEY");
+    r = demo_of(app, "demo/Broken.lyncb");
+    CHECK(r.status == 500 && strstr(r.body, "doesn't compile") && demo_headers_ok(&r), "a demo that doesn't compile: 500, with why: %.200s", r.body);
+    done(&r);
+    r = demo_of(app, "demo/Quit.lyncb");
+    CHECK(r.status == 500 && strstr(r.body, "ended before its page was done") && demo_headers_ok(&r), "a demo whose process ends before its page (killed): 500: %.200s", r.body);
+    done(&r);
+    r = demo_of(app, "demo/Loud.lyncb");
+    CHECK(r.status == 500 && strstr(r.body, "more than 4 MB") && r.len < 20000, "a demo that prints 7 MB: stopped: %.200s", r.body);
+    done(&r);
+    time_t t0 = time(NULL);
+    r = demo_of(app, "demo/Loop.lyncb");
+    CHECK(r.status == 500 && strstr(r.body, "took too long") && time(NULL) - t0 < 60, "a demo that never ends: stopped after its time (%lds): %.200s", (long)(time(NULL) - t0), r.body);
+    done(&r);
+    r = demo_of(app, "demo/Orphan.lyncb");
+    CHECK(r.status == 200 && strstr(r.body, "left a program behind"), "a demo that starts a program and leaves it: drawn: %.200s", r.body);
+    done(&r);
+    struct timespec pause = {0, 300000000L};
+    nanosleep(&pause, NULL);
+    CHECK(system("pgrep -f 'sleep 97' >/dev/null 2>&1") != 0, "and what it started is stopped with it (its process group)");
+    /* the server's own state is untouched: the app still answers */
+    CHECK(status_of(app, "GET", "/_lyn/studio/api/overview", NULL, NULL, NULL) == 200, "the app goes on after all of these");
+    /* one run of a demo at a time: two at once both get the page (the second waits, then finds it compiled) */
+    Job j[2] = {{app, "GET", "/_lyn/studio/api/ui/remote/demo?repo=t/reg&file=Badge2.lyncb&demo=demo/Index.lyncb", NULL, NULL, HDR("Sec-Fetch-Site", "same-origin"), 0, NULL},
+                {app, "GET", "/_lyn/studio/api/ui/remote/demo?repo=t/reg&file=Badge2.lyncb&demo=demo/Index.lyncb", NULL, NULL, HDR("Sec-Fetch-Site", "same-origin"), 0, NULL}};
+    at_once(j, 2);
+    CHECK(j[0].out && j[1].out && strstr(j[0].out, "badge2") && strstr(j[1].out, "badge2"), "the same demo twice at once: both drawn");
+    jobs_free(j, 2);
+    /* while another run holds a demo, the next waits for it */
+    char lockp[PATH_MAX];
+    snprintf(lockp, sizeof(lockp), "%s/studio-demos", app->paths->cache);
+    DIR *d = opendir(lockp);
+    char found[PATH_MAX] = "";
+    for (struct dirent *de; d && (de = readdir(d));)
+        if (strstr(de->d_name, ".lock") && !*found) snprintf(found, sizeof(found), "%s/%s", lockp, de->d_name);
+    if (d) closedir(d);
+    CHECK(*found, "the demos have lock files");
+    if (*found) {
+        /* every demo seen so far is locked: the next request for any of them waits until they are free */
+        int held[8], nheld = 0;
+        d = opendir(lockp);
+        for (struct dirent *de; d && (de = readdir(d)) && nheld < 8;) {
+            if (!strstr(de->d_name, ".lock")) continue;
+            char p[PATH_MAX];
+            snprintf(p, sizeof(p), "%s/%s", lockp, de->d_name);
+            int fd = open(p, O_RDWR);
+            if (fd >= 0 && flock(fd, LOCK_EX | LOCK_NB) == 0) held[nheld++] = fd;
+            else if (fd >= 0) close(fd);
+        }
+        if (d) closedir(d);
+        Job w = {app, "GET", "/_lyn/studio/api/ui/remote/demo?repo=t/reg&file=Badge2.lyncb&demo=demo/Index.lyncb", NULL, NULL, HDR("Sec-Fetch-Site", "same-origin"), 0, NULL};
+        pthread_t th;
+        time_t s0 = time(NULL);
+        pthread_create(&th, NULL, job_run, &w);
+        struct timespec two = {2, 0};
+        nanosleep(&two, NULL);
+        while (nheld) close(held[--nheld]);
+        pthread_join(th, NULL);
+        CHECK(w.status == 200 && w.out && strstr(w.out, "badge2") && time(NULL) - s0 >= 2, "a demo held by another run: waited for it, then drawn (%lds)", (long)(time(NULL) - s0));
+        free(w.out);
+    }
+    /* a demo nobody looked at for a day is removed when another is drawn */
+    char old_demo[PATH_MAX];
+    snprintf(old_demo, sizeof(old_demo), "%s/StudioDemo000000000000", lockp);
+    mkdir(old_demo, 0755);
+    char inside[PATH_MAX + 20];
+    snprintf(inside, sizeof(inside), "%s/x.txt", old_demo);
+    put(inside, "old");
+    struct timespec ts[2] = {{time(NULL) - 2 * 86400, 0}, {time(NULL) - 2 * 86400, 0}};
+    utimensat(AT_FDCWD, old_demo, ts, AT_SYMLINK_NOFOLLOW);
+    r = demo_of(app, "demo/Index.lyncb");
+    CHECK(r.status == 200 && !exists(old_demo), "a demo older than a day: removed");
+    done(&r);
+    r = demo_of(app, "Missing.lyncb");
+    CHECK(r.status == 500 && demo_headers_ok(&r), "a demo that isn't there: 500, the same headers");
+    done(&r);
+    r = go(app, "GET", "/_lyn/studio/api/ui/remote/demo?repo=t/reg&file=Badge2.lyncb", NULL, NULL, HDR("Sec-Fetch-Site", "same-origin"));
+    CHECK(r.status == 400 && strstr(r.body, "Both file and demo") && demo_headers_ok(&r), "without a demo: 400");
+    done(&r);
+    r = go(app, "GET", "/_lyn/studio/api/ui/remote/demo?repo=bad&file=a.lyncb&demo=b.lyncb", NULL, NULL, HDR("Sec-Fetch-Site", "same-origin"));
+    CHECK(r.status == 400 && strstr(r.body, "Invalid repository"), "a bad repository name: 400");
+    done(&r);
+    r = go(app, "GET", "/_lyn/studio/api/ui/remote/demo?repo=t/reg&file=..%2Fx.lyncb&demo=demo/Index.lyncb", NULL, NULL, HDR("Sec-Fetch-Site", "same-origin"));
+    CHECK(r.status >= 400 && demo_headers_ok(&r), "a component file that leads out: refused (%d)", r.status);
+    done(&r);
 }
 
 static void test_studio_remote(LynApp *app) {
@@ -1803,23 +1939,8 @@ static void test_studio_remote(LynApp *app) {
     rmdir(TMP "/app/lyn-ui.lock.json");
     rmdir(TMP "/app/lyn-ui.lock.json.d");
 
-    /* the demo, drawn in Studio's frame */
-    r = go(app, "GET", "/_lyn/studio/api/ui/remote/demo?repo=t/reg&file=Badge2.lyncb&demo=demo/Index.lyncb", NULL, NULL, HDR("Sec-Fetch-Site", "same-origin"));
-    CHECK(r.status == 200 && strstr(r.body, "badge2") && strcmp(hdr(&r, "X-Frame-Options"), "SAMEORIGIN") == 0 && strstr(r.body, "padding:16px"),
-          "ui/remote/demo: the component drawn by its demo page: %d %.300s", r.status, r.body);
-    done(&r);
-    r = go(app, "GET", "/_lyn/studio/api/ui/remote/demo?repo=t/reg&file=Badge2.lyncb&demo=demo/Broken.lyncb", NULL, NULL, HDR("Sec-Fetch-Site", "same-origin"));
-    CHECK(r.status == 422 && strstr(r.body, "doesn't compile"), "a demo that doesn't compile: 422: %.200s", r.body);
-    done(&r);
-    r = go(app, "GET", "/_lyn/studio/api/ui/remote/demo?repo=t/reg&file=Badge2.lyncb&demo=Missing.lyncb", NULL, NULL, HDR("Sec-Fetch-Site", "same-origin"));
-    CHECK(r.status == 502, "a demo that isn't there: 502");
-    done(&r);
-    r = go(app, "GET", "/_lyn/studio/api/ui/remote/demo?repo=t/reg&file=Badge2.lyncb", NULL, NULL, HDR("Sec-Fetch-Site", "same-origin"));
-    CHECK(r.status == 400 && strstr(r.body, "Both file and demo"), "without a demo: 400");
-    done(&r);
-    r = go(app, "GET", "/_lyn/studio/api/ui/remote/demo?repo=bad&file=a.lyncb&demo=b.lyncb", NULL, NULL, HDR("Sec-Fetch-Site", "same-origin"));
-    CHECK(r.status == 400 && strstr(r.body, "Invalid repository"), "a bad repository name: 400");
-    done(&r);
+    /* the demo, drawn by a process of its own for Studio's sandboxed frame */
+    test_demos(app);
     unlink(TMP "/app/ui/components/Badge2.lyncb");
     unlink(TMP "/app/ui/components/Chip.lyncb");
     unlink(TMP "/app/lyn-ui.lock.json");
@@ -3058,6 +3179,9 @@ static void test_local_visitor(LynApp *app) {
     CHECK(lyn_is_local_host("LOCALHOST:8080") && lyn_is_local_host("app.localhost") && lyn_is_local_host("[::1]:8080") && lyn_is_local_host("::1") &&
           lyn_is_local_host("127.0.0.1") && !lyn_is_local_host("dev.test") && !lyn_is_local_host("localhost.evil.example") && !lyn_is_local_host("[]") &&
           !lyn_is_local_host("") && !lyn_is_local_host(NULL) && !lyn_is_local_host("192.168.1.5"), "the names of this computer");
+    static const char *const NOT_HERE[] = {"myapp.test", "myapp.test:8080", "box.example.com", "localhost.evil.com", "notlocalhost", "127.0.0.1.nip.io",
+                                           "192.168.1.20:8080", "10.0.0.1", "0.0.0.0", "[fe80::1]", "[::]", "local\xffhost", "\xe2\x80\xaelocalhost", ":8080", NULL};
+    for (int i = 0; NOT_HERE[i]; i++) CHECK(!lyn_is_local_host(NOT_HERE[i]), "not a name of this computer: %s", NOT_HERE[i]);
 
     /* Studio: through a tunnel on this computer, refused, with the header that told */
     static const char *const TOOLS[] = {"/_lyn/studio", "/_lyn/studio/api/overview", "/_lyn/studio/api/db/rows?table=users", "/_lyn/admin",
@@ -3093,7 +3217,14 @@ static void test_local_visitor(LynApp *app) {
     /* the quick sign-in: in development, nothing else set, from this computer, at a name of this computer */
     setenv("LYN_ADMIN_HOSTS", "abc.ngrok-free.app", 1);
     r = go(app, "GET", "/_lyn/admin/login", NULL, NULL, HDR("Host", "abc.ngrok-free.app"));
-    CHECK(r.status == 200 && strstr(r.body, "\"devAccounts\":[]"), "at an allowed name (a tunnel's): the sign-in page, without the quick sign-in");
+    CHECK(r.status == 200 && strstr(r.body, "\"devAccounts\":[]") && strstr(r.body, "\"openAtLocalhost\":true"),
+          "at an allowed name, from this computer: no quick sign-in, but the page says to open it at localhost");
+    done(&r);
+    r = go(app, "GET", "/_lyn/admin/login", NULL, NULL, HDR("Host", "abc.ngrok-free.app", "X-Forwarded-For", "203.0.113.7"));
+    CHECK(r.status == 403 || (strstr(r.body, "\"devAccounts\":[]") && !strstr(r.body, "\"openAtLocalhost\":true")), "through the tunnel: not even that (%d)", r.status);
+    done(&r);
+    r = go(app, "GET", "/_lyn/admin/login", NULL, NULL, HDR("Host", "localhost:8080"));
+    CHECK(r.status == 200 && !strstr(r.body, "\"devAccounts\":[]") && !strstr(r.body, "\"openAtLocalhost\":true"), "at localhost: the quick sign-in, and no such hint");
     done(&r);
     r = go(app, "POST", "/_lyn/admin/api/dev-login", "{\"id\":1}", NULL, HDR("X-Lyn-Admin", "1", "Host", "abc.ngrok-free.app"));
     CHECK(r.status == 403 && !r.cookie, "dev-login at that name, from this computer: refused (%d)", r.status);
@@ -3142,6 +3273,23 @@ static void test_local_visitor(LynApp *app) {
         free(quick);
     }
     unsetenv("LYN_ADMIN_HOSTS");
+    /* a quick session ends when its account changes: a new password, or no administrator any more */
+    for (int k = 0; k < 2; k++) {
+        r = go(app, "POST", "/_lyn/admin/api/dev-login", "{\"id\":1}", NULL, ADMIN);
+        quick = r.cookie ? lyn_strdup(r.cookie) : NULL;
+        done(&r);
+        CHECK(quick && status_of(app, "GET", "/_lyn/admin/api/schema", NULL, quick, ADMIN) == 200, "a quick session (%d)", k);
+        LynVal *before = lyn_db_query_one(app->db, "SELECT password_hash, role FROM users WHERE id = 1", NULL);
+        lyn_db_exec(app->db, k ? "UPDATE users SET role = 'member' WHERE id = 1" : "UPDATE users SET password_hash = 'another' WHERE id = 1", NULL);
+        CHECK(quick && status_of(app, "GET", "/_lyn/admin/api/schema", NULL, quick, ADMIN) == 401, k ? "its account no administrator's any more: ended" : "its account's password changed: ended");
+        LynVal *p = lyn_arr();
+        lyn_arr_push(p, lyn_str(lyn_obj_get_str(before, "password_hash", "")));
+        lyn_arr_push(p, lyn_str(lyn_obj_get_str(before, "role", "")));
+        lyn_db_exec(app->db, "UPDATE users SET password_hash = ?, role = ? WHERE id = 1", p);
+        lyn_free(p);
+        lyn_free(before);
+        free(quick);
+    }
     /* a session from before the marks (no mark): ends */
     r = go(app, "POST", "/_lyn/admin/api/dev-login", "{\"id\":1}", NULL, ADMIN);
     quick = r.cookie ? lyn_strdup(r.cookie) : NULL;
@@ -3151,7 +3299,7 @@ static void test_local_visitor(LynApp *app) {
         int changed = 0;
         for (size_t i = 0; i < lyn_arr_len(rows); i++) {
             const char *data = lyn_obj_get_str(lyn_arr_get(rows, i), "data", "");
-            if (!strstr(data, "\"_lyn_admin_auth_mark\":\"quick\"")) continue;
+            if (!strstr(data, "\"_lyn_admin_auth_mark\":\"quick:")) continue;
             LynVal *d = lyn_json_parse(data, NULL, 0);
             lyn_obj_del(d, "_lyn_admin_auth_mark");
             char *js = lyn_json_stringify(d);
@@ -3283,8 +3431,9 @@ static void test_ports(void) {
  * main
  * ========================================================================= */
 
-int main(void) {
+int main(int argc, char **argv) {
     cob_init(0, NULL);
+    if (argc == 3 && strcmp(argv[1], "studio:demo") == 0) return lyn_studio_print_demo(argv[2]); /* Studio runs a demo apart */
     setvbuf(stdout, NULL, _IONBF, 0);
     unsetenv("LYN_ADMIN_PASSWORD");
     unsetenv("LYN_ADMIN_PASSWORD_HASH");
