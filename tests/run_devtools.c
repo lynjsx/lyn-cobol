@@ -1,0 +1,2581 @@
+/* Studio, the Admin Console and the project's layout, against the contract every Lyn port follows (lyn-php's
+ * docs/studio-api.md): each action's answer and guard, the shared pages, lyncb new, lyn.json old and new, and the
+ * edge cases (broken bodies, odd names, big numbers, no database, twice at once, odd paths, production).
+ * build/lyn_devtools_test, from the repository's folder. */
+#define _DEFAULT_SOURCE
+#define _DARWIN_C_SOURCE
+#include "lyn_val.h"
+#include "lyn_auth.h"
+#include "lyn_batteries.h"
+#include "lyn_crypto.h"
+#include "lyn_db.h"
+#include "lyn_devtools.h"
+#include "lyn_eval.h"
+#include "lyn_html.h"
+#include "lyn_http.h"
+#include "lyn_project.h"
+#include "lyn_runtime_files.h"
+
+#include <libcob.h>
+
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <pthread.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#define TMP "build/tmp/devtools"
+
+/* lyn_server.c */
+int lyn_server_listen(const char *host, int port, int *actual_port_out, char *err, size_t err_cap);
+
+static int g_pass = 0, g_fail = 0;
+static void check(bool ok, int line, const char *fmt, ...) {
+    static int verbose = -1;
+    if (verbose < 0) verbose = getenv("LYN_TEST_VERBOSE") != NULL;
+    if (ok) g_pass++;
+    else g_fail++;
+    if (ok && !verbose) return;
+    char msg[1200];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+    fprintf(stderr, "  [%s] tests/run_devtools.c:%d: %s\n", ok ? "ok" : "FAIL", line, msg);
+}
+#define CHECK(cond, ...) check((cond), __LINE__, __VA_ARGS__)
+
+/* ---------------------------------------------------------------- files */
+
+static void put(const char *path, const char *text) {
+    char dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s", path);
+    char *slash = strrchr(dir, '/');
+    if (slash) { *slash = '\0'; lyn_mkdir_p(dir); }
+    FILE *f = fopen(path, "wb");
+    if (!f) { fprintf(stderr, "can't write %s\n", path); exit(1); }
+    fwrite(text, 1, strlen(text), f);
+    fclose(f);
+}
+
+static char *slurp(const char *path) { return lyn_read_file_alloc(path, NULL); }
+static bool exists(const char *path) { return access(path, F_OK) == 0; }
+static void rm_rf(const char *path) {
+    char cmd[PATH_MAX + 32];
+    snprintf(cmd, sizeof(cmd), "chmod -R u+w '%s' 2>/dev/null; rm -rf '%s'", path, path);
+    if (system(cmd) != 0) fprintf(stderr, "can't remove %s\n", path);
+}
+
+/* ---------------------------------------------------------------- requests */
+
+typedef struct {
+    int status;
+    char *body;
+    size_t len;
+    LynVal *json;
+    LynVal *headers;
+    char *cookie; /* name=value of the first Set-Cookie, or NULL */
+} R;
+
+#define HDR(...) ((const char *const[]){__VA_ARGS__, NULL})
+#define STUDIO HDR("X-Lyn-Studio", "1")
+#define ADMIN HDR("X-Lyn-Admin", "1")
+
+/* A request as the server makes it from the wire. Header pairs: "_ip" sets the address, a value NULL removes one */
+static R go(LynApp *app, const char *method, const char *url, const char *body, const char *cookie, const char *const *h) {
+    LynVal *req = lyn_obj(), *hdrs = lyn_obj();
+    const char *q = strchr(url, '?');
+    lyn_obj_set_str(req, "method", method);
+    lyn_obj_set(req, "path", lyn_strn(url, q ? (size_t)(q - url) : strlen(url)));
+    lyn_obj_set(req, "query", lyn_parse_query(q ? q + 1 : ""));
+    lyn_obj_set_str(req, "query_string", q ? q + 1 : "");
+    lyn_obj_set(req, "params", lyn_obj());
+    lyn_obj_set_str(hdrs, "Host", "127.0.0.1:8080");
+    if (body) lyn_obj_set_str(hdrs, "Content-Type", "application/json");
+    const char *ip = "127.0.0.1";
+    for (size_t i = 0; h && h[i]; i += 2) {
+        if (strcmp(h[i], "_ip") == 0) ip = h[i + 1];
+        else if (!h[i + 1]) lyn_obj_del(hdrs, h[i]);
+        else lyn_obj_set_str(hdrs, h[i], h[i + 1]);
+    }
+    if (cookie) lyn_obj_set_str(hdrs, "Cookie", cookie);
+    lyn_obj_set(req, "cookies", lyn_parse_cookies(cookie ? cookie : ""));
+    lyn_obj_set_str(req, "raw_body", body ? body : "");
+    lyn_obj_set_str(req, "ip", ip);
+    lyn_obj_set_str(req, "peer", ip);
+    LynVal *fields = body && *body && strstr(lyn_obj_get_str(hdrs, "Content-Type", ""), "json") ? lyn_json_parse_ex(body, strlen(body), LYN_JSON_MAX_SIZE, LYN_JSON_MAX_DEPTH, NULL, 0) : NULL;
+    lyn_obj_set(req, "headers", hdrs);
+    lyn_obj_set(req, "body", fields ? fields : lyn_obj());
+    LynHttpResponse resp;
+    lyn_http_handle(app, req, &resp);
+    R r = {0};
+    r.status = resp.status;
+    r.len = resp.body_len;
+    r.body = lyn_strndup(resp.body ? resp.body : "", resp.body_len);
+    r.json = lyn_json_parse(r.body, NULL, 0);
+    r.headers = lyn_clone(resp.headers);
+    for (size_t i = 0; i < lyn_arr_len(resp.set_cookies) && !r.cookie; i++) {
+        const char *sc = lyn_as_str(lyn_arr_get(resp.set_cookies, i), "");
+        const char *semi = strchr(sc, ';');
+        r.cookie = semi ? lyn_strndup(sc, (size_t)(semi - sc)) : lyn_strdup(sc);
+    }
+    lyn_http_resp_free(&resp);
+    lyn_free(req);
+    return r;
+}
+
+static void done(R *r) {
+    free(r->body);
+    lyn_free(r->json);
+    lyn_free(r->headers);
+    free(r->cookie);
+    memset(r, 0, sizeof(*r));
+}
+
+/* status and done in one */
+static int status_of(LynApp *app, const char *method, const char *url, const char *body, const char *cookie, const char *const *h) {
+    R r = go(app, method, url, body, cookie, h);
+    int s = r.status;
+    done(&r);
+    return s;
+}
+
+static const char *err_of(const R *r) { return lyn_obj_get_str(r->json, "error", ""); }
+static const char *hdr(const R *r, const char *k) { return lyn_obj_get_str(r->headers, k, ""); }
+static bool has_keys(const LynVal *o, const char *keys) {
+    char buf[600];
+    snprintf(buf, sizeof(buf), "%s", keys);
+    for (char *k = strtok(buf, ","); k; k = strtok(NULL, ","))
+        if (!lyn_obj_has(o, k)) { fprintf(stderr, "    (missing \"%s\")\n", k); return false; }
+    return true;
+}
+static const LynVal *find_by(const LynVal *list, const char *key, const char *value) {
+    for (size_t i = 0; i < lyn_arr_len(list); i++) {
+        char *v = lyn_to_cstr_alloc(lyn_obj_get(lyn_arr_get(list, i), key));
+        bool same = strcmp(v, value) == 0;
+        free(v);
+        if (same) return lyn_arr_get(list, i);
+    }
+    return NULL;
+}
+
+/* ---------------------------------------------------------------- the fixture */
+
+#define PROG(name, above, fields, body) \
+    above "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. " name ".\n       DATA DIVISION.\n       WORKING-STORAGE SECTION.\n" \
+    fields "       PROCEDURE DIVISION.\n" body "       END PROGRAM " name ".\n\n"
+#define NOFIELDS "       01 WS-N               PIC 9(6)    VALUE 0.\n"
+#define ROWS "       01 WS-ROWS            PIC X(8000) VALUE \"[]\".\n"
+#define JSONOUT(json) "           CALL \"LYN-RPC-RETURN-JSON\" USING \"" json "\"\n           GOBACK.\n"
+#define TEXTOUT(text) "           CALL \"LYN-RPC-RETURN-TEXT\" USING \"" text "\"\n           GOBACK.\n"
+
+static const char *ADMIN_SRC =
+    PROG("START-UP", "*> @Init\n", NOFIELDS,
+         "           CALL \"LYN-PERM-DEFINE-ROLE\" USING \"staff\" \"Staff\"\n"
+         "           CALL \"LYN-PERM-GRANT-ROLE\" USING \"staff\" \"reports.see\"\n"
+         "           CALL \"LYN-PERM-GRANT-ROLE\" USING \"staff\" \"admin.rbac\"\n"
+         "           CALL \"LYN-PERM-GRANT-ROLE\" USING \"staff\" \"admin.access\"\n"
+         "           GOBACK.\n")
+    PROG("ADMIN-PEOPLE", "*> @Admin(group=\"People\", type=\"table\", title=\"All <b>People</b>\", columns=\"id, name\", description=\"Everyone\", icon=\"users\", order=1)\n", ROWS,
+         "           CALL \"LYN-DB-QUERY\" USING \"SELECT id, name FROM users ORDER BY id\" \"[]\" WS-ROWS\n"
+         "           CALL \"LYN-RPC-RETURN-JSON\" USING WS-ROWS\n           GOBACK.\n")
+    PROG("ADMIN-STATS", "*> @Admin(label=\"Stats\", renderer=\"stats\", group=\"Numbers\")\n", NOFIELDS, JSONOUT("{\"\"teas\"\":3}"))
+    PROG("ADMIN-GREET", "*> @Admin(group=\"People\", type=\"form\", confirm=\"Sure?\", danger=\"true\", submitLabel=\"Go\", autoLoad=\"false\", groupOrder=2)\n"
+                        "*> @Params(name: string, age: int, ok: bool, price: float, tags: array, due_date: string, email: string, website_url: string, notes: string, password: string)\n",
+         "       01 WS-NAME            PIC X(80)   VALUE SPACES.\n       01 WS-AGE             BINARY-LONG VALUE 0.\n",
+         "           CALL \"LYN-RPC-ARG-STR\" USING 1 WS-NAME\n"
+         "           CALL \"LYN-RPC-ARG-INT\" USING 2 WS-AGE\n"
+         "           IF WS-AGE < 0\n               CALL \"LYN-RPC-THROW\" USING \"age must be 0 or more\"\n               GOBACK\n           END-IF\n"
+         "           CALL \"LYN-RPC-RETURN-TEXT\" USING WS-NAME\n           GOBACK.\n")
+    PROG("ADMIN-DELETE-OLD", "*> @Admin(group=\"Numbers\")\n", NOFIELDS, TEXTOUT("deleted"))
+    PROG("ADMIN-IMPORT-ROWS", "*> @Admin(group=\"People\")\n*> @Params(rows: array)\n", NOFIELDS, JSONOUT("{\"\"imported\"\":0}"))
+    PROG("ADMIN-SUMMARY", "*> @Admin\n", NOFIELDS, JSONOUT("{\"\"a\"\":1}"))
+    PROG("ADMIN-HISTORY", "*> @Admin\n", NOFIELDS, JSONOUT("[]"))
+    PROG("ADMIN-BREAKDOWN", "*> @Admin\n", NOFIELDS, JSONOUT("[]"))
+    PROG("ADMIN-HEALTH", "*> @Admin\n", NOFIELDS, JSONOUT("{}"))
+    PROG("ADMIN-GET-ONE", "*> @Admin\n*> @Params(id: int)\n", NOFIELDS, JSONOUT("{}"))
+    PROG("ADMIN-LIST-ALL", "*> @Admin\n", NOFIELDS, JSONOUT("[]"))
+    PROG("ADMIN-RUN-NOW", "*> @Admin\n", NOFIELDS, TEXTOUT("ran"))
+    PROG("ADMIN-RENAME", "*> @Admin\n*> @Params(name: string)\n", NOFIELDS, TEXTOUT("renamed"))
+    PROG("ADMIN-POKE", "*> @Admin\n", NOFIELDS, TEXTOUT("poked"))
+    PROG("ADMIN-TIMELINE", "*> @Admin(renderer=\"timeline\")\n", NOFIELDS, JSONOUT("[]"))
+    PROG("ADMIN-KV", "*> @Admin(renderer=\"kv\")\n", NOFIELDS, JSONOUT("{}"))
+    PROG("ADMIN-CARDS", "*> @Admin(renderer=\"cards\")\n", NOFIELDS, JSONOUT("[]"))
+    PROG("ADMIN-HTML", "*> @Admin(renderer=\"html\", autoLoad=\"true\")\n", NOFIELDS, JSONOUT("\"\"<b>x</b>\"\""))
+    PROG("ADMIN-THROWS", "*> @Admin(type=\"table\", group=\"Numbers\")\n", NOFIELDS,
+         "           CALL \"LYN-RPC-THROW\" USING \"No access <i>here</i>\"\n           GOBACK.\n")
+    PROG("ADMIN-LIMITED", "*> @Admin(group=\"Numbers\")\n*> @RateLimit(1, 60)\n", NOFIELDS, TEXTOUT("once"))
+    PROG("ADMIN-GUARDED", "*> @Admin(group=\"Numbers\")\n*> @Auth(\"admin\")\n", NOFIELDS, TEXTOUT("guarded"))
+    PROG("ADMIN-PERM", "*> @Admin(group=\"Numbers\")\n*> @Permission(\"reports.see\")\n", NOFIELDS,
+         "           CALL \"LYN-RPC-RETURN-TEXT\" USING \"perm\"\n           GOBACK.\n")
+    PROG("ADMIN-PING", "*> @Public\n", NOFIELDS, TEXTOUT("pong"))
+    PROG("BOSS-ONLY", "*> @Auth(\"admin\")\n", NOFIELDS, TEXTOUT("boss"))
+    PROG("CAN-REPORT", "*> @Public\n", "       01 WS-OK              BINARY-LONG VALUE 0.\n",
+         "           CALL \"LYN-AUTH-CAN\" USING \"reports.export\" WS-OK\n           CALL \"LYN-RPC-RETURN-TEXT\" USING \"x\"\n           GOBACK.\n")
+    PROG("API-ADMIN-STATS", "*> @Endpoint(GET, \"/api/admin/stats/{id}\")\n", NOFIELDS,
+         "           CALL \"LYN-RES-JSON\" USING \"{\"\"n\"\":1}\"\n           GOBACK.\n")
+    PROG("API-ADMIN-ADD", "*> @Endpoint(POST, \"/api/admin/users\")\n*> @Params(name: string)\n", NOFIELDS,
+         "           CALL \"LYN-RES-JSON\" USING \"{\"\"ok\"\":true}\"\n           GOBACK.\n")
+    PROG("API-ADMIN-DROP", "*> @Endpoint(DELETE, \"/api/admin/users/{id}\")\n", NOFIELDS,
+         "           CALL \"LYN-RES-JSON\" USING \"{\"\"ok\"\":true}\"\n           GOBACK.\n")
+    PROG("API-REPORT", "*> @Endpoint(GET, \"/api/report\")\n*> @Admin(title=\"Report\", group=\"Numbers\")\n*> @Params(q: string)\n", NOFIELDS,
+         "           CALL \"LYN-RES-JSON\" USING \"{\"\"ok\"\":true}\"\n           GOBACK.\n")
+    PROG("API-OPEN", "*> @Endpoint(GET, \"/api/open\")\n", NOFIELDS,
+         "           CALL \"LYN-RES-JSON\" USING \"{\"\"ok\"\":true}\"\n           GOBACK.\n")
+    PROG("CLEANUP", "*> @Job(\"cleanup\")\n", NOFIELDS, "           GOBACK.\n");
+
+static const char *INDEX_SRC =
+    "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. Index.\n       DATA DIVISION.\n       WORKING-STORAGE SECTION.\n"
+    "       01 WS-A               PIC X(20)   VALUE \"none\" IS STATE.\n"
+    "       PROCEDURE DIVISION.\n"
+    "           RETURN ( <main><p>{WS-A}</p><button onClick={CALL \"ADMIN-PING\" GIVING WS-A}>p</button>"
+    "<button onClick={CALL \"BOSS-ONLY\" GIVING WS-A}>b</button><button onClick={CALL \"CAN-REPORT\" GIVING WS-A}>c</button>"
+    "<button permission=\"reports.see\">r</button><Card /></main> ).\n"
+    "       END PROGRAM Index.\n";
+
+static const char *CARD_SRC =
+    "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. Card.\n       PROCEDURE DIVISION.\n"
+    "           RETURN ( <div class=\"card\">card</div> ).\n       END PROGRAM Card.\n";
+
+static const char *LYN_JSON =
+    "{\n    \"name\": \"Dev </script> \\\"Tools\\\"\",\n    \"sources\": [\"ui\"],\n    \"pages\": \"ui/pages\",\n"
+    "    \"components\": \"ui/components\",\n    \"public\": \"public\",\n    \"cache\": \".lyn-cache\",\n    \"navigation\": \"mpa\",\n"
+    "    \"database\": \"database/app.sqlite\",\n    \"migrations\": \"database/migrations\",\n    \"port\": 8080,\n"
+    "    \"auth\": {\"table\": \"users\"},\n"
+    "    \"admin\": {\"groups\": {\"People\": {\"icon\": \"users\", \"order\": 1, \"description\": \"Who works here\"}}}\n}\n";
+
+static const char *ENV =
+    "APP_ENV=development\r\nAPP_KEY=0123456789abcdef0123456789abcdef0123456789abcdef\r\nSECRET_TOKEN=abcdefghijklmnopqrstuvwxyz\r\n"
+    "SHORT_PASS=abc\r\nMIDDLE_KEY=abcdefghijkl\r\nPLAIN=hello\r\n";
+
+#define MIGRATION "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT);\r\n\r\n-- down\r\nDROP TABLE notes;\r\n"
+
+static void write_fixture(const char *dir) {
+    char p[PATH_MAX];
+    rm_rf(dir);
+#define AT(rel) (snprintf(p, sizeof(p), "%s/%s", dir, rel), p)
+    put(AT("lyn.json"), LYN_JSON);
+    put(AT(".env"), ENV);
+    put(AT("ui/pages/Index.lyncb"), INDEX_SRC);
+    put(AT("ui/components/Card.lyncb"), CARD_SRC);
+    put(AT("ui/Admin.lyncb"), ADMIN_SRC);
+    put(AT("public/style.css"), "body{margin:0}\n");
+    put(AT("database/migrations/2026_01_01_000000_create_notes.sql"), MIGRATION);
+#undef AT
+}
+
+/* The tables the tests look at, made after the app is loaded (an @Init would run again on every load) */
+static void seed(LynApp *app) {
+    char *hash = lyn_password_hash_iters("ann-password-1", 1000);
+    LynVal *p = lyn_arr();
+    lyn_arr_push(p, lyn_str(hash));
+    lyn_db_exec_script(app->db,
+        "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, email TEXT, username TEXT, role TEXT, password_hash TEXT, api_token TEXT);"
+        "CREATE TABLE teas (id INTEGER PRIMARY KEY, name TEXT, price REAL);"
+        "INSERT INTO teas (name, price) VALUES ('Sencha', 4.5), ('Assam', 3.25);"
+        "CREATE TABLE nopk (a TEXT, b INTEGER);"
+        "INSERT INTO nopk VALUES ('x', NULL);"
+        "CREATE TABLE blobs (id INTEGER PRIMARY KEY, data BLOB, n TEXT, big INTEGER);"
+        "INSERT INTO blobs (data, n, big) VALUES (X'00FF41', NULL, 9223372036854775807);"
+        "CREATE TABLE \"we ird \"\"t\"\" \xF0\x9F\x98\x80\" (\"c \"\"ol\"\"\" TEXT, \"</script>\" TEXT);"
+        "INSERT INTO \"we ird \"\"t\"\" \xF0\x9F\x98\x80\" VALUES ('line\nbreak \xF0\x9F\x98\x80 \"q\"', '</script><script>x</script>');"
+        "CREATE TABLE big (id INTEGER PRIMARY KEY, v INTEGER);"
+        "INSERT INTO big (v) WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 250) SELECT x FROM c;"
+        "CREATE TABLE empty (id INTEGER PRIMARY KEY, name TEXT);");
+    lyn_arr_push(p, lyn_str(hash));
+    lyn_arr_push(p, lyn_str(hash));
+    lyn_db_exec(app->db, "INSERT INTO users (id, name, email, username, role, password_hash, api_token) VALUES "
+                         "(1, 'Ann', 'ann@example.com', 'ann', 'admin', ?, 'TOKEN-ANN'), (2, 'Sam', 'sam@example.com', 'sam', 'staff', ?, 'T'),"
+                         "(3, 'Mia', 'mia@example.com', 'mia', 'member', ?, 'T')",
+                p);
+    lyn_perms_assign_user_role(app->perms, "2", "staff");
+    lyn_free(p);
+    free(hash);
+}
+
+static LynApp *load_fixture(const char *dir) {
+    write_fixture(dir);
+    LynVal *errs = NULL;
+    LynApp *app = lyn_app_load(dir, &errs);
+    if (!app) {
+        char *why = lyn_json_stringify(errs);
+        fprintf(stderr, "the fixture doesn't load: %.3000s\n", why);
+        free(why);
+        exit(1);
+    }
+    lyn_free(errs);
+    seed(app);
+    return app;
+}
+
+/* =========================================================================
+ * The shared pages: lyn-php's files byte for byte, served with only their placeholders filled
+ * ========================================================================= */
+
+/* lyn-php shared-ui (99b6b55): src/Dev/ui/<file> */
+static const char *const SHARED[][2] = {
+    {"studio.html", "18136b00fac241a9c38bb8352c265a16e8da3c09d256f6bf4f479a3464d09d50"},
+    {"studio-graph.js", "71d0298774f8b8eef55f4b50b224fe12932a836da0423ee31b69691ea014965b"},
+    {"admin.html", "772b71a19cf9163d590966d125b33591aff79c19c3789fba5a34605f84ee336f"},
+    {"admin-login.html", "6ec58299edf61010c0d5f6d60b669fe87d29d733fedf72f6148bfcea0823a644"},
+    {"admin-forbidden.html", "f3c1a9a6bf00745ce78b66305f3e0f0d41d7d054f67c0551dfe97d77e8636311"},
+};
+
+static char *shared_file(const char *name) {
+    char key[128];
+    snprintf(key, sizeof(key), "ui/%s", name);
+    const LynRuntimeFile *f = lyn_runtime_file(key);
+    return f ? lyn_strndup((const char *)f->data, f->len) : NULL;
+}
+
+/* text with every key replaced once by its value, left to right, as the server does */
+static char *fill(const char *text, const char *const *keys, const char *const *vals, size_t n) {
+    LynBuf b;
+    lynbuf_init(&b);
+    lynbuf_puts(&b, "");
+    for (const char *p = text; *p;) {
+        size_t k = 0;
+        for (; k < n; k++) if (strncmp(p, keys[k], strlen(keys[k])) == 0) break;
+        if (k < n) { lynbuf_puts(&b, vals[k]); p += strlen(keys[k]); }
+        else lynbuf_putc(&b, *p++);
+    }
+    return lynbuf_steal(&b);
+}
+
+/* Every inline <script> of a page passes node --check */
+static void scripts_parse(const char *html, const char *what) {
+    int n = 0;
+    for (const char *p = strstr(html, "<script"); p; p = strstr(p + 1, "<script")) {
+        const char *open_end = strchr(p, '>'), *close = open_end ? strstr(open_end, "</script>") : NULL;
+        if (!close) break;
+        char tag[200];
+        snprintf(tag, sizeof(tag), "%.*s", (int)(open_end - p), p);
+        if (strstr(tag, "src=") || strstr(tag, "application/json")) continue;
+        char path[PATH_MAX];
+        snprintf(path, sizeof(path), TMP "/scripts/%s-%d.%s", what, n++, strstr(tag, "module") ? "mjs" : "js");
+        char *js = lyn_strndup(open_end + 1, (size_t)(close - open_end - 1));
+        put(path, js);
+        free(js);
+        char cmd[PATH_MAX + 64];
+        snprintf(cmd, sizeof(cmd), "node --check '%s' 2>&1", path);
+        CHECK(system(cmd) == 0, "%s: script %d parses (node --check %s)", what, n - 1, path);
+    }
+    CHECK(n > 0, "%s has scripts", what);
+}
+
+static void test_shared_pages(LynApp *app) {
+    printf("[1] the shared pages\n");
+    for (size_t i = 0; i < sizeof(SHARED) / sizeof(SHARED[0]); i++) {
+        char path[PATH_MAX], hex[65];
+        snprintf(path, sizeof(path), "runtime/ui/%s", SHARED[i][0]);
+        size_t n = 0;
+        char *data = lyn_read_file_alloc(path, &n);
+        lyn_sha256_hex((const uint8_t *)(data ? data : ""), data ? n : 0, hex);
+        CHECK(data && strcmp(hex, SHARED[i][1]) == 0, "%s is lyn-php's (sha256 %s)", path, hex);
+        char *built = shared_file(SHARED[i][0]);
+        CHECK(built && data && strcmp(built, data) == 0, "the binary has %s as it is on disk", SHARED[i][0]);
+        free(built);
+        free(data);
+    }
+
+    /* Studio: studio.html with the graph script in its one placeholder */
+    R r = go(app, "GET", "/_lyn/studio", NULL, NULL, NULL);
+    char *studio = shared_file("studio.html"), *graph = shared_file("studio-graph.js");
+    const char *sk[] = {"__STUDIO_GRAPH_JS__"}, *sv[] = {graph};
+    char *want = fill(studio, sk, sv, 1);
+    CHECK(r.status == 200 && strcmp(r.body, want) == 0, "Studio serves studio.html, only __STUDIO_GRAPH_JS__ filled");
+    CHECK(strcmp(hdr(&r, "Cache-Control"), "no-store") == 0 && strcmp(hdr(&r, "X-Frame-Options"), "DENY") == 0 &&
+          strcmp(hdr(&r, "X-Content-Type-Options"), "nosniff") == 0 && strcmp(hdr(&r, "Referrer-Policy"), "no-referrer") == 0,
+          "Studio page headers");
+    scripts_parse(r.body, "studio");
+    free(studio); free(graph); free(want);
+    done(&r);
+    CHECK(status_of(app, "GET", "/_lyn/studio/", NULL, NULL, NULL) == 200, "/_lyn/studio/ is the page too");
+    CHECK(status_of(app, "GET", "/_lyn/studio/nothing", NULL, NULL, NULL) == 404, "/_lyn/studio/<other> is 404");
+
+    /* The console's pages: the title of lyn.json's name, HTML-escaped; the prefix as JSON safe in a script */
+    const char *ak[] = {"__BASE_JSON__", "__ADMIN_TITLE__", "__ADMIN_PREFIX__"};
+    char *esc_title = lyn_html_escape("Dev </script> \"Tools\" Admin");
+    CHECK(!strstr(esc_title, "<") && !strstr(esc_title, "\""), "the title is escaped for HTML: %s", esc_title);
+    const char *av[] = {"\"/_lyn/admin\"", esc_title, "/_lyn/admin"};
+    char *login = shared_file("admin-login.html");
+    r = go(app, "GET", "/_lyn/admin/login", NULL, NULL, NULL);
+    const char *lk[] = {"__BASE_JSON__", "__ADMIN_TITLE__", "__ADMIN_PREFIX__", "__LOGIN_JSON__"};
+    const char *lv[] = {av[0], av[1], av[2],
+                        "{\"studioUrl\":\"/_lyn/studio\",\"devAccounts\":[{\"id\":\"1\",\"name\":\"Ann\",\"email\":\"ann@example.com\",\"role\":\"admin\"}]}"};
+    want = fill(login, lk, lv, 4);
+    CHECK(r.status == 200 && strcmp(r.body, want) == 0, "admin-login.html with its four placeholders filled\n%.400s", strstr(r.body, "const LOGIN") ? strstr(r.body, "const LOGIN") : r.body);
+    CHECK(strcmp(hdr(&r, "Content-Security-Policy"), "frame-ancestors 'none'") == 0 && strcmp(hdr(&r, "Cross-Origin-Resource-Policy"), "same-origin") == 0 &&
+          strcmp(hdr(&r, "Cache-Control"), "no-store") == 0 && strcmp(hdr(&r, "Referrer-Policy"), "no-referrer") == 0,
+          "Admin headers on its pages");
+    scripts_parse(r.body, "admin-login");
+    free(want); free(login);
+    done(&r);
+    CHECK(status_of(app, "HEAD", "/_lyn/admin/login", NULL, NULL, NULL) == 200, "HEAD of the sign-in page");
+    CHECK(status_of(app, "POST", "/_lyn/admin/login", "{}", NULL, NULL) == 405, "the sign-in page is GET only");
+
+    /* the console itself, after the quick sign-in of development */
+    r = go(app, "POST", "/_lyn/admin/api/dev-login", "{\"id\":1}", NULL, ADMIN);
+    char *cookie = r.cookie ? lyn_strdup(r.cookie) : lyn_strdup("");
+    done(&r);
+    char *page = shared_file("admin.html");
+    want = fill(page, ak, av, 3);
+    r = go(app, "GET", "/_lyn/admin", NULL, cookie, NULL);
+    CHECK(r.status == 200 && strcmp(r.body, want) == 0, "admin.html with its three placeholders filled");
+    scripts_parse(r.body, "admin");
+    done(&r);
+    free(want); free(page);
+    CHECK(status_of(app, "GET", "/_lyn/admin/", NULL, cookie, NULL) == 200, "/_lyn/admin/ is the console too");
+    CHECK(status_of(app, "HEAD", "/_lyn/admin", NULL, cookie, NULL) == 200, "HEAD of the console");
+    CHECK(status_of(app, "POST", "/_lyn/admin", "{}", cookie, NULL) == 405, "the console's page is GET only");
+    CHECK(status_of(app, "GET", "/_lyn/admin/elsewhere", NULL, cookie, NULL) == 404, "/_lyn/admin/<other> is 404");
+
+    /* admin-forbidden.html: signed in, without the ability lyn.json asks for now */
+    LynVal *cfg = lyn_obj_get(app->config, "admin");
+    lyn_obj_set_str(cfg, "ability", "admin.access");
+    R in = go(app, "POST", "/_lyn/admin/api/login", "{\"email\":\"sam@example.com\",\"password\":\"ann-password-1\"}", NULL, ADMIN);
+    CHECK(in.status == 200 && in.cookie, "Sam (staff, with admin.access) signs in: %d %s", in.status, in.body);
+    lyn_obj_set_str(cfg, "ability", "admin.other");
+    char *forbidden = shared_file("admin-forbidden.html");
+    const char *fk[] = {"__BASE_JSON__", "__ADMIN_TITLE__", "__ADMIN_PREFIX__", "__REASON__"};
+    char *reason = lyn_html_escape("Signed-in account lacks the required 'admin.other' permission.");
+    const char *fv[] = {av[0], av[1], av[2], reason};
+    want = fill(forbidden, fk, fv, 4);
+    r = go(app, "GET", "/_lyn/admin", NULL, in.cookie, NULL);
+    CHECK(r.status == 403 && strcmp(r.body, want) == 0, "admin-forbidden.html with the reason filled: %d %.300s", r.status, strstr(r.body, "admin.other") ? strstr(r.body, "admin.other") - 40 : r.body);
+    scripts_parse(r.body, "admin-forbidden");
+    done(&r);
+    free(want); free(forbidden); free(reason);
+    CHECK(status_of(app, "GET", "/_lyn/admin/api/schema", NULL, in.cookie, ADMIN) == 403, "and its API says 403");
+    done(&in);
+    lyn_obj_del(cfg, "ability");
+    free(cookie);
+    free(esc_title);
+}
+
+/* =========================================================================
+ * Helpers of the sections below
+ * ========================================================================= */
+
+/* the session goes on with the cookie of the last answer that set one */
+static void keep(char **cookie, const R *r) {
+    if (!r->cookie) return;
+    free(*cookie);
+    *cookie = lyn_strdup(r->cookie);
+}
+
+static const LynVal *item_of(const LynVal *schema, const char *id) { return find_by(lyn_obj_get(schema, "items"), "id", id); }
+
+/* Two requests at the same moment, on two threads */
+typedef struct {
+    LynApp *app;
+    const char *method, *url, *body, *cookie;
+    const char *const *h;
+    int status;
+    char *out;
+} Job;
+
+static void *job_run(void *p) {
+    Job *j = (Job *)p;
+    R r = go(j->app, j->method, j->url, j->body, j->cookie, j->h);
+    j->status = r.status;
+    j->out = lyn_strdup(r.body);
+    done(&r);
+    return NULL;
+}
+
+static void at_once(Job *jobs, int n) {
+    pthread_t t[8];
+    for (int i = 0; i < n; i++) pthread_create(&t[i], NULL, job_run, &jobs[i]);
+    for (int i = 0; i < n; i++) pthread_join(t[i], NULL);
+}
+
+static void jobs_free(Job *jobs, int n) {
+    for (int i = 0; i < n; i++) free(jobs[i].out);
+}
+
+/* What a call prints on stderr */
+static int g_saved_err = -1;
+static void stderr_to(const char *path) {
+    fflush(stderr);
+    g_saved_err = dup(2);
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    dup2(fd, 2);
+    close(fd);
+}
+static char *stderr_back(const char *path) {
+    fflush(stderr);
+    dup2(g_saved_err, 2);
+    close(g_saved_err);
+    char *s = slurp(path);
+    return s ? s : lyn_strdup("");
+}
+
+/* =========================================================================
+ * The project: lyn.json old and new, the folders, lyncb new
+ * ========================================================================= */
+
+static LynVal *json_of(const char *text) { return lyn_json_parse(text, NULL, 0); }
+
+static void test_paths(void) {
+    printf("[2] lyn.json and the folders\n");
+    char root[PATH_MAX], want[PATH_MAX + 64];
+    lyn_mkdir_p(TMP "/paths");
+    if (!realpath(TMP "/paths", root)) { CHECK(false, "realpath"); return; }
+    LynPaths p;
+
+    /* the standard layout, from nothing */
+    lyn_paths_resolve(root, NULL, &p, false);
+#define IS_AT(field, rel) (snprintf(want, sizeof(want), "%s/%s", root, rel), strcmp(p.field, want) == 0)
+    CHECK(p.nsources == 1 && IS_AT(sources[0], "ui") && IS_AT(pages, "ui/pages") && IS_AT(components, "ui/components") &&
+          IS_AT(public_dir, "public") && IS_AT(cache, ".lyn-cache") && IS_AT(migrations, "database/migrations") && !*p.database &&
+          IS_AT(storage, "storage") && IS_AT(file_cache, ".lyn-cache/data") && IS_AT(mail_log, ".lyn-cache/mail.log") &&
+          strcmp(p.navigation, "mpa") == 0 && p.port == 8080,
+          "no lyn.json: the standard folders (%s %s)", p.pages, p.storage);
+    CHECK(strcmp(lyn_paths_rel(&p, p.pages), "ui/pages") == 0 && strcmp(lyn_paths_rel(&p, "/elsewhere/x"), "/elsewhere/x") == 0 &&
+          strcmp(lyn_paths_rel(NULL, "x"), "x") == 0 && strcmp(lyn_paths_rel(&p, NULL), "") == 0, "paths as the project shows them");
+
+    /* every key, also absolute, ./ and with a trailing / */
+    LynVal *c = json_of("{\"sources\": [\"./app/\", \"\", \"lib\"], \"pages\": \"app/screens\", \"components\": \"app/parts/\", \"public\": \"/srv/www\","
+                        "\"cache\": \"tmp/c\", \"migrations\": \"db/m\", \"database\": \"db/main.sqlite\", \"navigation\": \"spa\", \"port\": 9000,"
+                        "\"unknown\": {\"x\": 1}, \"name\": \"N\"}");
+    lyn_paths_resolve(root, c, &p, false);
+    CHECK(p.nsources == 2 && IS_AT(sources[0], "app") && IS_AT(sources[1], "lib") && IS_AT(pages, "app/screens") && IS_AT(components, "app/parts") &&
+          strcmp(p.public_dir, "/srv/www") == 0 && IS_AT(cache, "tmp/c") && IS_AT(migrations, "db/m") && IS_AT(database, "db/main.sqlite") &&
+          strcmp(p.navigation, "spa") == 0 && p.port == 9000 && IS_AT(file_cache, "tmp/c/data"),
+          "every key read; ./, a trailing / and an empty source are fine; unknown keys are ignored (%s, %s)", p.sources[0], p.components);
+    lyn_free(c);
+
+    /* wrong types: the defaults, never a crash */
+    c = json_of("{\"sources\": 5, \"pages\": 7, \"components\": true, \"public\": [], \"cache\": {}, \"migrations\": null,"
+                "\"database\": 3, \"navigation\": 9, \"port\": \"x\"}");
+    lyn_paths_resolve(root, c, &p, false);
+    CHECK(IS_AT(sources[0], "ui") && IS_AT(pages, "ui/pages") && IS_AT(components, "ui/components") && IS_AT(public_dir, "public") &&
+          IS_AT(cache, ".lyn-cache") && IS_AT(migrations, "database/migrations") && !*p.database && strcmp(p.navigation, "mpa") == 0 && p.port == 8080,
+          "keys of the wrong type are as if they weren't there");
+    lyn_free(c);
+    c = json_of("{\"port\": 70000, \"navigation\": \"ssr\", \"database\": \":memory:\", \"pages\": false, \"sources\": {\"lib\": \"App.Lib\"}}");
+    lyn_paths_resolve(root, c, &p, false);
+    CHECK(p.port == 8080 && strcmp(p.navigation, "mpa") == 0 && !*p.database && !*p.pages && IS_AT(sources[0], "lib"),
+          "port out of range, ssr (= mpa), :memory:, pages false, sources as an object");
+    lyn_free(c);
+    c = json_of("{\"port\": -1, \"sources\": \"app\"}");
+    lyn_paths_resolve(root, c, &p, false);
+    CHECK(p.port == 8080 && IS_AT(sources[0], "app") && IS_AT(pages, "app/pages"), "a negative port; sources as a string");
+    lyn_free(c);
+
+    /* lyn.json that isn't JSON, or not an object, or with Windows line endings */
+    put(TMP "/paths/lyn.json", "{\"pages\": \"x\",");
+    lyn_paths_resolve(root, NULL, &p, false);
+    CHECK(IS_AT(pages, "ui/pages"), "lyn.json that isn't JSON: the defaults");
+    put(TMP "/paths/lyn.json", "[\"pages\"]");
+    lyn_paths_resolve(root, NULL, &p, false);
+    CHECK(IS_AT(pages, "ui/pages"), "lyn.json that is a list: the defaults");
+    put(TMP "/paths/lyn.json", "{\r\n    \"pages\": \"screens\",\r\n    \"port\": 8123\r\n}\r\n");
+    lyn_paths_resolve(root, NULL, &p, false);
+    CHECK(IS_AT(pages, "screens") && p.port == 8123, "lyn.json with CRLF line endings");
+    unlink(TMP "/paths/lyn.json");
+
+    /* Pages/ and Components/ of older apps */
+    lyn_mkdir_p(TMP "/paths/ui/Pages");
+    lyn_mkdir_p(TMP "/paths/ui/Components");
+    lyn_paths_resolve(root, NULL, &p, false);
+    if (exists(TMP "/paths/ui/pages")) /* a file system that ignores case (macOS): the same folder by either name */
+        CHECK(IS_AT(pages, "ui/pages") && IS_AT(components, "ui/components"), "ui/Pages is ui/pages here");
+    else CHECK(IS_AT(pages, "ui/Pages") && IS_AT(components, "ui/Components"), "ui/Pages and ui/Components when there are no lowercase ones");
+    rm_rf(TMP "/paths/ui");
+
+    /* the old layout: src/ and data/, with a notice each, once */
+    lyn_mkdir_p(TMP "/paths/src/pages");
+    lyn_mkdir_p(TMP "/paths/data");
+    stderr_to(TMP "/notices.txt");
+    lyn_paths_resolve(root, NULL, &p, true);
+    lyn_paths_resolve(root, NULL, &p, true);
+    char *said = stderr_back(TMP "/notices.txt");
+    CHECK(IS_AT(sources[0], "src") && IS_AT(pages, "src/pages") && IS_AT(storage, "data/storage") && IS_AT(file_cache, "data/cache") &&
+          IS_AT(mail_log, "data/mail.log"), "src/ and data/ of the old layout are used (%s)", p.storage);
+    const char *first = strstr(said, "src/ is now ui/");
+    CHECK(first && !strstr(first + 1, "src/ is now ui/") && strstr(said, "data/ is now database/") &&
+          strstr(strstr(said, "data/ is now database/") + 1, "data/ is now database/") == NULL,
+          "one notice for each, once:\n%s", said);
+    free(said);
+    /* both: ui/ wins, without a notice about src/ */
+    lyn_mkdir_p(TMP "/paths/ui/pages");
+    stderr_to(TMP "/notices.txt");
+    lyn_paths_resolve(root, NULL, &p, true);
+    said = stderr_back(TMP "/notices.txt");
+    CHECK(IS_AT(sources[0], "ui") && !strstr(said, "src/"), "ui/ and src/ both there: ui/ (%s)", said);
+    free(said);
+    /* old keys set alongside the new folders: "sources": ["src"] keeps src/ without a notice */
+    c = json_of("{\"sources\": [\"src\"], \"database\": \"data/app.db\"}");
+    stderr_to(TMP "/notices.txt");
+    lyn_paths_resolve(root, c, &p, true);
+    said = stderr_back(TMP "/notices.txt");
+    CHECK(IS_AT(sources[0], "src") && IS_AT(database, "data/app.db") && !strstr(said, "src/ is now"), "\"sources\": [\"src\"] keeps src/ quietly");
+    free(said);
+    lyn_free(c);
+    rm_rf(TMP "/paths/data");
+    c = json_of("{\"database\": \"data/app.db\"}");
+    lyn_paths_resolve(root, c, &p, false);
+    CHECK(IS_AT(storage, "data/storage"), "a database in data/ (without the folder yet) is the old layout too");
+    lyn_free(c);
+    c = json_of("{\"database\": \"database/app.sqlite\"}");
+    lyn_paths_resolve(root, c, &p, false);
+    CHECK(IS_AT(storage, "storage") && IS_AT(database, "database/app.sqlite"), "database/app.sqlite is the new layout");
+    lyn_free(c);
+#undef IS_AT
+    rm_rf(TMP "/paths");
+}
+
+/* lyn_app_load with a broken lyn.json says so, and loads nothing */
+static void test_broken_config(void) {
+    printf("[3] a broken lyn.json\n");
+    static const char *const CASES[][2] = {
+        {"{\"name\": ", "invalid JSON"},
+        {"[1, 2]", "a list"},
+        {"\"text\"", "a string"},
+    };
+    for (size_t i = 0; i < sizeof(CASES) / sizeof(CASES[0]); i++) {
+        rm_rf(TMP "/broken");
+        put(TMP "/broken/lyn.json", CASES[i][0]);
+        put(TMP "/broken/.env", "APP_KEY=0123456789abcdef0123456789abcdef0123456789abcdef\n");
+        put(TMP "/broken/ui/pages/Index.lyncb", "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. Index.\n       PROCEDURE DIVISION.\n           RETURN ( <p>x</p> ).\n       END PROGRAM Index.\n");
+        LynVal *errs = NULL;
+        LynApp *a = lyn_app_load(TMP "/broken", &errs);
+        const LynVal *e = lyn_arr_get(errs, 0);
+        CHECK(!a && strcmp(lyn_obj_get_str(e, "code", ""), "CONFIG") == 0 && strstr(lyn_obj_get_str(e, "file", ""), "lyn.json"),
+              "lyn.json that is %s: a CONFIG error, no app", CASES[i][1]);
+        if (a) lyn_app_free(a);
+        lyn_free(errs);
+    }
+    /* Studio still answers for an app that doesn't compile: its Diagnostics say why */
+    put(TMP "/broken/lyn.json", "{\"name\": \"Broken\"}");
+    put(TMP "/broken/ui/pages/Index.lyncb", "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. Index.\n       PROCEDURE DIVISION.\n           RETURN ( <p>x</b> ).\n       END PROGRAM Index.\n");
+    LynVal *errs = NULL;
+    LynApp *a = lyn_app_load(TMP "/broken", &errs);
+    CHECK(!a && lyn_arr_len(errs) > 0, "a page that doesn't compile: no app");
+    LynApp *b = lyn_app_broken(TMP "/broken", errs);
+    R r = go(b, "GET", "/", NULL, NULL, NULL);
+    CHECK(r.status == 500 && strstr(r.body, "This app doesn't compile"), "its pages say it doesn't compile");
+    done(&r);
+    r = go(b, "GET", "/_lyn/studio/api/diagnostics", NULL, NULL, NULL);
+    CHECK(r.status == 200 && lyn_arr_len(lyn_obj_get(r.json, "problems")) > 0, "Studio's Diagnostics list the problem: %s", r.body);
+    done(&r);
+    r = go(b, "GET", "/_lyn/studio/api/graph", NULL, NULL, NULL);
+    CHECK(r.status == 200 && lyn_obj_get(r.json, "problems"), "the graph answers too");
+    done(&r);
+    r = go(b, "GET", "/_lyn/studio/api/overview", NULL, NULL, NULL);
+    CHECK(r.status == 200 && lyn_obj_get_int(r.json, "pagesCount", -1) == 0, "and the overview: %s", r.body);
+    done(&r);
+    lyn_app_free(b);
+    lyn_free(errs);
+    rm_rf(TMP "/broken");
+}
+
+static void test_scaffold(void) {
+    printf("[4] lyncb new\n");
+    char err[600] = "";
+    rm_rf(TMP "/new");
+    lyn_mkdir_p(TMP "/new");
+    CHECK(!lyn_app_scaffold_new("", err, sizeof(err)) && strstr(err, "Where to?"), "no folder: %s", err);
+    CHECK(!lyn_app_scaffold_new(NULL, err, sizeof(err)), "NULL folder");
+
+    /* a new folder whose name has a space */
+    const char *dir = TMP "/new/my shop_v2";
+    CHECK(lyn_app_scaffold_new(dir, err, sizeof(err)), "a new app in a folder with a space: %s", err);
+    char *cfg = slurp(TMP "/new/my shop_v2/lyn.json"), *env = slurp(TMP "/new/my shop_v2/.env");
+    LynVal *j = cfg ? json_of(cfg) : NULL;
+    static const char *const KEYS[] = {"name", "sources", "pages", "components", "public", "cache", "navigation", "database", "migrations", "port", NULL};
+    bool keys = j && j->type == LYN_OBJ && j->u.o.len == 10;
+    for (int i = 0; KEYS[i] && keys; i++) keys = strcmp(j->u.o.entries[i].key, KEYS[i]) == 0;
+    CHECK(keys, "lyn.json has the standard keys, in order: %s", cfg ? cfg : "(none)");
+    CHECK(strcmp(lyn_obj_get_str(j, "name", ""), "My Shop V2") == 0 && strcmp(lyn_obj_get_str(j, "database", ""), "database/app.sqlite") == 0 &&
+          lyn_obj_get_int(j, "port", 0) == 8080, "the name from the folder, the database in database/");
+    const char *k = env ? strstr(env, "APP_KEY=") : NULL;
+    size_t hex = 0;
+    while (k && isxdigit((unsigned char)k[8 + hex])) hex++;
+    CHECK(env && strstr(env, "APP_ENV=development\n") && hex == 64 && strstr(env, "APP_NAME=\"My Shop V2\""), ".env with a random APP_KEY: %s", env ? env : "");
+    struct stat st;
+    CHECK(stat(TMP "/new/my shop_v2/.env", &st) == 0 && (st.st_mode & 077) == 0, ".env is the owner's only");
+    CHECK(exists(TMP "/new/my shop_v2/.gitignore") && exists(TMP "/new/my shop_v2/ui/pages") && exists(TMP "/new/my shop_v2/ui/components") &&
+          exists(TMP "/new/my shop_v2/public") && exists(TMP "/new/my shop_v2/database/migrations"), "the standard folders");
+    /* lyn_paths_resolve agrees with what new wrote */
+    LynPaths p;
+    char real[PATH_MAX];
+    if (realpath(dir, real)) {
+        lyn_paths_resolve(real, j, &p, false);
+        CHECK(strstr(p.pages, "/ui/pages") && strstr(p.database, "/database/app.sqlite") && strstr(p.storage, "/storage"), "and they are where lyn.json says");
+    }
+    lyn_free(j);
+    /* a second app has another key */
+    CHECK(lyn_app_scaffold_new(TMP "/new/second", err, sizeof(err)), "a second app: %s", err);
+    char *env2 = slurp(TMP "/new/second/.env");
+    CHECK(env2 && k && strncmp(strstr(env2, "APP_KEY="), k, 72) != 0, "with another APP_KEY");
+    free(cfg); free(env); free(env2);
+
+    /* into the same folder again, a file, a folder that isn't empty */
+    CHECK(!lyn_app_scaffold_new(dir, err, sizeof(err)) && strstr(err, "not empty"), "the same folder again: %s", err);
+    put(TMP "/new/file", "x");
+    CHECK(!lyn_app_scaffold_new(TMP "/new/file", err, sizeof(err)) && strstr(err, "is a file"), "a file: %s", err);
+    put(TMP "/new/busy/notes.txt", "mine");
+    CHECK(!lyn_app_scaffold_new(TMP "/new/busy", err, sizeof(err)) && strstr(err, "not empty (notes.txt)"), "a folder with a file of its own: %s", err);
+    CHECK(!exists(TMP "/new/busy/lyn.json") && !exists(TMP "/new/busy/.env"), "and nothing was written there");
+
+    /* what a repository starts with is fine, and its .gitignore stays */
+    lyn_mkdir_p(TMP "/new/repo/.git");
+    put(TMP "/new/repo/README.md", "# repo\n");
+    put(TMP "/new/repo/LICENSE", "MIT\n");
+    put(TMP "/new/repo/.gitignore", "my-own\r\n");
+    CHECK(lyn_app_scaffold_new(TMP "/new/repo", err, sizeof(err)), "a fresh repository (.git, README.md, LICENSE, .gitignore): %s", err);
+    char *gi = slurp(TMP "/new/repo/.gitignore"), *readme = slurp(TMP "/new/repo/README.md");
+    CHECK(gi && strcmp(gi, "my-own\r\n") == 0 && readme && strcmp(readme, "# repo\n") == 0, "its .gitignore and README stay as they were");
+    free(gi); free(readme);
+
+    /* names with quotes and dots; a name of nothing but dashes */
+    CHECK(lyn_app_scaffold_new(TMP "/new/quo\"te.app", err, sizeof(err)), "a folder name with a quote: %s", err);
+    cfg = slurp(TMP "/new/quo\"te.app/lyn.json");
+    env = slurp(TMP "/new/quo\"te.app/.env");
+    j = cfg ? json_of(cfg) : NULL;
+    CHECK(j && strcmp(lyn_obj_get_str(j, "name", ""), "Quo\"te App") == 0 && env && strstr(env, "APP_NAME=\"Quo te App\""),
+          "the quote is JSON in lyn.json and gone from .env: %s", env ? env : "");
+    lyn_free(j); free(cfg); free(env);
+    CHECK(lyn_app_scaffold_new(TMP "/new/---/", err, sizeof(err)), "a folder of dashes: %s", err);
+    cfg = slurp(TMP "/new/---/lyn.json");
+    CHECK(cfg && strstr(cfg, "\"My App\""), "is My App");
+    free(cfg);
+
+    /* a folder nobody may write to */
+    lyn_mkdir_p(TMP "/new/locked");
+    chmod(TMP "/new/locked", 0555);
+    if (geteuid() != 0) {
+        CHECK(!lyn_app_scaffold_new(TMP "/new/locked", err, sizeof(err)) && strstr(err, "can't be written"), "a read-only folder: %s", err);
+    } else printf("  (running as root: the read-only folder can't be tested)\n");
+    chmod(TMP "/new/locked", 0755);
+    /* a path that is too long */
+    char longp[PATH_MAX + 100];
+    memset(longp, 'a', sizeof(longp) - 1);
+    longp[sizeof(longp) - 1] = '\0';
+    memcpy(longp, TMP "/new/", strlen(TMP "/new/"));
+    CHECK(!lyn_app_scaffold_new(longp, err, sizeof(err)), "a path that is too long: %s", err);
+    rm_rf(TMP "/new");
+}
+
+/* =========================================================================
+ * Studio: the guards, then every action
+ * ========================================================================= */
+
+static void test_studio_guards(LynApp *app) {
+    printf("[5] Studio's guards\n");
+    static const char *const API[] = {"/_lyn/studio", "/_lyn/studio/api/overview", "/_lyn/studio/api/db/tables", "/_lyn/studio/api/ui/catalog", NULL};
+    for (int i = 0; API[i]; i++) {
+        CHECK(status_of(app, "GET", API[i], NULL, NULL, HDR("Host", "evil.example")) == 403, "%s: another host name (DNS rebinding)", API[i]);
+        CHECK(status_of(app, "GET", API[i], NULL, NULL, HDR("Origin", "https://evil.example")) == 403, "%s: another site's Origin", API[i]);
+        CHECK(status_of(app, "GET", API[i], NULL, NULL, HDR("Origin", "null")) == 403, "%s: Origin null", API[i]);
+        CHECK(status_of(app, "GET", API[i], NULL, NULL, HDR("Sec-Fetch-Site", "cross-site")) == 403, "%s: Sec-Fetch-Site cross-site", API[i]);
+        CHECK(status_of(app, "GET", API[i], NULL, NULL, HDR("Sec-Fetch-Site", "same-site")) == 403, "%s: same-site (another port)", API[i]);
+        CHECK(status_of(app, "GET", API[i], NULL, NULL, HDR("_ip", "10.0.0.5")) == 403, "%s: another computer", API[i]);
+        CHECK(status_of(app, "GET", API[i], NULL, NULL, HDR("X-Forwarded-For", "10.0.0.5")) == 403, "%s: through a proxy", API[i]);
+        CHECK(status_of(app, "GET", API[i], NULL, NULL, HDR("Origin", "http://127.0.0.1:8080", "Sec-Fetch-Site", "same-origin")) == 200, "%s: its own page", API[i]);
+    }
+    R r = go(app, "GET", "/_lyn/studio/api/overview", NULL, NULL, HDR("Host", "evil.example"));
+    CHECK(strstr(err_of(&r), "LYN_STUDIO_HOSTS"), "the refusal says how to allow a name: %s", r.body);
+    done(&r);
+    CHECK(status_of(app, "GET", "/_lyn/studio", NULL, NULL, HDR("Host", "app.localhost:3000")) == 200, "*.localhost");
+    CHECK(status_of(app, "GET", "/_lyn/studio", NULL, NULL, HDR("Host", "[::1]:8080")) == 200, "[::1]");
+    CHECK(status_of(app, "GET", "/_lyn/studio", NULL, NULL, HDR("Host", "")) == 200, "no Host at all (HTTP/1.0)");
+    CHECK(status_of(app, "GET", "/_lyn/studio", NULL, NULL, HDR("_ip", "::1")) == 200, "the IPv6 loopback");
+    setenv("LYN_STUDIO_HOSTS", "dev.test, other.test", 1);
+    CHECK(status_of(app, "GET", "/_lyn/studio", NULL, NULL, HDR("Host", "dev.test:8080")) == 200, "a name of LYN_STUDIO_HOSTS");
+    CHECK(status_of(app, "GET", "/_lyn/studio", NULL, NULL, HDR("Host", "dev.test.evil.example")) == 403, "only that name");
+    unsetenv("LYN_STUDIO_HOSTS");
+
+    /* what changes something: POST, with X-Lyn-Studio: 1 */
+    static const char *const MUT[] = {"impersonation/start", "impersonation/stop", "env/reveal", "db/query", "migrations/run", "migrations/rollback",
+                                      "queue/work", "queue/retry", "queue/forget", "cache/forget", "cache/flush", "profiler/clear",
+                                      "ui/remote/install", "ui/add", "ui/crud", "ui/export", "ui/install", NULL};
+    for (int i = 0; MUT[i]; i++) {
+        char url[200];
+        snprintf(url, sizeof(url), "/_lyn/studio/api/%s", MUT[i]);
+        r = go(app, "GET", url, NULL, NULL, STUDIO);
+        CHECK(r.status == 405 && strcmp(hdr(&r, "Allow"), "POST") == 0, "%s: GET is 405 with Allow: POST", MUT[i]);
+        done(&r);
+        CHECK(status_of(app, "POST", url, "{}", NULL, NULL) == 403, "%s: without X-Lyn-Studio", MUT[i]);
+        CHECK(status_of(app, "POST", url, "{}", NULL, HDR("X-Lyn-Studio", "true")) == 403, "%s: X-Lyn-Studio other than 1", MUT[i]);
+        CHECK(status_of(app, "POST", url, "{}", NULL, HDR("X-Lyn-Studio", "1", "Origin", "http://localhost:9999")) == 403, "%s: from another port", MUT[i]);
+    }
+    CHECK(status_of(app, "GET", "/_lyn/studio/api/ui/remote", NULL, NULL, NULL) == 403, "ui/remote: without X-Lyn-Studio");
+    CHECK(status_of(app, "GET", "/_lyn/studio/api/ui/remote/preview", NULL, NULL, NULL) == 403, "ui/remote/preview: without X-Lyn-Studio");
+    r = go(app, "GET", "/_lyn/studio/api/ui/remote/demo?file=a.lyncb&demo=b.lyncb", NULL, NULL, STUDIO);
+    CHECK(r.status == 403 && strstr(r.body, "Sec-Fetch-Site"), "ui/remote/demo: only inside Studio's frame (Sec-Fetch-Site: same-origin)");
+    done(&r);
+    r = go(app, "GET", "/_lyn/studio/api/nope", NULL, NULL, NULL);
+    CHECK(r.status == 404 && strcmp(err_of(&r), "Unknown studio endpoint") == 0, "an unknown action");
+    done(&r);
+    CHECK(status_of(app, "GET", "/_lyn/studio/api/", NULL, NULL, NULL) == 404, "no action");
+    CHECK(status_of(app, "GET", "/_lyn/studio/api/../admin", NULL, NULL, NULL) == 404, "a path with ..");
+
+    /* production: there is no Studio */
+    app->env.is_prod = true;
+    for (int i = 0; API[i]; i++) CHECK(status_of(app, "GET", API[i], NULL, NULL, NULL) == 404, "%s: 404 in production", API[i]);
+    CHECK(status_of(app, "POST", "/_lyn/studio/api/db/query", "{\"sql\":\"SELECT 1\"}", NULL, STUDIO) == 404, "its actions too");
+    app->env.is_prod = false;
+}
+
+static void test_studio_overview(LynApp *app) {
+    printf("[6] Studio: overview, routes, graph, services, middlewares, profiler, diagnostics\n");
+    R r = go(app, "GET", "/_lyn/studio/api/overview", NULL, NULL, NULL);
+    CHECK(r.status == 200 && has_keys(r.json, "root,navigation,filesCount,componentsCount,interactiveComponentsCount,staticComponentsCount,pagesCount,"
+                                              "endpointsCount,serverFunctionsCount,dbConnected,dbDriver,tablesCount,recentRequests,recentErrors,lastCompile,"
+                                              "env,framework,features,text,refreshMs"),
+          "overview's fields");
+    CHECK(lyn_obj_get_int(r.json, "pagesCount", 0) == 1 && lyn_obj_get_int(r.json, "endpointsCount", 0) == 5 && lyn_obj_get_bool(r.json, "dbConnected", false),
+          "its counts: %s", r.body);
+    const LynVal *env = lyn_obj_get(r.json, "env");
+    const LynVal *key = find_by(env, "key", "APP_KEY"), *tok = find_by(env, "key", "SECRET_TOKEN"), *sh = find_by(env, "key", "SHORT_PASS"),
+                 *mid = find_by(env, "key", "MIDDLE_KEY"), *plain = find_by(env, "key", "PLAIN");
+    CHECK(key && lyn_obj_get_bool(key, "masked", false) && strcmp(lyn_obj_get_str(key, "value", ""), "0123••••••••cdef") == 0, "APP_KEY: 4 and 4 shown: %s", lyn_obj_get_str(key, "value", ""));
+    CHECK(tok && strcmp(lyn_obj_get_str(tok, "value", ""), "abcd••••••••wxyz") == 0, "a token");
+    CHECK(sh && strcmp(lyn_obj_get_str(sh, "value", ""), "••••••••") == 0, "a short secret hidden whole");
+    CHECK(mid && strcmp(lyn_obj_get_str(mid, "value", ""), "ab••••••••kl") == 0, "8 to 15 characters: 2 and 2");
+    CHECK(plain && !lyn_obj_get_bool(plain, "masked", true) && strcmp(lyn_obj_get_str(plain, "value", ""), "hello") == 0, "what isn't secret as it is");
+    CHECK(!strstr(r.body, "0123456789abcdef0123456789abcdef"), "the whole APP_KEY is nowhere in the answer");
+    const LynVal *fw = lyn_obj_get(r.json, "framework");
+    CHECK(has_keys(fw, "name,id,lang,version,fileExt,runtime,runtimeVersion,componentsRepo,keywords") && strcmp(lyn_obj_get_str(fw, "fileExt", ""), ".lyncb") == 0,
+          "framework");
+    CHECK(lyn_arr_len(lyn_obj_get(r.json, "features")) == 24, "24 Studio features");
+    done(&r);
+
+    r = go(app, "POST", "/_lyn/studio/api/env/reveal", "{\"key\":\"APP_KEY\"}", NULL, STUDIO);
+    CHECK(r.status == 200 && strcmp(lyn_obj_get_str(r.json, "value", ""), "0123456789abcdef0123456789abcdef0123456789abcdef") == 0, "env/reveal shows one value");
+    done(&r);
+    CHECK(status_of(app, "POST", "/_lyn/studio/api/env/reveal", "{\"key\":\"NOPE\"}", NULL, STUDIO) == 404, "env/reveal of an unknown key");
+    CHECK(status_of(app, "POST", "/_lyn/studio/api/env/reveal", "{}", NULL, STUDIO) == 404, "env/reveal without a key");
+    CHECK(status_of(app, "POST", "/_lyn/studio/api/env/reveal", "{\"key\":5}", NULL, STUDIO) == 404, "env/reveal with a number");
+    CHECK(status_of(app, "POST", "/_lyn/studio/api/env/reveal", "[\"APP_KEY\"]", NULL, STUDIO) == 404, "env/reveal with a list");
+
+    r = go(app, "GET", "/_lyn/studio/api/routes", NULL, NULL, NULL);
+    const LynVal *pages = lyn_obj_get(r.json, "pages"), *eps = lyn_obj_get(r.json, "endpoints"), *fns = lyn_obj_get(r.json, "serverFunctions");
+    CHECK(r.status == 200 && lyn_arr_len(pages) == 1 && strcmp(lyn_obj_get_str(lyn_arr_get(pages, 0), "path", ""), "/") == 0, "routes: the page");
+    const LynVal *rep = find_by(eps, "path", "/api/report");
+    const LynVal *st = find_by(eps, "path", "/api/admin/stats/{id}");
+    CHECK(st && lyn_arr_len(lyn_obj_get(st, "params")) == 1 && strcmp(lyn_as_str(lyn_arr_get(lyn_obj_get(st, "params"), 0), ""), "id") == 0, "an endpoint's {id}");
+    CHECK(lyn_arr_len(eps) == 5 && rep && strcmp(lyn_as_str(lyn_arr_get(lyn_obj_get(rep, "params"), 0), ""), "q") == 0, "routes: the endpoints: %s", rep ? lyn_json_stringify(rep) : "");
+    const LynVal *ping = find_by(fns, "function", "ADMIN-PING"), *greet = find_by(fns, "function", "ADMIN-GREET");
+    CHECK(ping && greet && strstr(lyn_obj_get_str(greet, "signature", ""), "USING name: string, age: int") &&
+          strcmp(lyn_obj_get_str(greet, "path", ""), "ui/Admin.lyncb") == 0 && lyn_obj_get_int(greet, "line", 0) > 1,
+          "routes: the server programs, with signature, file and line: %s", greet ? lyn_json_stringify(greet) : "(none)");
+    done(&r);
+
+    r = go(app, "GET", "/_lyn/studio/api/graph", NULL, NULL, NULL);
+    CHECK(r.status == 200 && find_by(lyn_obj_get(r.json, "components"), "name", "Card") && lyn_obj_get(r.json, "contexts"), "graph: the components");
+    done(&r);
+    r = go(app, "GET", "/_lyn/studio/api/services", NULL, NULL, NULL);
+    CHECK(r.status == 200 && strstr(lyn_obj_get_str(r.json, "self", ""), "Tools") && lyn_arr_len(lyn_obj_get(r.json, "services")) == 0, "services: none to call");
+    done(&r);
+    r = go(app, "GET", "/_lyn/studio/api/middlewares", NULL, NULL, NULL);
+    const LynVal *rows = lyn_obj_get(r.json, "routes"), *boss = find_by(rows, "symbol", "BOSS-ONLY"), *open_ = find_by(rows, "symbol", "API-OPEN");
+    CHECK(r.status == 200 && lyn_arr_len(lyn_obj_get(r.json, "global")) == 0 && lyn_arr_len(lyn_obj_get(r.json, "builtin")) == 7 &&
+          boss && lyn_obj_get_bool(boss, "protected", false) && open_ && !lyn_obj_get_bool(open_, "protected", true),
+          "middlewares: built in, and which routes are protected");
+    done(&r);
+
+    /* the profiler keeps the app's requests, not Studio's */
+    CHECK(status_of(app, "POST", "/_lyn/studio/api/profiler/clear", "{}", NULL, STUDIO) == 200, "profiler/clear");
+    CHECK(status_of(app, "GET", "/", NULL, NULL, NULL) == 200, "the app's page");
+    CHECK(status_of(app, "GET", "/nothing-here", NULL, NULL, NULL) == 404, "a page that isn't there");
+    r = go(app, "GET", "/_lyn/studio/api/profiler", NULL, NULL, NULL);
+    const LynVal *entries = lyn_obj_get(r.json, "entries");
+    CHECK(r.status == 200 && lyn_arr_len(entries) == 2 && strcmp(lyn_obj_get_str(lyn_arr_get(entries, 0), "path", ""), "/nothing-here") == 0,
+          "profiler: the newest first: %.300s", r.body);
+    done(&r);
+    r = go(app, "GET", "/_lyn/studio/api/overview", NULL, NULL, NULL);
+    CHECK(lyn_obj_get_int(r.json, "recentRequests", 0) == 2, "the overview counts them");
+    done(&r);
+    CHECK(status_of(app, "POST", "/_lyn/studio/api/profiler/clear", "{}", NULL, STUDIO) == 200, "profiler/clear");
+    r = go(app, "GET", "/_lyn/studio/api/profiler", NULL, NULL, NULL);
+    CHECK(lyn_arr_len(lyn_obj_get(r.json, "entries")) == 0, "and they are gone");
+    done(&r);
+
+    r = go(app, "GET", "/_lyn/studio/api/diagnostics", NULL, NULL, NULL);
+    CHECK(r.status == 200 && lyn_obj_get(r.json, "problems") && lyn_obj_get_int(r.json, "files", 0) == 3, "diagnostics: %s", r.body);
+    done(&r);
+}
+
+static void test_studio_auth(LynApp *app) {
+    printf("[7] Studio: impersonation\n");
+    char *cookie = NULL;
+    R r = go(app, "GET", "/_lyn/studio/api/impersonation", NULL, NULL, NULL);
+    const LynVal *accounts = lyn_obj_get(r.json, "accounts");
+    CHECK(r.status == 200 && lyn_arr_len(accounts) == 3 && lyn_obj_get(r.json, "currentUser")->type == LYN_NULL &&
+          !lyn_obj_get_bool(r.json, "isImpersonating", true), "nobody signed in; the accounts listed");
+    CHECK(!strstr(r.body, "password_hash") && !strstr(r.body, "pbkdf2") && !strstr(r.body, "TOKEN-ANN"), "without passwords or tokens: %.300s", r.body);
+    done(&r);
+    static const char *const BAD[] = {"{}", "{\"id\":null}", "{\"id\":\"\"}", "{\"email\":\"\"}", "{\"email\":5}", "[]", "\"x\"", "nope", NULL};
+    for (int i = 0; BAD[i]; i++) CHECK(status_of(app, "POST", "/_lyn/studio/api/impersonation/start", BAD[i], NULL, STUDIO) == 400, "start with %s: 400", BAD[i]);
+    CHECK(status_of(app, "POST", "/_lyn/studio/api/impersonation/start", "{\"id\":99}", NULL, STUDIO) == 404, "an account that isn't there");
+    CHECK(status_of(app, "POST", "/_lyn/studio/api/impersonation/start", "{\"id\":9007199254740993}", NULL, STUDIO) == 404, "an id beyond 2^53");
+    CHECK(status_of(app, "POST", "/_lyn/studio/api/impersonation/start", "{\"email\":\"nobody@example.com\"}", NULL, STUDIO) == 404, "an email that isn't there");
+
+    r = go(app, "POST", "/_lyn/studio/api/impersonation/start", "{\"id\":\"2\"}", NULL, STUDIO);
+    keep(&cookie, &r);
+    const LynVal *cu = lyn_obj_get(r.json, "currentUser");
+    CHECK(r.status == 200 && strcmp(lyn_obj_get_str(cu, "name", ""), "Sam") == 0 && lyn_obj_get_bool(r.json, "isImpersonating", false) &&
+          lyn_obj_get(r.json, "impersonatorId")->type == LYN_NULL && !strstr(r.body, "pbkdf2"), "start as Sam (id as a string): %s", r.body);
+    done(&r);
+    r = go(app, "POST", "/_lyn/rpc", "{\"fn\":\"ADMIN-PING\",\"args\":[]}", cookie, HDR("X-Lyn-Rpc", "1"));
+    done(&r);
+    r = go(app, "POST", "/_lyn/studio/api/impersonation/start", "{\"email\":\"MIA@example.com\"}", cookie, STUDIO);
+    keep(&cookie, &r);
+    CHECK(r.status == 200 && strcmp(lyn_obj_get_str(lyn_obj_get(r.json, "currentUser"), "name", ""), "Mia") == 0, "then as Mia, by email in another case");
+    done(&r);
+    r = go(app, "GET", "/_lyn/studio/api/impersonation", NULL, cookie, NULL);
+    CHECK(lyn_obj_get_bool(r.json, "isImpersonating", false) && strcmp(lyn_obj_get_str(lyn_obj_get(r.json, "currentUser"), "name", ""), "Mia") == 0, "the state says so");
+    done(&r);
+    r = go(app, "POST", "/_lyn/studio/api/impersonation/stop", "{}", cookie, STUDIO);
+    keep(&cookie, &r);
+    CHECK(r.status == 200 && !lyn_obj_get_bool(r.json, "isImpersonating", true) && lyn_obj_get(r.json, "currentUser")->type == LYN_NULL,
+          "stop: back to nobody: %s", r.body);
+    done(&r);
+    r = go(app, "POST", "/_lyn/studio/api/impersonation/stop", "{}", cookie, STUDIO);
+    CHECK(r.status == 200 && !lyn_obj_get_bool(r.json, "isImpersonating", true), "stop again: nothing to stop");
+    done(&r);
+
+    /* signed in as Ann first: stop brings Ann back */
+    free(cookie);
+    cookie = NULL;
+    r = go(app, "POST", "/_lyn/admin/api/dev-login", "{\"id\":1}", NULL, ADMIN);
+    keep(&cookie, &r);
+    done(&r);
+    r = go(app, "POST", "/_lyn/studio/api/impersonation/start", "{\"id\":3}", cookie, STUDIO);
+    keep(&cookie, &r);
+    CHECK(r.status == 200 && lyn_obj_get_int(r.json, "impersonatorId", 0) == 1, "Ann impersonates Mia: impersonatorId 1: %s", r.body);
+    done(&r);
+    r = go(app, "POST", "/_lyn/studio/api/impersonation/stop", "{}", cookie, STUDIO);
+    keep(&cookie, &r);
+    CHECK(strcmp(lyn_obj_get_str(lyn_obj_get(r.json, "currentUser"), "name", ""), "Ann") == 0, "stop: Ann again");
+    done(&r);
+    free(cookie);
+
+    /* no accounts table: nothing to impersonate */
+    lyn_db_exec_script(app->db, "ALTER TABLE users RENAME TO users_away;");
+    r = go(app, "GET", "/_lyn/studio/api/impersonation", NULL, NULL, NULL);
+    CHECK(r.status == 200 && lyn_arr_len(lyn_obj_get(r.json, "accounts")) == 0, "no users table: no accounts");
+    done(&r);
+    CHECK(status_of(app, "POST", "/_lyn/studio/api/impersonation/start", "{\"id\":1}", NULL, STUDIO) == 404, "and none to start");
+    lyn_db_exec_script(app->db, "ALTER TABLE users_away RENAME TO users;");
+}
+
+static void test_studio_db(LynApp *app) {
+    printf("[8] Studio: database\n");
+    R r = go(app, "GET", "/_lyn/studio/api/db/tables", NULL, NULL, NULL);
+    const LynVal *tables = lyn_obj_get(r.json, "tables");
+    const LynVal *teas = find_by(tables, "name", "teas"), *big = find_by(tables, "name", "big"), *weird = find_by(tables, "name", "we ird \"t\" \xF0\x9F\x98\x80");
+    CHECK(r.status == 200 && lyn_obj_get_bool(r.json, "connected", false) && strcmp(lyn_obj_get_str(r.json, "driver", ""), "sqlite") == 0 &&
+          teas && lyn_obj_get_int(teas, "rows", 0) == 2 && lyn_arr_len(lyn_obj_get(teas, "columns")) == 3 && big && lyn_obj_get_int(big, "rows", 0) == 250,
+          "db/tables: names, rows and columns");
+    CHECK(weird && lyn_obj_get_int(weird, "rows", 0) == 1 && find_by(lyn_obj_get(weird, "columns"), "name", "</script>"),
+          "a table named with a space, quotes and an emoji, a column named </script>");
+    done(&r);
+    r = go(app, "GET", "/_lyn/studio/api/db/rows?table=we%20ird%20%22t%22%20%F0%9F%98%80", NULL, NULL, NULL);
+    CHECK(r.status == 200 && lyn_arr_len(lyn_obj_get(r.json, "items")) == 1 && strcmp(lyn_obj_get_str(lyn_arr_get(lyn_obj_get(r.json, "items"), 0), "</script>", ""), "</script><script>x</script>") == 0,
+          "db/rows of that table: %s", r.body);
+    done(&r);
+
+    r = go(app, "GET", "/_lyn/studio/api/db/rows?table=teas", NULL, NULL, NULL);
+    CHECK(r.status == 200 && lyn_arr_len(lyn_obj_get(r.json, "items")) == 2 && lyn_obj_get_int(r.json, "total", 0) == 2 &&
+          lyn_obj_get_int(r.json, "page", 0) == 1 && lyn_obj_get_int(r.json, "perPage", 0) == 25 && lyn_obj_get_int(r.json, "lastPage", 0) == 1 &&
+          lyn_arr_len(lyn_obj_get(r.json, "columns")) == 3, "db/rows: a page of rows");
+    done(&r);
+    r = go(app, "GET", "/_lyn/studio/api/db/rows?table=big&page=3&perPage=100", NULL, NULL, NULL);
+    CHECK(lyn_arr_len(lyn_obj_get(r.json, "items")) == 50 && lyn_obj_get_int(r.json, "lastPage", 0) == 3 &&
+          lyn_obj_get_int(lyn_arr_get(lyn_obj_get(r.json, "items"), 0), "v", 0) == 201, "more than 200 rows: the third page of 100");
+    done(&r);
+    r = go(app, "GET", "/_lyn/studio/api/db/rows?table=big&page=-4&perPage=100000", NULL, NULL, NULL);
+    CHECK(lyn_obj_get_int(r.json, "page", 0) == 1 && lyn_obj_get_int(r.json, "perPage", 0) == 100, "page below 1 and perPage above 100");
+    done(&r);
+    r = go(app, "GET", "/_lyn/studio/api/db/rows?table=big&page=abc&perPage=0", NULL, NULL, NULL);
+    CHECK(lyn_obj_get_int(r.json, "page", 0) == 1 && lyn_obj_get_int(r.json, "perPage", 0) == 1, "page that isn't a number, perPage 0");
+    done(&r);
+    r = go(app, "GET", "/_lyn/studio/api/db/rows?table=big&page=99999999999999999999", NULL, NULL, NULL);
+    CHECK(r.status == 200 && lyn_arr_len(lyn_obj_get(r.json, "items")) == 0, "a page beyond 2^63: no rows, no error (%d)", r.status);
+    done(&r);
+    r = go(app, "GET", "/_lyn/studio/api/db/rows?table=empty", NULL, NULL, NULL);
+    CHECK(r.status == 200 && lyn_arr_len(lyn_obj_get(r.json, "items")) == 0 && lyn_obj_get_int(r.json, "lastPage", 0) == 1, "an empty table");
+    done(&r);
+    r = go(app, "GET", "/_lyn/studio/api/db/rows?table=nopk", NULL, NULL, NULL);
+    const LynVal *row = lyn_arr_get(lyn_obj_get(r.json, "items"), 0);
+    CHECK(r.status == 200 && row && lyn_obj_get(row, "b")->type == LYN_NULL, "a table without a primary key, NULL in a column");
+    done(&r);
+    r = go(app, "GET", "/_lyn/studio/api/db/rows?table=blobs", NULL, NULL, NULL);
+    row = lyn_arr_get(lyn_obj_get(r.json, "items"), 0);
+    CHECK(r.status == 200 && r.json && row && lyn_obj_get(row, "n")->type == LYN_NULL && lyn_obj_get(row, "big")->type == LYN_INT &&
+          lyn_obj_get(row, "big")->u.i == INT64_MAX && strstr(r.body, "9223372036854775807"), "a BLOB, NULL and 2^63-1 come back as valid JSON: %s", r.body);
+    done(&r);
+    r = go(app, "GET", "/_lyn/studio/api/db/rows?table=users", NULL, NULL, NULL);
+    CHECK(r.status == 200 && lyn_arr_len(lyn_obj_get(r.json, "items")) == 3 && !strstr(r.body, "pbkdf2") && !strstr(r.body, "TOKEN-ANN"),
+          "users without password hashes and tokens");
+    done(&r);
+    CHECK(status_of(app, "GET", "/_lyn/studio/api/db/rows?table=lyn_sessions", NULL, NULL, NULL) == 403, "lyn_sessions isn't shown");
+    static const char *const BADT[] = {"", "nope", "teas;DROP%20TABLE%20teas", "..%2Fteas", "we%20ird", "%22teas%22", "TEAS", NULL};
+    for (int i = 0; BADT[i]; i++) {
+        char url[200];
+        snprintf(url, sizeof(url), "/_lyn/studio/api/db/rows?table=%s", BADT[i]);
+        CHECK(status_of(app, "GET", url, NULL, NULL, NULL) == 404, "db/rows of '%s': 404", BADT[i]);
+    }
+    CHECK(status_of(app, "GET", "/_lyn/studio/api/db/rows", NULL, NULL, NULL) == 404, "db/rows without a table");
+
+    /* db/query */
+    r = go(app, "POST", "/_lyn/studio/api/db/query", "{\"sql\":\"SELECT * FROM big ORDER BY id\"}", NULL, STUDIO);
+    CHECK(r.status == 200 && strcmp(lyn_obj_get_str(r.json, "type", ""), "select") == 0 && lyn_obj_get_int(r.json, "count", 0) == 250 &&
+          lyn_arr_len(lyn_obj_get(r.json, "rows")) == 200 && lyn_obj_has(r.json, "durationMs"), "250 rows: count 250, the first 200 sent");
+    done(&r);
+    r = go(app, "POST", "/_lyn/studio/api/db/query", "{\"sql\":\"SELECT * FROM \\\"we ird \\\"\\\"t\\\"\\\" \xF0\x9F\x98\x80\\\"\"}", NULL, STUDIO);
+    row = lyn_arr_get(lyn_obj_get(r.json, "rows"), 0);
+    CHECK(r.status == 200 && row && strcmp(lyn_obj_get_str(row, "c \"ol\"", ""), "line\nbreak \xF0\x9F\x98\x80 \"q\"") == 0 &&
+          strcmp(lyn_obj_get_str(row, "</script>", ""), "</script><script>x</script>") == 0, "odd names and values come back as they are: %s", r.body);
+    done(&r);
+    r = go(app, "POST", "/_lyn/studio/api/db/query", "{\"sql\":\"SELECT 9007199254740993 AS big, '9007199254740993' AS s, x'00' AS b\"}", NULL, STUDIO);
+    row = lyn_arr_get(lyn_obj_get(r.json, "rows"), 0);
+    CHECK(r.status == 200 && row && lyn_obj_get(row, "big")->type == LYN_INT && lyn_obj_get(row, "big")->u.i == 9007199254740993LL &&
+          strcmp(lyn_obj_get_str(row, "s", ""), "9007199254740993") == 0, "2^53+1 stays exact, as a number and as a string: %s", r.body);
+    done(&r);
+    static const char *const EMPTY[] = {"{}", "{\"sql\":\"\"}", "{\"sql\":\"   \"}", "{\"sql\":null}", "{\"sql\":5}", "[\"SELECT 1\"]", "nope", NULL};
+    for (int i = 0; EMPTY[i]; i++) {
+        r = go(app, "POST", "/_lyn/studio/api/db/query", EMPTY[i], NULL, STUDIO);
+        CHECK(r.status == 400 && strcmp(err_of(&r), "SQL query is required") == 0, "db/query with %s: 400 (%d %s)", EMPTY[i], r.status, r.body);
+        done(&r);
+    }
+    r = go(app, "POST", "/_lyn/studio/api/db/query", "{\"sql\":\"SELECT FROM\"}", NULL, STUDIO);
+    CHECK(r.status == 400 && strstr(err_of(&r), "syntax error"), "SQL that doesn't parse: 400 with SQLite's reason: %s", r.body);
+    done(&r);
+    r = go(app, "POST", "/_lyn/studio/api/db/query", "{\"sql\":\"SELEC 1\"}", NULL, STUDIO);
+    CHECK(r.status == 403 && strstr(err_of(&r), "SELEC isn't a query that only reads"), "a first word that isn't a read: not run without allowWrite: %s", r.body);
+    done(&r);
+    r = go(app, "POST", "/_lyn/studio/api/db/query", "{\"sql\":\"SELECT 1\\u0000; DROP TABLE teas\"}", NULL, STUDIO);
+    CHECK(r.status == 200 && lyn_obj_get_int(r.json, "count", 0) == 1, "SQL with a NUL: the part before it (one SELECT) runs, the rest isn't seen: %d", r.status);
+    done(&r);
+    r = go(app, "POST", "/_lyn/studio/api/db/query", "{\"sql\":\"DELETE FROM teas\"}", NULL, STUDIO);
+    CHECK(r.status == 403 && strstr(err_of(&r), "Allow write queries"), "a write without allowWrite: 403: %s", r.body);
+    done(&r);
+    r = go(app, "POST", "/_lyn/studio/api/db/query", "{\"sql\":\"SELECT 1; DELETE FROM teas\"}", NULL, STUDIO);
+    CHECK(r.status == 403 && strstr(err_of(&r), "more than one statement"), "a read followed by a write isn't run as a read: %d %s", r.status, r.body);
+    done(&r);
+    r = go(app, "POST", "/_lyn/studio/api/db/query", "{\"sql\":\"DELETE FROM teas\",\"allowWrite\":\"false\"}", NULL, STUDIO);
+    CHECK(r.status == 403, "allowWrite \"false\" is no");
+    done(&r);
+    r = go(app, "POST", "/_lyn/studio/api/db/query", "{\"sql\":\"DELETE FROM teas\",\"allowWrite\":0}", NULL, STUDIO);
+    CHECK(r.status == 403, "allowWrite 0 is no");
+    done(&r);
+    LynVal *n = lyn_db_query_one(app->db, "SELECT COUNT(*) AS n FROM teas", NULL);
+    CHECK(lyn_obj_get_int(n, "n", 0) == 2, "teas are all still there");
+    lyn_free(n);
+    r = go(app, "POST", "/_lyn/studio/api/db/query", "{\"sql\":\"UPDATE teas SET price = price + 1\",\"allowWrite\":true}", NULL, STUDIO);
+    CHECK(r.status == 200 && strcmp(lyn_obj_get_str(r.json, "type", ""), "statement") == 0 && lyn_obj_get_int(r.json, "affected", 0) == 2, "a write with allowWrite: %s", r.body);
+    done(&r);
+    r = go(app, "POST", "/_lyn/studio/api/db/query", "{\"sql\":\"INSERT INTO nope VALUES (1)\",\"allowWrite\":1}", NULL, STUDIO);
+    CHECK(r.status == 400 && *err_of(&r), "a write that fails: 400: %s", r.body);
+    done(&r);
+
+    /* without a database (this port always has one, in memory without "database": the guard is still tested) */
+    LynDb *db = app->db;
+    app->db = NULL;
+    r = go(app, "GET", "/_lyn/studio/api/db/tables", NULL, NULL, NULL);
+    CHECK(r.status == 200 && !lyn_obj_get_bool(r.json, "connected", true) && lyn_arr_len(lyn_obj_get(r.json, "tables")) == 0, "no database: db/tables");
+    done(&r);
+    CHECK(status_of(app, "GET", "/_lyn/studio/api/db/rows?table=teas", NULL, NULL, NULL) == 400, "no database: db/rows");
+    CHECK(status_of(app, "POST", "/_lyn/studio/api/db/query", "{\"sql\":\"SELECT 1\"}", NULL, STUDIO) == 400, "no database: db/query");
+    r = go(app, "GET", "/_lyn/studio/api/migrations", NULL, NULL, NULL);
+    CHECK(r.status == 200 && !lyn_obj_get_bool(r.json, "connected", true), "no database: migrations");
+    done(&r);
+    CHECK(status_of(app, "POST", "/_lyn/studio/api/migrations/run", "{}", NULL, STUDIO) == 400, "no database: migrations/run");
+    r = go(app, "GET", "/_lyn/studio/api/queue", NULL, NULL, NULL);
+    CHECK(r.status == 200 && !lyn_obj_get_bool(r.json, "connected", true) && lyn_obj_get(r.json, "stats")->type == LYN_NULL, "no database: queue");
+    done(&r);
+    CHECK(status_of(app, "POST", "/_lyn/studio/api/queue/work", "{}", NULL, STUDIO) == 400, "no database: queue/work");
+    CHECK(status_of(app, "POST", "/_lyn/studio/api/queue/retry", "{\"all\":true}", NULL, STUDIO) == 400, "no database: queue/retry");
+    r = go(app, "GET", "/_lyn/studio/api/overview", NULL, NULL, NULL);
+    CHECK(r.status == 200 && !lyn_obj_get_bool(r.json, "dbConnected", true) && lyn_obj_get(r.json, "dbDriver")->type == LYN_NULL, "no database: overview");
+    done(&r);
+    r = go(app, "GET", "/_lyn/studio/api/ui/catalog", NULL, NULL, NULL);
+    CHECK(r.status == 200 && lyn_arr_len(lyn_obj_get(r.json, "tables")) == 0, "no database: ui/catalog");
+    done(&r);
+    app->db = db;
+}
+
+static void test_studio_migrations(LynApp *app) {
+    printf("[9] Studio: migrations\n");
+    R r = go(app, "GET", "/_lyn/studio/api/migrations", NULL, NULL, NULL);
+    const LynVal *list = lyn_obj_get(r.json, "migrations");
+    CHECK(r.status == 200 && lyn_obj_get_bool(r.json, "connected", false) && strstr(lyn_obj_get_str(r.json, "directory", ""), "database/migrations") &&
+          lyn_arr_len(list) == 1, "the migration with CRLF line endings is listed: %s", r.body);
+    done(&r);
+    /* twice at once: one applies it */
+    Job j[2] = {{app, "POST", "/_lyn/studio/api/migrations/run", "{}", NULL, STUDIO, 0, NULL}, {app, "POST", "/_lyn/studio/api/migrations/run", "{}", NULL, STUDIO, 0, NULL}};
+    at_once(j, 2);
+    LynVal *a = json_of(j[0].out), *b = json_of(j[1].out);
+    size_t applied = lyn_arr_len(lyn_obj_get(a, "applied")) + lyn_arr_len(lyn_obj_get(b, "applied"));
+    CHECK(j[0].status == 200 && j[1].status == 200 && applied == 1, "migrations/run twice at once: applied once (%s | %s)", j[0].out, j[1].out);
+    lyn_free(a); lyn_free(b);
+    jobs_free(j, 2);
+    LynVal *t = lyn_db_query_one(app->db, "SELECT COUNT(*) AS n FROM sqlite_master WHERE name = 'notes'", NULL);
+    CHECK(lyn_obj_get_int(t, "n", 0) == 1, "the table is there");
+    lyn_free(t);
+    r = go(app, "POST", "/_lyn/studio/api/migrations/run", "{}", NULL, STUDIO);
+    CHECK(r.status == 200 && lyn_arr_len(lyn_obj_get(r.json, "applied")) == 0, "run again: nothing to do");
+    done(&r);
+    r = go(app, "POST", "/_lyn/studio/api/migrations/rollback", "{}", NULL, STUDIO);
+    CHECK(r.status == 200 && lyn_arr_len(lyn_obj_get(r.json, "rolledBack")) == 1, "rollback: %s", r.body);
+    done(&r);
+    t = lyn_db_query_one(app->db, "SELECT COUNT(*) AS n FROM sqlite_master WHERE name = 'notes'", NULL);
+    CHECK(lyn_obj_get_int(t, "n", 1) == 0, "the -- down part ran");
+    lyn_free(t);
+    r = go(app, "POST", "/_lyn/studio/api/migrations/rollback", "{}", NULL, STUDIO);
+    CHECK(r.status == 200 && lyn_arr_len(lyn_obj_get(r.json, "rolledBack")) == 0, "rollback again: nothing");
+    done(&r);
+    /* a migration that fails: 500 with SQLite's reason, nothing half done */
+    put(TMP "/app/database/migrations/2026_02_01_000000_broken.sql", "CREATE TABLE ok_one (id INTEGER);\nCREATE TABL broken;\n");
+    r = go(app, "POST", "/_lyn/studio/api/migrations/run", "{}", NULL, STUDIO);
+    CHECK(r.status == 500 && *err_of(&r), "a broken migration: 500: %s", r.body);
+    done(&r);
+    unlink(TMP "/app/database/migrations/2026_02_01_000000_broken.sql");
+    r = go(app, "POST", "/_lyn/studio/api/migrations/run", "{}", NULL, STUDIO);
+    CHECK(r.status == 200 && lyn_arr_len(lyn_obj_get(r.json, "applied")) == 1, "fixed: it runs: %s", r.body);
+    done(&r);
+    /* the migrations folder isn't there */
+    LynPaths *paths = app->paths;
+    LynPaths none = *paths;
+    snprintf(none.migrations, sizeof(none.migrations), "%s/no/such/folder", paths->root);
+    app->paths = &none;
+    r = go(app, "GET", "/_lyn/studio/api/migrations", NULL, NULL, NULL);
+    CHECK(r.status == 200 && lyn_arr_len(lyn_obj_get(r.json, "migrations")) == 0, "no migrations folder: none");
+    done(&r);
+    r = go(app, "POST", "/_lyn/studio/api/migrations/run", "{}", NULL, STUDIO);
+    CHECK(r.status == 200 && lyn_arr_len(lyn_obj_get(r.json, "applied")) == 0, "and nothing to run");
+    done(&r);
+    app->paths = paths;
+}
+
+static void test_studio_queue(LynApp *app) {
+    printf("[10] Studio: queue and cache\n");
+    R r = go(app, "GET", "/_lyn/studio/api/queue", NULL, NULL, NULL);
+    CHECK(r.status == 200 && lyn_obj_get_bool(r.json, "connected", false) && has_keys(r.json, "initialized,stats,jobs,failed,progress"), "queue: %s", r.body);
+    done(&r);
+    LynVal *payload = json_of("{\"note\":\"</script> \xF0\x9F\x98\x80\",\"n\":9007199254740993}");
+    int64_t bad = lyn_queue_push(&app->queue, "nope", payload, 0, 0, NULL, NULL, 1);
+    int64_t later = lyn_queue_push(&app->queue, "cleanup", NULL, 5, 3600, "later-1", NULL, 3);
+    lyn_free(payload);
+    r = go(app, "GET", "/_lyn/studio/api/queue", NULL, NULL, NULL);
+    const LynVal *stats = lyn_obj_get(r.json, "stats"), *job = find_by(lyn_obj_get(r.json, "jobs"), "name", "nope");
+    CHECK(lyn_obj_get_bool(r.json, "initialized", false) && lyn_obj_get_int(stats, "pending", 0) == 1 && lyn_obj_get_int(stats, "delayed", 0) == 1 &&
+          lyn_obj_get_int(lyn_obj_get(stats, "queues"), "default", 0) == 2, "a job waiting, one delayed: %s", r.body);
+    CHECK(job && strcmp(lyn_obj_get_str(lyn_obj_get(job, "payload"), "note", ""), "</script> \xF0\x9F\x98\x80") == 0 &&
+          lyn_obj_get_int(lyn_obj_get(job, "payload"), "n", 0) == 9007199254740993LL && lyn_obj_get_int(job, "maxAttempts", 0) == 1,
+          "the payload as it was pushed");
+    const LynVal *lj = find_by(lyn_obj_get(r.json, "jobs"), "name", "cleanup");
+    CHECK(lj && strcmp(lyn_obj_get_str(lj, "uniqueKey", ""), "later-1") == 0 && lyn_obj_get_int(lj, "priority", 0) == 5, "the delayed one with its key");
+    done(&r);
+    CHECK(status_of(app, "POST", "/_lyn/studio/api/queue/work", "{\"queue\":\"emails\"}", NULL, STUDIO) == 422, "a queue this app doesn't have");
+    r = go(app, "POST", "/_lyn/studio/api/queue/work", "{\"maxJobs\":\"abc\",\"queue\":\"default\"}", NULL, STUDIO);
+    CHECK(r.status == 200 && lyn_obj_get_int(r.json, "processed", 0) == 1, "work: the job without a program runs and fails: %s", r.body);
+    done(&r);
+    r = go(app, "GET", "/_lyn/studio/api/queue", NULL, NULL, NULL);
+    const LynVal *failed = lyn_obj_get(r.json, "failed");
+    CHECK(lyn_arr_len(failed) == 1 && lyn_obj_get_int(lyn_arr_get(failed, 0), "id", 0) == bad && *lyn_obj_get_str(lyn_arr_get(failed, 0), "error_message", ""),
+          "it is a failed job, with why: %s", r.body);
+    CHECK(find_by(lyn_obj_get(r.json, "progress"), "status", "failed"), "progress shows it failed");
+    done(&r);
+    /* retry twice at once: it runs again once */
+    char body[100];
+    snprintf(body, sizeof(body), "{\"id\":%lld}", (long long)bad);
+    Job j[2] = {{app, "POST", "/_lyn/studio/api/queue/retry", body, NULL, STUDIO, 0, NULL}, {app, "POST", "/_lyn/studio/api/queue/retry", body, NULL, STUDIO, 0, NULL}};
+    at_once(j, 2);
+    LynVal *a = json_of(j[0].out), *b = json_of(j[1].out);
+    CHECK(lyn_obj_get_int(a, "retried", 0) + lyn_obj_get_int(b, "retried", 0) == 1 && (lyn_obj_get_int(a, "jobId", 0) == bad || lyn_obj_get_int(b, "jobId", 0) == bad),
+          "retry twice at once: once (%s | %s)", j[0].out, j[1].out);
+    lyn_free(a); lyn_free(b);
+    jobs_free(j, 2);
+    r = go(app, "POST", "/_lyn/studio/api/queue/work", "{\"maxJobs\":1000}", NULL, STUDIO);
+    CHECK(r.status == 200 && lyn_obj_get_int(r.json, "processed", 0) == 1, "work again (maxJobs above 100 is 100)");
+    done(&r);
+    r = go(app, "POST", "/_lyn/studio/api/queue/retry", "{\"all\":true}", NULL, STUDIO);
+    CHECK(r.status == 200 && lyn_obj_get_bool(r.json, "ok", false) && lyn_obj_get_int(r.json, "retried", 0) == 1, "retry all: %s", r.body);
+    done(&r);
+    r = go(app, "POST", "/_lyn/studio/api/queue/work", "{\"maxJobs\":-3}", NULL, STUDIO);
+    CHECK(r.status == 200 && lyn_obj_get_int(r.json, "processed", 0) == 1, "work with maxJobs below 1 does one");
+    done(&r);
+    r = go(app, "POST", "/_lyn/studio/api/queue/forget", body, NULL, STUDIO);
+    CHECK(r.status == 200 && lyn_obj_get_bool(r.json, "ok", false) && lyn_obj_get_int(r.json, "removed", 0) == 1, "forget it: %s", r.body);
+    done(&r);
+    r = go(app, "POST", "/_lyn/studio/api/queue/forget", body, NULL, STUDIO);
+    CHECK(r.status == 200 && !lyn_obj_get_bool(r.json, "ok", true) && lyn_obj_get_int(r.json, "removed", 1) == 0, "forget it again: ok false");
+    done(&r);
+    r = go(app, "POST", "/_lyn/studio/api/queue/retry", "{\"id\":999}", NULL, STUDIO);
+    CHECK(r.status == 200 && lyn_obj_get_int(r.json, "retried", 1) == 0 && !lyn_obj_has(r.json, "jobId"), "retry a job that isn't there: 0");
+    done(&r);
+    static const char *const NOID[] = {"{}", "{\"id\":0}", "{\"id\":-1}", "{\"id\":\"x\"}", "{\"all\":false}", "{\"all\":\"false\"}", "{\"all\":\"0\"}", "[]", NULL};
+    for (int i = 0; NOID[i]; i++) {
+        CHECK(status_of(app, "POST", "/_lyn/studio/api/queue/retry", NOID[i], NULL, STUDIO) == 400, "retry with %s: 400", NOID[i]);
+        CHECK(status_of(app, "POST", "/_lyn/studio/api/queue/forget", NOID[i], NULL, STUDIO) == 400, "forget with %s: 400", NOID[i]);
+    }
+    r = go(app, "POST", "/_lyn/studio/api/queue/forget", "{\"id\":\"999\"}", NULL, STUDIO);
+    CHECK(r.status == 200, "an id as a string");
+    done(&r);
+    r = go(app, "POST", "/_lyn/studio/api/queue/forget", "{\"all\":true}", NULL, STUDIO);
+    CHECK(r.status == 200 && lyn_obj_get_bool(r.json, "ok", false), "forget all");
+    done(&r);
+    (void)later;
+
+    /* a job of the app's own (@Job "cleanup") runs and completes */
+    lyn_db_exec_script(app->db, "DELETE FROM lyn_jobs;");
+    lyn_queue_push(&app->queue, "cleanup", NULL, 0, 0, NULL, NULL, 3);
+    r = go(app, "POST", "/_lyn/studio/api/queue/work", "{}", NULL, STUDIO);
+    CHECK(lyn_obj_get_int(r.json, "processed", 0) == 1, "@Job cleanup runs");
+    done(&r);
+    r = go(app, "GET", "/_lyn/studio/api/queue", NULL, NULL, NULL);
+    CHECK(find_by(lyn_obj_get(r.json, "progress"), "status", "completed") && lyn_arr_len(lyn_obj_get(r.json, "jobs")) == 0, "and is completed: %s", r.body);
+    done(&r);
+    /* no lyn_jobs table yet */
+    lyn_db_exec_script(app->db, "ALTER TABLE lyn_jobs RENAME TO lyn_jobs_away;");
+    r = go(app, "GET", "/_lyn/studio/api/queue", NULL, NULL, NULL);
+    CHECK(r.status == 200 && !lyn_obj_get_bool(r.json, "initialized", true) && lyn_obj_get_int(lyn_obj_get(r.json, "stats"), "pending", -1) == 0, "no queue table: zeros");
+    done(&r);
+    lyn_db_exec_script(app->db, "ALTER TABLE lyn_jobs_away RENAME TO lyn_jobs;");
+
+    /* cache: keys, never values */
+    LynVal *v = lyn_str("secret value");
+    lyn_cache_set(&app->cache, "user:1 \xF0\x9F\x98\x80", v, 60);
+    lyn_free(v);
+    r = go(app, "GET", "/_lyn/studio/api/cache", NULL, NULL, NULL);
+    CHECK(r.status == 200 && has_keys(r.json, "store,listed,entries,now,error") && strstr(r.body, "user:1") && !strstr(r.body, "secret value"),
+          "cache lists keys, not values: %s", r.body);
+    done(&r);
+    CHECK(status_of(app, "POST", "/_lyn/studio/api/cache/forget", "{}", NULL, STUDIO) == 422, "cache/forget without a key");
+    CHECK(status_of(app, "POST", "/_lyn/studio/api/cache/forget", "{\"key\":7}", NULL, STUDIO) == 422, "cache/forget with a number");
+    r = go(app, "POST", "/_lyn/studio/api/cache/forget", "{\"key\":\"user:1 \xF0\x9F\x98\x80\"}", NULL, STUDIO);
+    CHECK(r.status == 200 && lyn_obj_get_bool(r.json, "ok", false), "cache/forget a key");
+    done(&r);
+    r = go(app, "POST", "/_lyn/studio/api/cache/forget", "{\"key\":\"user:1 \xF0\x9F\x98\x80\"}", NULL, STUDIO);
+    CHECK(r.status == 200 && !lyn_obj_get_bool(r.json, "ok", true), "cache/forget it again: ok false");
+    done(&r);
+    v = lyn_int(1);
+    lyn_cache_set(&app->cache, "a", v, 60);
+    lyn_free(v);
+    CHECK(status_of(app, "POST", "/_lyn/studio/api/cache/flush", "{}", NULL, STUDIO) == 200, "cache/flush");
+    r = go(app, "GET", "/_lyn/studio/api/cache", NULL, NULL, NULL);
+    CHECK(lyn_arr_len(lyn_obj_get(r.json, "entries")) == 0, "empty after flush");
+    done(&r);
+}
+
+static const char *COMP_SRC =
+    "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. Badge2.\n       PROCEDURE DIVISION.\n"
+    "           RETURN ( <span class=\"badge2\">b2</span> ).\n       END PROGRAM Badge2.\n";
+
+static void test_studio_ui(LynApp *app) {
+    printf("[11] Studio: UI kit, export, install, CRUD\n");
+    R r = go(app, "GET", "/_lyn/studio/api/ui/catalog", NULL, NULL, NULL);
+    const LynVal *cat = lyn_obj_get(r.json, "catalog"), *badge = find_by(cat, "name", "Badge");
+    CHECK(r.status == 200 && lyn_arr_len(cat) == 9 && badge && !lyn_obj_get_bool(badge, "installed", true) &&
+          strcmp(lyn_obj_get_str(r.json, "componentsDir", ""), "ui/components") == 0 && strcmp(lyn_obj_get_str(r.json, "componentsNamespace", ""), "App.Components") == 0,
+          "ui/catalog: the kit: %.300s", r.body);
+    const LynVal *tables = lyn_obj_get(r.json, "tables");
+    bool no_lyn = true;
+    for (size_t i = 0; i < lyn_arr_len(tables); i++) if (strncmp(lyn_as_str(lyn_arr_get(tables, i), ""), "lyn_", 4) == 0) no_lyn = false;
+    CHECK(no_lyn && lyn_arr_len(tables) >= 7, "the app's tables, not Lyn's own");
+    bool has_index = false;
+    for (size_t i = 0; i < lyn_arr_len(lyn_obj_get(r.json, "files")); i++) has_index |= strcmp(lyn_as_str(lyn_arr_get(lyn_obj_get(r.json, "files"), i), ""), "ui/pages/Index.lyncb") == 0;
+    CHECK(has_index, "and the project's files");
+    done(&r);
+
+    /* ui/add */
+    static const char *const NONAME[] = {"{}", "{\"name\":\"\"}", "{\"name\":\"  \"}", "{\"name\":3}", "[]", NULL};
+    for (int i = 0; NONAME[i]; i++) CHECK(status_of(app, "POST", "/_lyn/studio/api/ui/add", NONAME[i], NULL, STUDIO) == 400, "ui/add with %s: 400", NONAME[i]);
+    r = go(app, "POST", "/_lyn/studio/api/ui/add", "{\"name\":\"../Badge\"}", NULL, STUDIO);
+    CHECK(r.status == 404 && strstr(err_of(&r), "Available: ") && strstr(err_of(&r), "Badge"), "ui/add of a name that isn't in the kit: 404 with the list: %s", r.body);
+    done(&r);
+    Job j[2] = {{app, "POST", "/_lyn/studio/api/ui/add", "{\"name\":\"badge\"}", NULL, STUDIO, 0, NULL}, {app, "POST", "/_lyn/studio/api/ui/add", "{\"name\":\"BADGE\"}", NULL, STUDIO, 0, NULL}};
+    at_once(j, 2);
+    CHECK((j[0].status == 200 && j[1].status == 409) || (j[0].status == 409 && j[1].status == 200), "ui/add twice at once: one installs, one is told it is there (%d %d)", j[0].status, j[1].status);
+    CHECK(strstr(j[0].status == 200 ? j[0].out : j[1].out, "ui/components/Badge.lyncb"), "in ui/components, the kit's spelling");
+    jobs_free(j, 2);
+    char *src = slurp(TMP "/app/ui/components/Badge.lyncb");
+    CHECK(src && strncmp(src, "*> @Namespace(\"App.Components\")\n", 32) == 0, "with the components namespace");
+    free(src);
+    r = go(app, "POST", "/_lyn/studio/api/ui/add", "{\"name\":\"Badge\",\"force\":true}", NULL, STUDIO);
+    CHECK(r.status == 200, "force: replaced");
+    done(&r);
+    r = go(app, "GET", "/_lyn/studio/api/ui/catalog", NULL, NULL, NULL);
+    CHECK(lyn_obj_get_bool(find_by(lyn_obj_get(r.json, "catalog"), "name", "Badge"), "installed", false), "the catalog says it is installed");
+    done(&r);
+
+    /* ui/export */
+    r = go(app, "POST", "/_lyn/studio/api/ui/export", "{\"file\":\"ui/components/Card.lyncb\"}", NULL, STUDIO);
+    const LynVal *bundle = lyn_obj_get(r.json, "bundle");
+    CHECK(r.status == 200 && strcmp(lyn_obj_get_str(bundle, "schema", ""), "lyn-ui/v1") == 0 && strcmp(lyn_obj_get_str(bundle, "name", ""), "Card") == 0 &&
+          strcmp(lyn_obj_get_str(bundle, "version", ""), "1.0.0") == 0 && strcmp(lyn_as_str(lyn_arr_get(lyn_obj_get(bundle, "components"), 0), ""), "Card") == 0 &&
+          strcmp(lyn_obj_get_str(bundle, "source", ""), CARD_SRC) == 0 && strstr(lyn_obj_get_str(bundle, "description", ""), "Shareable"),
+          "ui/export: a lyn-ui/v1 bundle: %.300s", r.body);
+    done(&r);
+    r = go(app, "POST", "/_lyn/studio/api/ui/export", "{\"file\":\"//ui/components/Card.lyncb\",\"name\":\"My \\\"Card\\\" </script>\",\"version\":\"2.0.0\",\"author\":\"Zo\xC3\xAB\",\"description\":\"d\"}", NULL, STUDIO);
+    bundle = lyn_obj_get(r.json, "bundle");
+    CHECK(r.status == 200 && strcmp(lyn_obj_get_str(bundle, "name", ""), "My \"Card\" </script>") == 0 && strcmp(lyn_obj_get_str(bundle, "author", ""), "Zo\xC3\xAB") == 0 &&
+          strcmp(lyn_obj_get_str(bundle, "description", ""), "d") == 0, "a leading /, a name with quotes and </script>, an author in UTF-8");
+    done(&r);
+    symlink("/etc/hosts", TMP "/app/ui/components/Outside.lyncb");
+    put(TMP "/outside.lyncb", CARD_SRC);
+    char outside[PATH_MAX];
+    if (realpath(TMP "/outside.lyncb", outside)) symlink(outside, TMP "/app/ui/components/Linked.lyncb");
+    put(TMP "/app/ui/components/With Space.lyncb", "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. WithSpace.\n       PROCEDURE DIVISION.\n           RETURN ( <i>s</i> ).\n       END PROGRAM WithSpace.\n");
+    put(TMP "/app/ui/components/Broken.lyncb", "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. Broken.\n       PROCEDURE DIVISION.\n           RETURN ( <i>s</b> ).\n       END PROGRAM Broken.\n");
+    put(TMP "/app/ui/components/Nothing.lyncb", "*> nothing here\n");
+    static const char *const NOEXPORT[] = {"{}", "{\"file\":\"../outside.lyncb\"}", "{\"file\":\"ui/../../outside.lyncb\"}", "{\"file\":\"/etc/hosts\"}",
+                                           "{\"file\":\"lyn.json\"}", "{\"file\":\".env\"}", "{\"file\":\"ui/components/Missing.lyncb\"}",
+                                           "{\"file\":\"ui/components/Outside.lyncb\"}", "{\"file\":\"ui/components/Linked.lyncb\"}", "{\"file\":5}", NULL};
+    for (int i = 0; NOEXPORT[i]; i++) {
+        r = go(app, "POST", "/_lyn/studio/api/ui/export", NOEXPORT[i], NULL, STUDIO);
+        CHECK(r.status == 404, "ui/export %s: 404 (%d %.200s)", NOEXPORT[i], r.status, r.body);
+        done(&r);
+    }
+    r = go(app, "POST", "/_lyn/studio/api/ui/export", "{\"file\":\"ui/components/With Space.lyncb\"}", NULL, STUDIO);
+    CHECK(r.status == 200 && strcmp(lyn_obj_get_str(lyn_obj_get(r.json, "bundle"), "name", ""), "With Space") == 0, "a file name with a space: %s", r.body);
+    done(&r);
+    r = go(app, "POST", "/_lyn/studio/api/ui/export", "{\"file\":\"ui/components/Broken.lyncb\"}", NULL, STUDIO);
+    CHECK(r.status == 422 && strstr(err_of(&r), "doesn't compile"), "a file that doesn't compile: 422: %s", r.body);
+    done(&r);
+    r = go(app, "POST", "/_lyn/studio/api/ui/export", "{\"file\":\"ui/components/Nothing.lyncb\"}", NULL, STUDIO);
+    CHECK(r.status == 422 && strstr(err_of(&r), "There is no component"), "a file without a component: 422: %s", r.body);
+    done(&r);
+    unlink(TMP "/app/ui/components/Outside.lyncb");
+    unlink(TMP "/app/ui/components/Linked.lyncb");
+    unlink(TMP "/app/ui/components/With Space.lyncb");
+    unlink(TMP "/app/ui/components/Broken.lyncb");
+    unlink(TMP "/app/ui/components/Nothing.lyncb");
+
+    /* ui/install */
+    static const char *const NOBUNDLE[] = {"{}", "{\"bundle\":\"\"}", "{\"bundle\":\"   \"}", "{\"bundle\":{}}", NULL};
+    for (int i = 0; NOBUNDLE[i]; i++) CHECK(status_of(app, "POST", "/_lyn/studio/api/ui/install", NOBUNDLE[i], NULL, STUDIO) == 400, "ui/install with %s: 400", NOBUNDLE[i]);
+    LynVal *good = lyn_obj();
+    lyn_obj_set_str(good, "schema", "lyn-ui/v1");
+    lyn_obj_set_str(good, "name", "Badge2");
+    lyn_obj_set_str(good, "source", COMP_SRC);
+    char *good_json = lyn_json_stringify(good);
+    struct { const char *bundle; int status; const char *why; } INSTALL[] = {
+        {"not json", 422, "it isn't a JSON object"},
+        {"[1,2]", 422, "it isn't a JSON object"},
+        {"{\"schema\":\"lyn-ui/v2\",\"name\":\"X\",\"source\":\"x\"}", 422, "Unsupported UI bundle schema"},
+        {"{\"schema\":\"lyn-ui/v1\",\"name\":\"X\"}", 422, "missing component source"},
+        {"{\"schema\":\"lyn-ui/v1\",\"name\":\"X\",\"source\":5}", 422, "missing component source"},
+        {"{\"schema\":\"lyn-ui/v1\",\"name\":\"X\",\"source\":\"*> none\\n\"}", 422, "X.lyncb"},
+    };
+    for (size_t i = 0; i < sizeof(INSTALL) / sizeof(INSTALL[0]); i++) {
+        LynVal *b = lyn_obj();
+        lyn_obj_set_str(b, "bundle", INSTALL[i].bundle);
+        char *bj = lyn_json_stringify(b);
+        r = go(app, "POST", "/_lyn/studio/api/ui/install", bj, NULL, STUDIO);
+        CHECK(r.status == INSTALL[i].status && strstr(err_of(&r), INSTALL[i].why), "ui/install %s: %d %s", INSTALL[i].bundle, r.status, r.body);
+        done(&r);
+        free(bj);
+        lyn_free(b);
+    }
+    static const char *const BADNAMES[] = {"../evil", "/abs", "a b", "", "9lives", "x\xF0\x9F\x98\x80", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", NULL};
+    for (int i = 0; BADNAMES[i]; i++) {
+        lyn_obj_set_str(good, "name", BADNAMES[i]);
+        char *bj0 = lyn_json_stringify(good);
+        LynVal *b = lyn_obj();
+        lyn_obj_set_str(b, "bundle", bj0);
+        char *bj = lyn_json_stringify(b);
+        r = go(app, "POST", "/_lyn/studio/api/ui/install", bj, NULL, STUDIO);
+        CHECK(r.status == 422 && strstr(err_of(&r), "isn't a component name"), "a bundle named '%s': 422 (%s)", BADNAMES[i], r.body);
+        done(&r);
+        free(bj); free(bj0);
+        lyn_free(b);
+    }
+    LynVal *b = lyn_obj();
+    lyn_obj_set_str(b, "bundle", good_json);
+    char *bj = lyn_json_stringify(b);
+    r = go(app, "POST", "/_lyn/studio/api/ui/install", bj, NULL, STUDIO);
+    CHECK(r.status == 200 && strcmp(lyn_obj_get_str(r.json, "path", ""), "ui/components/Badge2.lyncb") == 0 && strcmp(lyn_obj_get_str(r.json, "namespace", ""), "App.Components") == 0,
+          "ui/install of a good bundle: %s", r.body);
+    done(&r);
+    CHECK(status_of(app, "POST", "/_lyn/studio/api/ui/install", bj, NULL, STUDIO) == 409, "again: 409");
+    lyn_obj_set_bool(b, "force", true);
+    free(bj);
+    bj = lyn_json_stringify(b);
+    CHECK(status_of(app, "POST", "/_lyn/studio/api/ui/install", bj, NULL, STUDIO) == 200, "again with force: 200");
+    free(bj);
+    lyn_free(b);
+    free(good_json);
+    lyn_free(good);
+    unlink(TMP "/app/ui/components/Badge2.lyncb");
+
+    /* ui/crud */
+    static const char *const NOMODEL[] = {"{}", "{\"model\":\"\"}", "{\"model\":\" \"}", "{\"model\":7}", NULL};
+    for (int i = 0; NOMODEL[i]; i++) CHECK(status_of(app, "POST", "/_lyn/studio/api/ui/crud", NOMODEL[i], NULL, STUDIO) == 400, "ui/crud with %s: 400", NOMODEL[i]);
+    static const char *const BADMODEL[] = {"{\"model\":\"bad-name\"}", "{\"model\":\"../x\"}", "{\"model\":\"1abc\"}", "{\"model\":\"Caf\xC3\xA9\"}",
+                                           "{\"model\":\"a;DROP TABLE teas\"}", NULL};
+    for (int i = 0; BADMODEL[i]; i++) CHECK(status_of(app, "POST", "/_lyn/studio/api/ui/crud", BADMODEL[i], NULL, STUDIO) == 422, "ui/crud with %s: 422", BADMODEL[i]);
+    r = go(app, "POST", "/_lyn/studio/api/ui/crud", "{\"model\":\"Nothing\"}", NULL, STUDIO);
+    CHECK(r.status == 422 && strstr(err_of(&r), "give its fields"), "a model without a table or fields: 422");
+    done(&r);
+    r = go(app, "POST", "/_lyn/studio/api/ui/crud", "{\"model\":\"Thing\",\"fields\":\"name, na me\"}", NULL, STUDIO);
+    CHECK(r.status == 422 && strstr(err_of(&r), "\"na me\" isn't a column name"), "a field name with a space: 422: %s", r.body);
+    done(&r);
+    r = go(app, "POST", "/_lyn/studio/api/ui/crud", "{\"model\":\"Thing\",\"fields\":\"id\"}", NULL, STUDIO);
+    CHECK(r.status == 422, "only an id: no fields");
+    done(&r);
+    r = go(app, "POST", "/_lyn/studio/api/ui/crud", "{\"model\":\"OrderItem\",\"fields\":\"id, name:string, price:Decimal, qty:integer, ok:boolean, note:text, cost:real, n:int, f:float, b:bool\"}", NULL, STUDIO);
+    CHECK(r.status == 200 && strcmp(lyn_obj_get_str(r.json, "component", ""), "OrderItems") == 0 && strcmp(lyn_obj_get_str(r.json, "table", ""), "order_items") == 0 &&
+          strcmp(lyn_obj_get_str(r.json, "route", ""), "/orderitems") == 0 && strcmp(lyn_obj_get_str(r.json, "path", ""), "ui/pages/OrderItems.lyncb") == 0 &&
+          strstr(lyn_obj_get_str(r.json, "migration", ""), "pending") && strstr(lyn_obj_get_str(r.json, "mode", ""), "Paginated"),
+          "ui/crud of a new model: page and migration: %s", r.body);
+    done(&r);
+    LynVal *migs = lyn_arr();
+    lyn_source_files(TMP "/app/database/migrations", migs);
+    lyn_free(migs);
+    char *page_src = slurp(TMP "/app/ui/pages/OrderItems.lyncb");
+    CHECK(page_src && strstr(page_src, "ORDER-ITEMS-DELETE"), "the page has its server programs");
+    free(page_src);
+    CHECK(status_of(app, "POST", "/_lyn/studio/api/ui/crud", "{\"model\":\"OrderItem\",\"fields\":\"name\"}", NULL, STUDIO) == 409, "again: 409");
+    r = go(app, "POST", "/_lyn/studio/api/ui/crud", "{\"model\":\"teas\",\"virtual\":true,\"auth\":\"1\",\"force\":1}", NULL, STUDIO);
+    CHECK(r.status == 200 && strcmp(lyn_obj_get_str(r.json, "table", ""), "teas") == 0 && !lyn_obj_has(r.json, "migration") &&
+          strstr(lyn_obj_get_str(r.json, "mode", ""), "Scrolling"), "ui/crud of a table that is there: its columns, no migration: %s", r.body);
+    done(&r);
+    page_src = slurp(TMP "/app/ui/pages/Teas.lyncb");
+    CHECK(page_src && strstr(page_src, "@Auth"), "auth: the page asks for a signed-in account");
+    free(page_src);
+    r = go(app, "POST", "/_lyn/studio/api/ui/crud", "{\"model\":\"empty\",\"force\":true}", NULL, STUDIO);
+    CHECK(r.status == 200 && strcmp(lyn_obj_get_str(r.json, "component", ""), "Empty") == 0, "a table with only an id and a name: %d %s", r.status, r.body);
+    done(&r);
+    lyn_db_exec_script(app->db, "CREATE TABLE only_ids (id INTEGER PRIMARY KEY, password_hash TEXT, created_at TEXT);");
+    r = go(app, "POST", "/_lyn/studio/api/ui/crud", "{\"model\":\"only_ids\"}", NULL, STUDIO);
+    CHECK(r.status == 422 && strstr(err_of(&r), "no columns to edit"), "a table with nothing to edit: 422: %s", r.body);
+    done(&r);
+    r = go(app, "POST", "/_lyn/studio/api/ui/crud", "{\"model\":\"Tea\"}", NULL, STUDIO);
+    CHECK(r.status == 409 && strstr(err_of(&r), "Teas is already there"), "model Tea is the table teas (its page is there: 409): %s", r.body);
+    done(&r);
+    /* lyn.json "pages": false */
+    LynPaths *paths = app->paths;
+    LynPaths nopages = *paths;
+    nopages.pages[0] = '\0';
+    app->paths = &nopages;
+    r = go(app, "POST", "/_lyn/studio/api/ui/crud", "{\"model\":\"Other\",\"fields\":\"a\"}", NULL, STUDIO);
+    CHECK(r.status == 422 && strstr(err_of(&r), "no pages folder"), "no pages folder: 422");
+    done(&r);
+    app->paths = NULL;
+    r = go(app, "GET", "/_lyn/studio/api/ui/catalog", NULL, NULL, NULL);
+    CHECK(r.status == 500, "the project's folders unknown: 500");
+    done(&r);
+    app->paths = paths;
+    /* the pages folder can't be written */
+    chmod(TMP "/app/ui/pages", 0555);
+    if (geteuid() != 0) {
+        r = go(app, "POST", "/_lyn/studio/api/ui/crud", "{\"model\":\"Locked\",\"fields\":\"a\"}", NULL, STUDIO);
+        CHECK(r.status == 500 && strstr(err_of(&r), "can't be written"), "a read-only pages folder: 500: %s", r.body);
+        done(&r);
+    }
+    chmod(TMP "/app/ui/pages", 0755);
+    unlink(TMP "/app/ui/pages/OrderItems.lyncb");
+    unlink(TMP "/app/ui/pages/Teas.lyncb");
+    unlink(TMP "/app/ui/pages/Empty.lyncb");
+    unlink(TMP "/app/ui/pages/Big.lyncb");
+    rm_rf(TMP "/app/ui/components/Badge.lyncb");
+    char cmd[300];
+    snprintf(cmd, sizeof(cmd), "rm -f %s/app/database/migrations/*_create_order_items.sql", TMP);
+    if (system(cmd) != 0) fprintf(stderr, "can't remove the migration\n");
+}
+
+/* =========================================================================
+ * The Online Explorer, with GitHub played by a table of answers
+ * ========================================================================= */
+
+#define SHA "0123456789abcdef0123456789abcdef01234567"
+#define SHA2 "89abcdef0123456789abcdef0123456789abcdef"
+static int g_fetches = 0;
+static char g_badge_src[2048];
+
+static const char *DEMO_SRC =
+    "*> @Use(\"Whatever.Components\")\n"
+    "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. Index.\n       PROCEDURE DIVISION.\n"
+    "           RETURN ( <main><Badge2 /></main> ).\n       END PROGRAM Index.\n";
+
+static int fake_fetch(const char *url, LynBuf *out) {
+    g_fetches++;
+    struct { const char *url; int status; const char *body; } T[] = {
+        {"https://api.github.com/repos/t/reg/commits/main", 200, "{\"sha\":\"" SHA "\"}"},
+        {"https://raw.githubusercontent.com/t/reg/" SHA "/registry.json", 200,
+         "{\"components\":[{\"name\":\"Badge2\",\"file\":\"/Badge2.lyncb\",\"category\":\"UI\",\"tags\":[\"Small\", 5],\"version\":\"1.2.0\","
+         "\"contributor\":{\"name\":\"Z\",\"website\":\"javascript:alert(1)\",\"date\":\"2026-01-01\"},\"demo\":\"demo/Index.lyncb\",\"docs\":\"../evil.md\","
+         "\"image\":\"shot.png\"},{\"file\":\"../bad.lyncb\"},{\"file\":\"x.exe\"},{\"name\":\"Chip\",\"file\":\"Chip.lyn-ui.json\",\"website\":\"https://chip.example\"}]}"},
+        {"https://raw.githubusercontent.com/t/reg/" SHA "/Badge2.lyncb", 200, g_badge_src},
+        {"https://raw.githubusercontent.com/t/reg/" SHA "/demo/Index.lyncb", 200, DEMO_SRC},
+        {"https://raw.githubusercontent.com/t/reg/" SHA "/demo/Broken.lyncb", 200, "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. Index.\n       PROCEDURE DIVISION.\n           RETURN ( <p>x</b> ).\n       END PROGRAM Index.\n"},
+        {"https://raw.githubusercontent.com/t/reg/" SHA "/README.md", 200, "# Badge2\n"},
+        {"https://raw.githubusercontent.com/t/reg/" SHA "/Chip.lyn-ui.json", 200, "{\"schema\":\"lyn-ui/v1\",\"name\":\"Chip\",\"source\":\"       IDENTIFICATION DIVISION.\\n       PROGRAM-ID. Chip.\\n       PROCEDURE DIVISION.\\n           RETURN ( <b>chip</b> ).\\n       END PROGRAM Chip.\\n\"}"},
+        {"https://raw.githubusercontent.com/t/reg/" SHA "/Junk.lyn-ui.json", 200, "not a bundle"},
+        {"https://raw.githubusercontent.com/t/reg/" SHA "/Flaky.lyncb", 503, "busy"},
+        {"https://api.github.com/repos/t/reg/contents/Flaky.lyncb?ref=" SHA, 200, "{\"content\":\"ICAgICAgIElERU5USUZJQ0FUSU9OIERJVklTSU9OLgogICAgICAgUFJPR1JB\\nTS1JRC4gRmxha3kuCiAgICAgICBQUk9DRURVUkUgRElWSVNJT04uCiAgICAg\\nICAgICAgUkVUVVJOICggPGk+ZjwvaT4gKS4KICAgICAgIEVORCBQUk9HUkFN\\nIEZsYWt5Lgo=\\n\"}"},
+        {"https://raw.githubusercontent.com/t/reg/" SHA "/Gone.lyncb", 503, "busy"},
+        {"https://api.github.com/repos/t/reg/contents/Gone.lyncb?ref=" SHA, 404, "{}"},
+        {"https://raw.githubusercontent.com/t/reg/" SHA "/My%20Comp%23.lyncb", 200, "x"},
+        {"https://api.github.com/repos/t/reg/commits/" SHA2, 200, "{\"sha\":\"" SHA2 "\"}"},
+        {"https://raw.githubusercontent.com/t/reg/" SHA2 "/Badge2.lyncb", 200, COMP_SRC},
+        {"https://api.github.com/repos/t/tree/commits/main", 200, "{\"sha\":\"" SHA "\"}"},
+        {"https://raw.githubusercontent.com/t/tree/" SHA "/registry.json", 404, "404: Not Found"},
+        {"https://api.github.com/repos/t/tree/git/trees/" SHA "?recursive=1", 200,
+         "{\"tree\":[{\"type\":\"blob\",\"path\":\"components/forms/fancy-input/component/FancyInput.lyncb\"},"
+         "{\"type\":\"blob\",\"path\":\"components/forms/fancy-input/demo/Demo.lyncb\"},{\"type\":\"blob\",\"path\":\"components/forms/fancy-input/docs/README.md\"},"
+         "{\"type\":\"blob\",\"path\":\"components/forms/fancy-input/faq/FAQ.md\"},{\"type\":\"blob\",\"path\":\"components/forms/fancy-input/preview/shot.png\"},"
+         "{\"type\":\"blob\",\"path\":\"components/forms/fancy-input/preview/notes.txt\"},{\"type\":\"blob\",\"path\":\"Chip/component/Chip.lyn-ui.json\"},"
+         "{\"type\":\"blob\",\"path\":\"Docs-Only/docs/README.md\"},{\"type\":\"blob\",\"path\":\"misc/lone.lyncb\"},{\"type\":\"tree\",\"path\":\"misc\"},"
+         "{\"type\":\"blob\",\"path\":\"README.md\"},{\"type\":\"blob\",\"path\":\"../up/component/X.lyncb\"},{\"type\":\"blob\",\"path\":\"Top.lyncb\"}]}"},
+        {"https://api.github.com/repos/t/empty-tree/commits/main", 200, "{\"sha\":\"" SHA "\"}"},
+        {"https://raw.githubusercontent.com/t/empty-tree/" SHA "/registry.json", 200, "\"just a string\""},
+        {"https://api.github.com/repos/t/empty-tree/git/trees/" SHA "?recursive=1", 409, "{\"message\":\"Git Repository is empty.\"}"},
+        {"https://api.github.com/repos/t/no-tree/commits/main", 200, "{\"sha\":\"" SHA "\"}"},
+        {"https://raw.githubusercontent.com/t/no-tree/" SHA "/registry.json", 404, ""},
+        {"https://api.github.com/repos/t/no-tree/git/trees/" SHA "?recursive=1", 500, "oops"},
+        {"https://api.github.com/repos/t/none/commits/main", 404, "{\"message\":\"Not Found\"}"},
+        {"https://api.github.com/repos/t/limit/commits/main", 403, "{\"message\":\"API rate limit exceeded\"}"},
+        {"https://api.github.com/repos/t/junk/commits/main", 200, "<html>not json</html>"},
+        {"https://api.github.com/repos/t/badsha/commits/main", 200, "{\"sha\":\"xyz\"}"},
+        {"https://api.github.com/repos/t/moved/commits/main", 301, ""},
+        {"https://api.github.com/repos/t/down/commits/main", 0, ""},
+        {"https://api.github.com/repos/t/busy/commits/main", 502, ""},
+    };
+    for (size_t i = 0; i < sizeof(T) / sizeof(T[0]); i++) {
+        if (strcmp(url, T[i].url) != 0) continue;
+        lynbuf_puts(out, T[i].body);
+        return T[i].status;
+    }
+    return 404;
+}
+
+static void test_studio_remote(LynApp *app) {
+    printf("[12] Studio: the Online Explorer\n");
+    snprintf(g_badge_src, sizeof(g_badge_src), "%s", COMP_SRC);
+    lyn_remote_set_fetcher(fake_fetch);
+    rm_rf(TMP "/app/.lyn-cache/remote-ui-x");
+    char cmd[300];
+    snprintf(cmd, sizeof(cmd), "rm -f %s/app/.lyn-cache/remote-ui-*.json", TMP);
+    if (system(cmd) != 0) fprintf(stderr, "can't clear the cache\n");
+
+    /* registry.json */
+    g_fetches = 0;
+    R r = go(app, "GET", "/_lyn/studio/api/ui/remote?repo=t/reg", NULL, NULL, STUDIO);
+    const LynVal *items = lyn_obj_get(r.json, "items"), *b2 = find_by(items, "name", "Badge2"), *chip = find_by(items, "name", "Chip");
+    CHECK(r.status == 200 && strcmp(lyn_obj_get_str(r.json, "source", ""), "registry.json") == 0 && strcmp(lyn_obj_get_str(r.json, "commit", ""), SHA) == 0 &&
+          strcmp(lyn_obj_get_str(r.json, "branch", ""), "main") == 0 && lyn_arr_len(items) == 2 && !lyn_obj_get_bool(r.json, "cached", true) &&
+          strcmp(lyn_obj_get_str(r.json, "componentsDir", ""), "ui/components") == 0, "ui/remote from registry.json: %.400s", r.body);
+    CHECK(b2 && strcmp(lyn_obj_get_str(b2, "file", ""), "Badge2.lyncb") == 0 && strcmp(lyn_obj_get_str(b2, "version", ""), "1.2.0") == 0 &&
+          lyn_obj_get(b2, "website")->type == LYN_NULL && lyn_obj_get(b2, "docs")->type == LYN_NULL &&
+          strcmp(lyn_obj_get_str(b2, "demo", ""), "demo/Index.lyncb") == 0 && strcmp(lyn_obj_get_str(b2, "image", ""), "shot.png") == 0 &&
+          !lyn_obj_get_bool(b2, "installed", true), "an entry: no javascript: website, no ../ docs: %s", b2 ? lyn_json_stringify(b2) : "");
+    CHECK(chip && strcmp(lyn_obj_get_str(chip, "website", ""), "https://chip.example") == 0, "a bundle entry with its website");
+    CHECK(lyn_arr_len(lyn_obj_get(r.json, "categories")) == 2 && lyn_arr_len(lyn_obj_get(r.json, "tags")) == 2, "categories and tags: %s / %s",
+          lyn_json_stringify(lyn_obj_get(r.json, "categories")), lyn_json_stringify(lyn_obj_get(r.json, "tags")));
+    done(&r);
+    int before = g_fetches;
+    r = go(app, "GET", "/_lyn/studio/api/ui/remote?repo=t/reg&branch=main", NULL, NULL, STUDIO);
+    CHECK(r.status == 200 && lyn_obj_get_bool(r.json, "cached", false) && g_fetches == before, "again: from the cache, nothing fetched");
+    done(&r);
+    r = go(app, "GET", "/_lyn/studio/api/ui/remote?repo=t/reg&refresh=1", NULL, NULL, STUDIO);
+    CHECK(r.status == 200 && !lyn_obj_get_bool(r.json, "cached", true) && g_fetches > before, "refresh=1: fetched again");
+    done(&r);
+
+    /* the folders of the tree when there is no registry.json */
+    r = go(app, "GET", "/_lyn/studio/api/ui/remote?repo=t/tree", NULL, NULL, STUDIO);
+    items = lyn_obj_get(r.json, "items");
+    const LynVal *fancy = find_by(items, "name", "fancy-input"), *tchip = find_by(items, "name", "Chip"), *lone = find_by(items, "name", "lone"), *top = find_by(items, "name", "Top");
+    CHECK(r.status == 200 && strcmp(lyn_obj_get_str(r.json, "source", ""), "github-tree") == 0 && lyn_arr_len(items) == 4, "ui/remote from the tree: %.600s", r.body);
+    CHECK(fancy && strcmp(lyn_obj_get_str(fancy, "category", ""), "Forms") == 0 && strcmp(lyn_obj_get_str(fancy, "demo", ""), "components/forms/fancy-input/demo/Demo.lyncb") == 0 &&
+          strcmp(lyn_obj_get_str(fancy, "docs", ""), "components/forms/fancy-input/docs/README.md") == 0 && strcmp(lyn_obj_get_str(fancy, "faq", ""), "components/forms/fancy-input/faq/FAQ.md") == 0 &&
+          strcmp(lyn_obj_get_str(fancy, "image", ""), "components/forms/fancy-input/preview/shot.png") == 0, "components/<Category>/<Name>/<part>: %s", fancy ? lyn_json_stringify(fancy) : "");
+    CHECK(tchip && strstr(lyn_json_stringify(lyn_obj_get(tchip, "tags")), "bundle") && lone && strcmp(lyn_obj_get_str(lone, "category", ""), "Misc") == 0 && top &&
+          strcmp(lyn_obj_get_str(top, "category", ""), "General") == 0, "<Name>/component/ and files of their own");
+    CHECK(!find_by(items, "name", "Docs-Only") && !strstr(r.body, "../up"), "a folder without a component, a path with ..: left out");
+    done(&r);
+    r = go(app, "GET", "/_lyn/studio/api/ui/remote?repo=t/empty-tree", NULL, NULL, STUDIO);
+    CHECK(r.status == 200 && lyn_obj_get_bool(r.json, "empty", false) && strcmp(lyn_obj_get_str(r.json, "source", ""), "github") == 0, "a registry.json of junk, an empty repository: empty: %s", r.body);
+    done(&r);
+    r = go(app, "GET", "/_lyn/studio/api/ui/remote?repo=t/none", NULL, NULL, STUDIO);
+    CHECK(r.status == 200 && lyn_obj_get_bool(r.json, "empty", false) && lyn_obj_get(r.json, "commit")->type == LYN_NULL, "a repository that isn't there: empty");
+    done(&r);
+    /* GitHub says no, or junk, or nothing */
+    struct { const char *repo; const char *why; } FAIL[] = {
+        {"t/limit", "HTTP 403"}, {"t/junk", "HTTP 200"}, {"t/badsha", "HTTP 200"}, {"t/moved", "has moved"}, {"t/down", "HTTP 0"}, {"t/busy", "HTTP 502"}, {"t/no-tree", "HTTP 500"},
+    };
+    for (size_t i = 0; i < sizeof(FAIL) / sizeof(FAIL[0]); i++) {
+        char url[200];
+        snprintf(url, sizeof(url), "/_lyn/studio/api/ui/remote?repo=%s", FAIL[i].repo);
+        r = go(app, "GET", url, NULL, NULL, STUDIO);
+        CHECK(r.status == 502 && strstr(err_of(&r), FAIL[i].why), "%s: 502 (%s)", FAIL[i].repo, r.body);
+        done(&r);
+    }
+    static const char *const BADREPO[] = {"repo=nope", "repo=a/b/c", "repo=/b", "repo=a/", "repo=a%20b/c", "repo=a/b&branch=..%2Fx", "repo=a/b&branch=a%20b",
+                                          "repo=a/b&branch=x;rm", NULL};
+    for (int i = 0; BADREPO[i]; i++) {
+        char url[200];
+        snprintf(url, sizeof(url), "/_lyn/studio/api/ui/remote?%s", BADREPO[i]);
+        CHECK(status_of(app, "GET", url, NULL, NULL, STUDIO) == 422, "ui/remote?%s: 422", BADREPO[i]);
+    }
+    r = go(app, "GET", "/_lyn/studio/api/ui/remote", NULL, NULL, STUDIO);
+    CHECK(strcmp(lyn_obj_get_str(r.json, "repo", ""), "lynjsx/cobol-components") == 0, "the default repository: %s", r.body);
+    done(&r);
+
+    /* preview */
+    r = go(app, "GET", "/_lyn/studio/api/ui/remote/preview?repo=t/reg&file=Badge2.lyncb", NULL, NULL, STUDIO);
+    char hex[65];
+    lyn_sha256_hex((const uint8_t *)COMP_SRC, strlen(COMP_SRC), hex);
+    CHECK(r.status == 200 && strcmp(lyn_obj_get_str(r.json, "kind", ""), "lyn") == 0 && strcmp(lyn_obj_get_str(r.json, "source", ""), COMP_SRC) == 0 &&
+          strcmp(lyn_obj_get_str(r.json, "sha256", ""), hex) == 0 && strcmp(lyn_obj_get_str(r.json, "commit", ""), SHA) == 0 &&
+          strstr(lyn_obj_get_str(r.json, "url", ""), "raw.githubusercontent.com/t/reg/" SHA "/Badge2.lyncb"), "preview of a component: source, sha256, commit");
+    done(&r);
+    r = go(app, "GET", "/_lyn/studio/api/ui/remote/preview?repo=t/reg&file=README.md", NULL, NULL, STUDIO);
+    CHECK(r.status == 200 && strcmp(lyn_obj_get_str(r.json, "kind", ""), "markdown") == 0, "preview of docs");
+    done(&r);
+    r = go(app, "GET", "/_lyn/studio/api/ui/remote/preview?repo=t/reg&file=Chip.lyn-ui.json", NULL, NULL, STUDIO);
+    CHECK(r.status == 200 && strcmp(lyn_obj_get_str(r.json, "kind", ""), "bundle") == 0 && lyn_obj_get(r.json, "bundle")->type == LYN_OBJ &&
+          strstr(lyn_obj_get_str(r.json, "source", ""), "PROGRAM-ID. Chip."), "preview of a bundle");
+    done(&r);
+    r = go(app, "GET", "/_lyn/studio/api/ui/remote/preview?repo=t/reg&file=Junk.lyn-ui.json", NULL, NULL, STUDIO);
+    CHECK(r.status == 200 && lyn_obj_get(r.json, "bundle")->type == LYN_NULL && strcmp(lyn_obj_get_str(r.json, "source", ""), "not a bundle") == 0, "a bundle that isn't JSON: shown as text");
+    done(&r);
+    r = go(app, "GET", "/_lyn/studio/api/ui/remote/preview?repo=t/reg&file=Flaky.lyncb", NULL, NULL, STUDIO);
+    CHECK(r.status == 200 && strstr(lyn_obj_get_str(r.json, "source", ""), "PROGRAM-ID. Flaky."), "the CDN says 503: the contents API has it: %s", r.body);
+    done(&r);
+    r = go(app, "GET", "/_lyn/studio/api/ui/remote/preview?repo=t/reg&file=Gone.lyncb", NULL, NULL, STUDIO);
+    CHECK(r.status == 502 && strstr(err_of(&r), "HTTP 503"), "the CDN says 503 and the API 404: 502");
+    done(&r);
+    r = go(app, "GET", "/_lyn/studio/api/ui/remote/preview?repo=t/reg&file=Missing.lyncb", NULL, NULL, STUDIO);
+    CHECK(r.status == 502 && strstr(err_of(&r), "HTTP 404"), "a file that isn't there: 502");
+    done(&r);
+    r = go(app, "GET", "/_lyn/studio/api/ui/remote/preview?repo=t/reg&file=My%20Comp%23.lyncb", NULL, NULL, STUDIO);
+    CHECK(r.status == 200, "a file name with a space and # is encoded in the URL: %s", r.body);
+    done(&r);
+    r = go(app, "GET", "/_lyn/studio/api/ui/remote/preview?repo=t/none&file=Badge2.lyncb", NULL, NULL, STUDIO);
+    CHECK(r.status == 502 && strstr(err_of(&r), "has no branch or commit"), "preview in a repository that isn't there: %s", r.body);
+    done(&r);
+    static const char *const BADFILE[] = {"file=../x.lyncb", "file=a\\b.lyncb", "file=x.exe", "file=%2Fetc%2Fpasswd", NULL};
+    for (int i = 0; BADFILE[i]; i++) {
+        char url[200];
+        snprintf(url, sizeof(url), "/_lyn/studio/api/ui/remote/preview?repo=t/reg&%s", BADFILE[i]);
+        r = go(app, "GET", url, NULL, NULL, STUDIO);
+        CHECK(r.status == 502 && strstr(err_of(&r), "Invalid remote component file path"), "preview %s: refused (%s)", BADFILE[i], r.body);
+        done(&r);
+    }
+    CHECK(status_of(app, "GET", "/_lyn/studio/api/ui/remote/preview?repo=t/reg", NULL, NULL, STUDIO) == 400, "preview without a file");
+    CHECK(status_of(app, "GET", "/_lyn/studio/api/ui/remote/preview?repo=bad&file=a.lyncb", NULL, NULL, STUDIO) == 422, "preview in a bad repository name");
+
+    /* install, the lock file, a changed download */
+    static const char *const NOFILE[] = {"{}", "{\"file\":\"\"}", "{\"file\":5}", NULL};
+    for (int i = 0; NOFILE[i]; i++) CHECK(status_of(app, "POST", "/_lyn/studio/api/ui/remote/install", NOFILE[i], NULL, STUDIO) == 400, "remote install with %s: 400", NOFILE[i]);
+    CHECK(status_of(app, "POST", "/_lyn/studio/api/ui/remote/install", "{\"repo\":\"x\",\"file\":\"a.lyncb\"}", NULL, STUDIO) == 422, "remote install from a bad repository name");
+    CHECK(status_of(app, "POST", "/_lyn/studio/api/ui/remote/install", "{\"repo\":\"t/reg\",\"file\":\"README.md\"}", NULL, STUDIO) == 422, "remote install of docs: 422");
+    CHECK(status_of(app, "POST", "/_lyn/studio/api/ui/remote/install", "{\"repo\":\"t/reg\",\"file\":\"Missing.lyncb\"}", NULL, STUDIO) == 502, "remote install of a file that isn't there: 502");
+    Job j[2] = {{app, "POST", "/_lyn/studio/api/ui/remote/install", "{\"repo\":\"t/reg\",\"file\":\"/Badge2.lyncb\"}", NULL, STUDIO, 0, NULL},
+                {app, "POST", "/_lyn/studio/api/ui/remote/install", "{\"repo\":\"t/reg\",\"file\":\"/Badge2.lyncb\"}", NULL, STUDIO, 0, NULL}};
+    at_once(j, 2);
+    CHECK((j[0].status == 200) != (j[1].status == 200) && (j[0].status == 409 || j[1].status == 409), "remote install twice at once: one installs (%d %s | %d %s)", j[0].status, j[0].out, j[1].status, j[1].out);
+    jobs_free(j, 2);
+    char *lock = slurp(TMP "/app/lyn-ui.lock.json");
+    LynVal *lj = lock ? json_of(lock) : NULL;
+    const LynVal *entry = lyn_obj_get(lyn_obj_get(lj, "components"), "ui/components/Badge2.lyncb");
+    CHECK(entry && strcmp(lyn_obj_get_str(entry, "commit", ""), SHA) == 0 && strcmp(lyn_obj_get_str(entry, "sourceSha256", ""), hex) == 0 &&
+          strcmp(lyn_obj_get_str(entry, "file", ""), "Badge2.lyncb") == 0 && *lyn_obj_get_str(entry, "installedAt", ""), "lyn-ui.lock.json has the commit and sha256: %s", lock ? lock : "");
+    lyn_free(lj);
+    free(lock);
+    r = go(app, "GET", "/_lyn/studio/api/ui/remote?repo=t/reg", NULL, NULL, STUDIO);
+    CHECK(lyn_obj_get_bool(find_by(lyn_obj_get(r.json, "items"), "name", "Badge2"), "installed", false), "the list says installed");
+    done(&r);
+    /* the same commit, but the file came changed: 409, nothing written */
+    snprintf(g_badge_src, sizeof(g_badge_src), "%s*> changed on the way\n", COMP_SRC);
+    r = go(app, "POST", "/_lyn/studio/api/ui/remote/install", "{\"repo\":\"t/reg\",\"file\":\"Badge2.lyncb\",\"force\":true}", NULL, STUDIO);
+    CHECK(r.status == 409 && strstr(err_of(&r), "doesn't match the sha256"), "a download that doesn't match the lock: 409: %s", r.body);
+    done(&r);
+    char *now = slurp(TMP "/app/ui/components/Badge2.lyncb");
+    CHECK(now && !strstr(now, "changed on the way"), "and the file wasn't touched");
+    free(now);
+    snprintf(g_badge_src, sizeof(g_badge_src), "%s", COMP_SRC);
+    /* a commit given: that one, not the branch's */
+    r = go(app, "POST", "/_lyn/studio/api/ui/remote/install", "{\"repo\":\"t/reg\",\"file\":\"Badge2.lyncb\",\"commit\":\"" SHA2 "\",\"force\":\"true\"}", NULL, STUDIO);
+    CHECK(r.status == 200 && strcmp(lyn_obj_get_str(r.json, "commit", ""), SHA2) == 0, "a commit given: installed from it: %s", r.body);
+    done(&r);
+    r = go(app, "POST", "/_lyn/studio/api/ui/remote/install", "{\"repo\":\"t/reg\",\"file\":\"Chip.lyn-ui.json\"}", NULL, STUDIO);
+    CHECK(r.status == 200 && strcmp(lyn_obj_get_str(r.json, "path", ""), "ui/components/Chip.lyncb") == 0, "a bundle: installed under its name: %s", r.body);
+    done(&r);
+    r = go(app, "POST", "/_lyn/studio/api/ui/remote/install", "{\"repo\":\"t/reg\",\"file\":\"Junk.lyn-ui.json\"}", NULL, STUDIO);
+    CHECK(r.status == 422, "a bundle that isn't one: 422");
+    done(&r);
+    /* a lock file of junk is started again */
+    put(TMP "/app/lyn-ui.lock.json", "[junk");
+    r = go(app, "POST", "/_lyn/studio/api/ui/remote/install", "{\"repo\":\"t/reg\",\"file\":\"Chip.lyn-ui.json\",\"force\":true}", NULL, STUDIO);
+    lock = slurp(TMP "/app/lyn-ui.lock.json");
+    CHECK(r.status == 200 && lock && strstr(lock, "\"components\""), "a broken lock file: written anew");
+    free(lock);
+    done(&r);
+    put(TMP "/app/lyn-ui.lock.json", "{\"components\": 5}");
+    CHECK(status_of(app, "POST", "/_lyn/studio/api/ui/remote/install", "{\"repo\":\"t/reg\",\"file\":\"Chip.lyn-ui.json\",\"force\":true}", NULL, STUDIO) == 200, "components of the wrong type");
+    /* the lock file can't be written */
+    mkdir(TMP "/app/lyn-ui.lock.json.d", 0755);
+    unlink(TMP "/app/lyn-ui.lock.json");
+    mkdir(TMP "/app/lyn-ui.lock.json", 0755);
+    r = go(app, "POST", "/_lyn/studio/api/ui/remote/install", "{\"repo\":\"t/reg\",\"file\":\"Chip.lyn-ui.json\",\"force\":true}", NULL, STUDIO);
+    CHECK(r.status == 500 && strstr(err_of(&r), "could not write"), "the lock file can't be written: 500: %s", r.body);
+    done(&r);
+    rmdir(TMP "/app/lyn-ui.lock.json");
+    rmdir(TMP "/app/lyn-ui.lock.json.d");
+
+    /* the demo, drawn in Studio's frame */
+    r = go(app, "GET", "/_lyn/studio/api/ui/remote/demo?repo=t/reg&file=Badge2.lyncb&demo=demo/Index.lyncb", NULL, NULL, HDR("Sec-Fetch-Site", "same-origin"));
+    CHECK(r.status == 200 && strstr(r.body, "badge2") && strcmp(hdr(&r, "X-Frame-Options"), "SAMEORIGIN") == 0 && strstr(r.body, "padding:16px"),
+          "ui/remote/demo: the component drawn by its demo page: %d %.300s", r.status, r.body);
+    done(&r);
+    r = go(app, "GET", "/_lyn/studio/api/ui/remote/demo?repo=t/reg&file=Badge2.lyncb&demo=demo/Broken.lyncb", NULL, NULL, HDR("Sec-Fetch-Site", "same-origin"));
+    CHECK(r.status == 422 && strstr(r.body, "doesn't compile"), "a demo that doesn't compile: 422: %.200s", r.body);
+    done(&r);
+    r = go(app, "GET", "/_lyn/studio/api/ui/remote/demo?repo=t/reg&file=Badge2.lyncb&demo=Missing.lyncb", NULL, NULL, HDR("Sec-Fetch-Site", "same-origin"));
+    CHECK(r.status == 502, "a demo that isn't there: 502");
+    done(&r);
+    r = go(app, "GET", "/_lyn/studio/api/ui/remote/demo?repo=t/reg&file=Badge2.lyncb", NULL, NULL, HDR("Sec-Fetch-Site", "same-origin"));
+    CHECK(r.status == 400 && strstr(r.body, "Both file and demo"), "without a demo: 400");
+    done(&r);
+    r = go(app, "GET", "/_lyn/studio/api/ui/remote/demo?repo=bad&file=a.lyncb&demo=b.lyncb", NULL, NULL, HDR("Sec-Fetch-Site", "same-origin"));
+    CHECK(r.status == 400 && strstr(r.body, "Invalid repository"), "a bad repository name: 400");
+    done(&r);
+    unlink(TMP "/app/ui/components/Badge2.lyncb");
+    unlink(TMP "/app/ui/components/Chip.lyncb");
+    unlink(TMP "/app/lyn-ui.lock.json");
+    lyn_remote_set_fetcher(NULL);
+}
+
+/* =========================================================================
+ * The Admin Console
+ * ========================================================================= */
+
+#define ADMIN_IP(ip) HDR("X-Lyn-Admin", "1", "_ip", ip)
+
+static R dev_login(LynApp *app, const char *id_json) {
+    char body[120];
+    snprintf(body, sizeof(body), "{\"id\":%s}", id_json);
+    return go(app, "POST", "/_lyn/admin/api/dev-login", body, NULL, ADMIN);
+}
+
+static void test_admin_guards(LynApp *app) {
+    printf("[13] Admin: guards and sign-in pages\n");
+    /* development, no settings: this computer, at a local name */
+    CHECK(status_of(app, "GET", "/_lyn/admin/login", NULL, NULL, HDR("Host", "evil.example")) == 403, "another host name (DNS rebinding)");
+    R r = go(app, "GET", "/_lyn/admin/api/schema", NULL, NULL, HDR("Host", "evil.example:80", "X-Lyn-Admin", "1"));
+    CHECK(r.status == 403 && strstr(err_of(&r), "LYN_ADMIN_HOSTS=evil.example"), "says how to allow it: %s", r.body);
+    done(&r);
+    setenv("LYN_ADMIN_HOSTS", "evil.example", 1);
+    CHECK(status_of(app, "GET", "/_lyn/admin/login", NULL, NULL, HDR("Host", "evil.example")) == 200, "a name of LYN_ADMIN_HOSTS");
+    unsetenv("LYN_ADMIN_HOSTS");
+    CHECK(status_of(app, "GET", "/_lyn/admin/login", NULL, NULL, HDR("Origin", "https://evil.example")) == 403, "another site's page");
+    CHECK(status_of(app, "GET", "/_lyn/admin/login", NULL, NULL, HDR("Sec-Fetch-Site", "same-site")) == 403, "another port");
+    CHECK(status_of(app, "GET", "/_lyn/admin/login", NULL, NULL, HDR("_ip", "192.168.1.9")) == 403, "another computer");
+    CHECK(status_of(app, "GET", "/_lyn/admin/login", NULL, NULL, HDR("X-Real-IP", "192.168.1.9")) == 403, "through a proxy");
+    CHECK(status_of(app, "GET", "/_lyn/admin/login", NULL, NULL, HDR("_ip", "127.0.0.9")) == 200, "127.0.0.9 is this computer");
+
+    /* guests: the sign-in page, 401 from the API */
+    r = go(app, "GET", "/_lyn/admin", NULL, NULL, NULL);
+    CHECK(r.status == 200 && strstr(r.body, "devAccounts"), "a guest gets the sign-in page (200, as lyn-php)");
+    done(&r);
+    r = go(app, "HEAD", "/_lyn/admin", NULL, NULL, NULL);
+    CHECK(r.status == 200 && r.len == 0, "HEAD: no body");
+    done(&r);
+    static const char *const API[] = {"schema", "invoke", "docs", "rbac", "rbac/permissions", "rbac/roles", "rbac/groups", "rbac/inspect", "nope", NULL};
+    for (int i = 0; API[i]; i++) {
+        char url[100];
+        snprintf(url, sizeof(url), "/_lyn/admin/api/%s", API[i]);
+        r = go(app, "GET", url, NULL, NULL, ADMIN);
+        CHECK(r.status == 401 && strcmp(err_of(&r), "Unauthenticated") == 0 && !lyn_obj_get_bool(r.json, "ok", true), "%s: 401 for a guest", API[i]);
+        done(&r);
+    }
+    /* the API needs X-Lyn-Admin: 1 */
+    r = dev_login(app, "1");
+    char *cookie = lyn_strdup(r.cookie ? r.cookie : "");
+    done(&r);
+    r = go(app, "GET", "/_lyn/admin/api/schema", NULL, cookie, NULL);
+    CHECK(r.status == 403 && strcmp(err_of(&r), "Missing X-Lyn-Admin header") == 0, "without X-Lyn-Admin: 403");
+    done(&r);
+    CHECK(status_of(app, "GET", "/_lyn/admin/api/schema", NULL, cookie, HDR("X-Lyn-Admin", "yes")) == 403, "X-Lyn-Admin other than 1");
+    CHECK(status_of(app, "POST", "/_lyn/admin/api/login", "{}", NULL, NULL) == 403, "login without X-Lyn-Admin");
+    CHECK(status_of(app, "GET", "/_lyn/admin/api/schema", NULL, cookie, ADMIN) == 200, "with it: 200");
+    r = go(app, "GET", "/_lyn/admin/api/nope", NULL, cookie, ADMIN);
+    CHECK(r.status == 404 && strcmp(err_of(&r), "Unknown admin API endpoint") == 0, "an unknown action: 404");
+    done(&r);
+    CHECK(status_of(app, "GET", "/_lyn/admin/api/", NULL, cookie, ADMIN) == 404, "no action: 404");
+    static const char *const GETS[] = {"schema", "docs", "rbac", "rbac/inspect", NULL};
+    for (int i = 0; GETS[i]; i++) {
+        char url[100];
+        snprintf(url, sizeof(url), "/_lyn/admin/api/%s", GETS[i]);
+        r = go(app, "POST", url, "{}", cookie, ADMIN);
+        CHECK(r.status == 405 && strcmp(hdr(&r, "Allow"), "GET") == 0, "%s: POST is 405 with Allow: GET", GETS[i]);
+        done(&r);
+    }
+    static const char *const POSTS[] = {"invoke", "login", "logout", "dev-login", NULL};
+    for (int i = 0; POSTS[i]; i++) {
+        char url[100];
+        snprintf(url, sizeof(url), "/_lyn/admin/api/%s", POSTS[i]);
+        r = go(app, "GET", url, NULL, cookie, ADMIN);
+        CHECK(r.status == 405 && strcmp(hdr(&r, "Allow"), "POST") == 0, "%s: GET is 405 with Allow: POST", POSTS[i]);
+        done(&r);
+    }
+    static const char *const CHANGES[] = {"rbac/permissions", "rbac/roles", "rbac/groups", NULL};
+    for (int i = 0; CHANGES[i]; i++) {
+        char url[100];
+        snprintf(url, sizeof(url), "/_lyn/admin/api/%s", CHANGES[i]);
+        r = go(app, "GET", url, NULL, cookie, ADMIN);
+        CHECK(r.status == 405 && strcmp(hdr(&r, "Allow"), "POST, DELETE") == 0, "%s: GET is 405 with Allow: POST, DELETE", CHANGES[i]);
+        done(&r);
+        CHECK(status_of(app, "POST", url, "{}", cookie, HDR("X-Lyn-Admin", "1", "Origin", "null")) == 403, "%s: Origin null", CHANGES[i]);
+    }
+    free(cookie);
+}
+
+static void test_admin_signin(LynApp *app) {
+    printf("[14] Admin: sign-in, sessions, accounts that change\n");
+    /* the users table: administrators sign in with their password */
+    static const char *const MISSING[] = {"{}", "{\"email\":\"\",\"password\":\"x\"}", "{\"email\":\"ann@example.com\"}", "{\"email\":\"ann@example.com\",\"password\":\"\"}",
+                                          "{\"email\":\"ann@example.com\",\"password\":5}", "{\"email\":[1],\"password\":\"x\"}", "{\"email\":null,\"username\":null,\"password\":\"x\"}",
+                                          "{\"email\":\"   \",\"password\":\"x\"}", "[]", "nope", NULL};
+    for (int i = 0; MISSING[i]; i++) {
+        R r = go(app, "POST", "/_lyn/admin/api/login", MISSING[i], NULL, ADMIN_IP("127.0.1.1"));
+        CHECK(r.status == 422 && strstr(err_of(&r), "required"), "login with %s: 422 (%d)", MISSING[i], r.status);
+        done(&r);
+    }
+    char longer[700];
+    memset(longer, 'a', sizeof(longer));
+    snprintf(longer, sizeof(longer), "{\"email\":\"%0330d\",\"password\":\"x\"}", 1);
+    CHECK(status_of(app, "POST", "/_lyn/admin/api/login", longer, NULL, ADMIN_IP("127.0.1.2")) == 422, "an email of more than 320 characters");
+    char *huge = malloc(5000);
+    snprintf(huge, 5000, "{\"email\":\"ann@example.com\",\"password\":\"%04200d\"}", 1);
+    CHECK(status_of(app, "POST", "/_lyn/admin/api/login", huge, NULL, ADMIN_IP("127.0.1.2")) == 422, "a password of more than 4096 characters");
+    free(huge);
+    R r = go(app, "POST", "/_lyn/admin/api/login", "{\"email\":\"ann@example.com\",\"password\":\"wrong-password\"}", NULL, ADMIN_IP("127.0.1.3"));
+    CHECK(r.status == 401 && strcmp(err_of(&r), "Invalid email/username or password.") == 0 && !r.cookie, "a wrong password: 401");
+    done(&r);
+    CHECK(status_of(app, "POST", "/_lyn/admin/api/login", "{\"email\":\"nobody@example.com\",\"password\":\"x\"}", NULL, ADMIN_IP("127.0.1.3")) == 401, "an account that isn't there: 401");
+    CHECK(status_of(app, "POST", "/_lyn/admin/api/login", "{\"email\":12345,\"password\":\"x\"}", NULL, ADMIN_IP("127.0.1.3")) == 401, "an email that is a number: 401");
+    r = go(app, "POST", "/_lyn/admin/api/login", "{\"email\":\"mia@example.com\",\"password\":\"ann-password-1\"}", NULL, ADMIN_IP("127.0.1.3"));
+    CHECK(r.status == 403 && strstr(err_of(&r), "isn't an administrator's"), "a member's right password: 403, not an administrator: %s", r.body);
+    done(&r);
+    r = go(app, "POST", "/_lyn/admin/api/login", "{\"email\":\" ANN@Example.com \",\"password\":\"ann-password-1\"}", NULL, ADMIN_IP("127.0.1.4"));
+    CHECK(r.status == 200 && r.cookie && strcmp(lyn_obj_get_str(lyn_obj_get(r.json, "user"), "name", ""), "Ann") == 0 && !strstr(r.body, "pbkdf2"),
+          "Ann, email in another case with spaces: 200: %s", r.body);
+    char *cookie = lyn_strdup(r.cookie ? r.cookie : "");
+    done(&r);
+    r = go(app, "GET", "/_lyn/admin/api/schema", NULL, cookie, ADMIN);
+    CHECK(r.status == 200 && lyn_obj_get_bool(r.json, "loggedIn", false) && strcmp(lyn_obj_get_str(lyn_obj_get(r.json, "user"), "role", ""), "admin") == 0,
+          "signed in: the schema has the user");
+    done(&r);
+    r = go(app, "POST", "/_lyn/admin/api/login", "{\"username\":\"ann\",\"password\":\"ann-password-1\"}", NULL, ADMIN_IP("127.0.1.4"));
+    CHECK(r.status == 200, "by user name too");
+    done(&r);
+    /* a new password ends the session */
+    lyn_db_exec_script(app->db, "UPDATE users SET password_hash = password_hash || 'x' WHERE id = 1;");
+    CHECK(status_of(app, "GET", "/_lyn/admin/api/schema", NULL, cookie, ADMIN) == 401, "the password changed: signed out");
+    lyn_db_exec_script(app->db, "UPDATE users SET password_hash = substr(password_hash, 1, length(password_hash) - 1) WHERE id = 1;");
+    free(cookie);
+    r = go(app, "POST", "/_lyn/admin/api/login", "{\"email\":\"ann@example.com\",\"password\":\"ann-password-1\"}", NULL, ADMIN_IP("127.0.1.4"));
+    cookie = lyn_strdup(r.cookie ? r.cookie : "");
+    done(&r);
+    /* demoted: signed out */
+    lyn_db_exec_script(app->db, "UPDATE users SET role = 'member' WHERE id = 1;");
+    CHECK(status_of(app, "GET", "/_lyn/admin/api/schema", NULL, cookie, ADMIN) == 401, "demoted: signed out");
+    lyn_db_exec_script(app->db, "UPDATE users SET role = 'admin' WHERE id = 1;");
+    CHECK(status_of(app, "GET", "/_lyn/admin/api/schema", NULL, cookie, ADMIN) == 401, "and stays signed out when the role comes back");
+    free(cookie);
+
+    /* the quick sign-in of development: no password, so the account itself is checked on every request */
+    static const char *const NOID[] = {"{}", "{\"id\":\"\"}", "{\"id\":null}", "{\"id\":[1]}", "[]", NULL};
+    for (int i = 0; NOID[i]; i++) CHECK(status_of(app, "POST", "/_lyn/admin/api/dev-login", NOID[i], NULL, ADMIN) == 422, "dev-login with %s: 422", NOID[i]);
+    r = dev_login(app, "3");
+    CHECK(r.status == 403 && strstr(err_of(&r), "does not have an admin role"), "dev-login as a member: 403");
+    done(&r);
+    CHECK(status_of(app, "POST", "/_lyn/admin/api/dev-login", "{\"id\":9007199254740993}", NULL, ADMIN) == 403, "dev-login with an id beyond 2^53");
+    r = dev_login(app, "\"1\"");
+    CHECK(r.status == 200 && r.cookie, "dev-login with the id as a string");
+    cookie = lyn_strdup(r.cookie ? r.cookie : "");
+    done(&r);
+    CHECK(status_of(app, "GET", "/_lyn/admin/api/schema", NULL, cookie, ADMIN) == 200, "signed in");
+    lyn_db_exec_script(app->db, "UPDATE users SET role = 'Member' WHERE id = 1;");
+    CHECK(status_of(app, "GET", "/_lyn/admin/api/schema", NULL, cookie, ADMIN) == 401, "demoted: signed out");
+    lyn_db_exec_script(app->db, "UPDATE users SET role = ' Owner ' WHERE id = 1;");
+    free(cookie);
+    r = dev_login(app, "1");
+    CHECK(r.status == 200, "role ' Owner ' is an administrator's");
+    cookie = lyn_strdup(r.cookie ? r.cookie : "");
+    done(&r);
+    lyn_db_exec_script(app->db, "UPDATE users SET id = 100 WHERE id = 1;");
+    CHECK(status_of(app, "GET", "/_lyn/admin/api/schema", NULL, cookie, ADMIN) == 401, "the account deleted: signed out");
+    lyn_db_exec_script(app->db, "UPDATE users SET id = 1, role = 'admin' WHERE id = 100;");
+    free(cookie);
+
+    /* expired and tampered sessions */
+    r = dev_login(app, "1");
+    cookie = lyn_strdup(r.cookie ? r.cookie : "");
+    done(&r);
+    char *tampered = lyn_strdup(cookie);
+    size_t tl = strlen(tampered);
+    if (tl) tampered[tl - 1] = tampered[tl - 1] == 'a' ? 'b' : 'a';
+    CHECK(status_of(app, "GET", "/_lyn/admin/api/schema", NULL, tampered, ADMIN) == 401, "a tampered session cookie: 401");
+    char bad[300];
+    snprintf(bad, sizeof(bad), "%.*s=../../etc/passwd", (int)strcspn(cookie, "="), cookie);
+    CHECK(status_of(app, "GET", "/_lyn/admin/api/schema", NULL, bad, ADMIN) == 401, "a session id of junk: 401");
+    lyn_db_exec_script(app->db, "UPDATE lyn_sessions SET born = 0;");
+    CHECK(status_of(app, "GET", "/_lyn/admin/api/schema", NULL, cookie, ADMIN) == 401, "an expired session: 401");
+    free(tampered);
+    free(cookie);
+
+    /* logout */
+    r = dev_login(app, "1");
+    cookie = lyn_strdup(r.cookie ? r.cookie : "");
+    done(&r);
+    r = go(app, "POST", "/_lyn/admin/api/logout", "{}", cookie, ADMIN);
+    CHECK(r.status == 200 && lyn_obj_get_bool(r.json, "ok", false), "logout");
+    done(&r);
+    CHECK(status_of(app, "GET", "/_lyn/admin/api/schema", NULL, cookie, ADMIN) == 401, "then 401");
+    CHECK(status_of(app, "POST", "/_lyn/admin/api/logout", "{}", NULL, ADMIN) == 200, "logout without a session");
+    free(cookie);
+
+    /* ten tries a minute from one address; twenty per account from any */
+    int last = 0;
+    for (int i = 0; i < 11; i++) {
+        r = go(app, "POST", "/_lyn/admin/api/login", "{\"email\":\"ann@example.com\",\"password\":\"nope-nope-nope\"}", NULL, ADMIN_IP("127.0.2.1"));
+        last = r.status;
+        if (i == 10) CHECK(r.status == 429 && atoi(hdr(&r, "Retry-After")) > 0 && strstr(err_of(&r), "Too many login attempts"), "the 11th try in a minute: 429 with Retry-After: %d", r.status);
+        done(&r);
+    }
+    (void)last;
+    for (int i = 0; i < 25; i++) {
+        char ip[32];
+        snprintf(ip, sizeof(ip), "127.0.3.%d", i + 1);
+        r = go(app, "POST", "/_lyn/admin/api/login", "{\"email\":\"ghost@example.com\",\"password\":\"nope-nope-nope\"}", NULL, ADMIN_IP(ip));
+        last = r.status;
+        done(&r);
+    }
+    CHECK(last == 429, "more than 20 tries at one account, from many addresses: 429");
+    r = go(app, "POST", "/_lyn/admin/api/login", "{\"email\":\"ann@example.com\",\"password\":\"ann-password-1\"}", NULL, ADMIN_IP("127.0.4.1"));
+    CHECK(r.status == 200, "another account isn't held up");
+    done(&r);
+}
+
+static void test_admin_env_and_token(LynApp *app) {
+    printf("[15] Admin: LYN_ADMIN_PASSWORD, its hash, LYN_ADMIN_TOKEN\n");
+    setenv("LYN_ADMIN_PASSWORD", "correct horse 1", 1);
+    setenv("LYN_ADMIN_EMAIL", "Boss@Example.com", 1);
+    R r = go(app, "GET", "/_lyn/admin/login", NULL, NULL, NULL);
+    CHECK(r.status == 200 && strstr(r.body, "\"devAccounts\":[]"), "guarded: no quick sign-in offered");
+    done(&r);
+    CHECK(status_of(app, "POST", "/_lyn/admin/api/dev-login", "{\"id\":1}", NULL, ADMIN) == 403, "and dev-login refused");
+    CHECK(status_of(app, "GET", "/_lyn/admin/login", NULL, NULL, HDR("Host", "admin.example.org")) == 200, "guarded without LYN_ADMIN_HOSTS: any host name");
+    CHECK(status_of(app, "GET", "/_lyn/admin/login", NULL, NULL, HDR("_ip", "10.1.2.3")) == 200, "and from another computer");
+    CHECK(status_of(app, "POST", "/_lyn/admin/api/login", "{\"email\":\"boss@example.com\",\"password\":\"correct horse 2\"}", NULL, ADMIN_IP("127.0.5.1")) == 401, "a wrong password: 401");
+    CHECK(status_of(app, "POST", "/_lyn/admin/api/login", "{\"email\":\"ann@example.com\",\"password\":\"ann-password-1\"}", NULL, ADMIN_IP("127.0.5.1")) == 401,
+          "the users table doesn't count with LYN_ADMIN_PASSWORD");
+    r = go(app, "POST", "/_lyn/admin/api/login", "{\"email\":\"BOSS@example.com\",\"password\":\"correct horse 1\"}", NULL, ADMIN_IP("127.0.5.1"));
+    CHECK(r.status == 200 && strcmp(lyn_obj_get_str(lyn_obj_get(r.json, "user"), "id", ""), "env-admin") == 0, "the console's own account: %s", r.body);
+    char *cookie = lyn_strdup(r.cookie ? r.cookie : "");
+    done(&r);
+    r = go(app, "GET", "/_lyn/admin/api/schema", NULL, cookie, HDR("X-Lyn-Admin", "1", "_ip", "10.1.2.3"));
+    CHECK(r.status == 200 && strcmp(lyn_obj_get_str(r.json, "mode", ""), "guarded") == 0 && lyn_obj_get_bool(r.json, "loginAvailable", false),
+          "mode guarded, from another computer too: %.200s", r.body);
+    done(&r);
+    r = go(app, "GET", "/_lyn/admin/api/rbac", NULL, cookie, ADMIN);
+    CHECK(r.status == 200, "Access Control for the console's account");
+    done(&r);
+    setenv("LYN_ADMIN_PASSWORD", "correct horse 2", 1);
+    CHECK(status_of(app, "GET", "/_lyn/admin/api/schema", NULL, cookie, ADMIN) == 401, "a new LYN_ADMIN_PASSWORD signs it out");
+    free(cookie);
+    setenv("LYN_ADMIN_PASSWORD", "short", 1);
+    r = go(app, "POST", "/_lyn/admin/api/login", "{\"email\":\"ann@example.com\",\"password\":\"ann-password-1\"}", NULL, ADMIN_IP("127.0.5.2"));
+    CHECK(r.status == 200, "a LYN_ADMIN_PASSWORD under 10 characters doesn't count: the users table: %s", r.body);
+    done(&r);
+    unsetenv("LYN_ADMIN_PASSWORD");
+
+    char *hash = lyn_password_hash_iters("hashed pass 1", 1000);
+    setenv("LYN_ADMIN_PASSWORD_HASH", hash, 1);
+    r = go(app, "POST", "/_lyn/admin/api/login", "{\"email\":\"boss@example.com\",\"password\":\"hashed pass 1\"}", NULL, ADMIN_IP("127.0.5.3"));
+    CHECK(r.status == 200, "LYN_ADMIN_PASSWORD_HASH: %s", r.body);
+    cookie = lyn_strdup(r.cookie ? r.cookie : "");
+    done(&r);
+    CHECK(status_of(app, "GET", "/_lyn/admin/api/schema", NULL, cookie, ADMIN) == 200, "signed in by the hash");
+    CHECK(status_of(app, "POST", "/_lyn/admin/api/login", "{\"email\":\"boss@example.com\",\"password\":\"hashed pass 2\"}", NULL, ADMIN_IP("127.0.5.3")) == 401, "a wrong one: 401");
+    unsetenv("LYN_ADMIN_PASSWORD_HASH");
+    CHECK(status_of(app, "GET", "/_lyn/admin/api/schema", NULL, cookie, ADMIN) == 401, "the hash removed: signed out");
+    free(cookie);
+    free(hash);
+    unsetenv("LYN_ADMIN_EMAIL");
+    setenv("LYN_ADMIN_PASSWORD", "correct horse 1", 1);
+    r = go(app, "POST", "/_lyn/admin/api/login", "{\"username\":\"admin\",\"password\":\"correct horse 1\"}", NULL, ADMIN_IP("127.0.5.4"));
+    CHECK(r.status == 200, "without LYN_ADMIN_EMAIL the name is admin");
+    done(&r);
+    unsetenv("LYN_ADMIN_PASSWORD");
+
+    /* the token, for scripts */
+    setenv("LYN_ADMIN_TOKEN", "t0ken-t0ken-t0ken-t0ken-t0ken-t0ken!", 1);
+    r = go(app, "GET", "/_lyn/admin/api/schema", NULL, NULL, HDR("X-Lyn-Admin", "1", "X-Lyn-Admin-Token", "t0ken-t0ken-t0ken-t0ken-t0ken-t0ken!", "_ip", "10.9.9.9"));
+    CHECK(r.status == 200 && !lyn_obj_get_bool(r.json, "loggedIn", true) && strcmp(lyn_obj_get_str(r.json, "mode", ""), "guarded") == 0, "the token: 200 without a session");
+    CHECK(item_of(r.json, "admin_rpc:ADMIN-GUARDED"), "the token sees items with a role (their own guard runs when called)");
+    done(&r);
+    CHECK(status_of(app, "GET", "/_lyn/admin/api/schema", NULL, NULL, HDR("X-Lyn-Admin", "1", "X-Lyn-Admin-Token", "t0ken-t0ken-t0ken-t0ken-t0ken-t0ken?")) == 401, "a wrong token: 401");
+    CHECK(status_of(app, "GET", "/_lyn/admin/api/schema", NULL, NULL, HDR("X-Lyn-Admin", "1", "X-Lyn-Admin-Token", "")) == 401, "an empty token: 401");
+    r = go(app, "POST", "/_lyn/admin/api/invoke", "{\"id\":\"admin_rpc:ADMIN-RUN-NOW\"}", NULL, HDR("X-Lyn-Admin", "1", "X-Lyn-Admin-Token", "t0ken-t0ken-t0ken-t0ken-t0ken-t0ken!"));
+    CHECK(r.status == 200 && strcmp(lyn_obj_get_str(r.json, "result", ""), "ran") == 0, "the token runs an action: %s", r.body);
+    done(&r);
+    setenv("LYN_ADMIN_TOKEN", "short-token", 1);
+    CHECK(status_of(app, "GET", "/_lyn/admin/api/schema", NULL, NULL, HDR("X-Lyn-Admin", "1", "X-Lyn-Admin-Token", "short-token")) == 401, "a token under 32 characters doesn't count");
+    unsetenv("LYN_ADMIN_TOKEN");
+}
+
+static void test_admin_schema(LynApp *app, const char *cookie) {
+    printf("[16] Admin: schema and its items\n");
+    R r = go(app, "GET", "/_lyn/admin/api/schema", NULL, cookie, ADMIN);
+    CHECK(r.status == 200 && has_keys(r.json, "ok,title,prefix,framework,features,text,rpcPath,studioUrl,mode,loggedIn,loginAvailable,user,rbacSummary,counts,groups,items"),
+          "schema's fields");
+    CHECK(strcmp(lyn_obj_get_str(r.json, "title", ""), "Dev </script> \"Tools\" Admin") == 0 && strcmp(lyn_obj_get_str(r.json, "prefix", ""), "/_lyn/admin") == 0 &&
+          strcmp(lyn_obj_get_str(r.json, "rpcPath", ""), "/_lyn/rpc") == 0 && strcmp(lyn_obj_get_str(r.json, "studioUrl", ""), "/_lyn/studio") == 0 &&
+          strcmp(lyn_obj_get_str(r.json, "mode", ""), "dev-loopback") == 0 && lyn_obj_get_bool(r.json, "loginAvailable", false),
+          "title, prefix, rpcPath, studioUrl, mode: %.300s", r.body);
+    CHECK(lyn_arr_len(lyn_obj_get(r.json, "features")) == 8 && lyn_obj_get(r.json, "text")->type == LYN_OBJ, "8 Admin features and the port's texts");
+    const LynVal *items = lyn_obj_get(r.json, "items"), *counts = lyn_obj_get(r.json, "counts");
+    CHECK(lyn_obj_get_int(counts, "total", 0) == (int64_t)lyn_arr_len(items) && lyn_obj_get_int(counts, "endpoints", 0) == 4 &&
+          lyn_obj_get_int(counts, "rpcs", 0) == 2 && lyn_obj_get_int(counts, "groups", 0) == (int64_t)lyn_arr_len(lyn_obj_get(r.json, "groups")),
+          "counts agree with the items: %s", lyn_json_stringify(counts));
+    const LynVal *rbac = lyn_obj_get(r.json, "rbacSummary");
+    CHECK(lyn_obj_get_int(rbac, "roles", 0) >= 1 && lyn_obj_get_int(rbac, "permissions", 0) >= 2, "the Access Control summary: %s", lyn_json_stringify(rbac));
+    const LynVal *g0 = lyn_arr_get(lyn_obj_get(r.json, "groups"), 0);
+    CHECK(g0 && strcmp(lyn_obj_get_str(g0, "name", ""), "People") == 0 && strcmp(lyn_obj_get_str(g0, "icon", ""), "users") == 0 &&
+          strcmp(lyn_obj_get_str(g0, "description", ""), "Who works here") == 0 && lyn_obj_get_int(g0, "count", 0) == 3 &&
+          lyn_obj_get_int(lyn_obj_get(g0, "types"), "table", 0) == 1, "groups: People first, as lyn.json says: %s", g0 ? lyn_json_stringify(g0) : "");
+
+    const LynVal *people = item_of(r.json, "admin_rpc:ADMIN-PEOPLE");
+    CHECK(people && strcmp(lyn_obj_get_str(people, "kind", ""), "admin_rpc") == 0 && strcmp(lyn_obj_get_str(people, "type", ""), "table") == 0 &&
+          strcmp(lyn_obj_get_str(people, "title", ""), "All <b>People</b>") == 0 && lyn_arr_len(lyn_obj_get(people, "columns")) == 2 &&
+          strcmp(lyn_obj_get_str(people, "icon", ""), "users") == 0 && lyn_obj_get_int(people, "order", 0) == 1 && lyn_obj_get_bool(people, "autoLoad", false) &&
+          strcmp(lyn_obj_get_str(people, "submitLabel", ""), "Load") == 0 && strcmp(lyn_obj_get_str(people, "discovery", ""), "attribute") == 0 &&
+          strncmp(lyn_obj_get_str(people, "source", ""), "ui/Admin.lyncb:", 15) == 0 && strcmp(lyn_obj_get_str(people, "description", ""), "Everyone") == 0,
+          "a table: %s", people ? lyn_json_stringify(people) : "(none)");
+    const LynVal *greet = item_of(r.json, "admin_rpc:ADMIN-GREET"), *params = lyn_obj_get(greet, "params");
+    CHECK(greet && strcmp(lyn_obj_get_str(greet, "type", ""), "form") == 0 && strcmp(lyn_obj_get_str(greet, "confirm", ""), "Sure?") == 0 &&
+          lyn_obj_get_bool(greet, "danger", false) && strcmp(lyn_obj_get_str(greet, "submitLabel", ""), "Go") == 0 && !lyn_obj_get_bool(greet, "autoLoad", true) &&
+          lyn_obj_get_int(greet, "groupOrder", 0) == 2 && lyn_arr_len(params) == 10, "a form with its settings");
+    static const char *const INPUTS[][4] = {{"name", "string", "text", ""}, {"age", "int", "number", "1"}, {"ok", "bool", "checkbox", ""},
+                                            {"price", "float", "number", "any"}, {"tags", "array", "json", ""}, {"due_date", "string", "date", ""},
+                                            {"email", "string", "email", ""}, {"website_url", "string", "url", ""}, {"notes", "string", "textarea", ""},
+                                            {"password", "string", "password", ""}};
+    for (size_t i = 0; i < 10; i++) {
+        const LynVal *p = lyn_arr_get(params, i);
+        CHECK(p && strcmp(lyn_obj_get_str(p, "name", ""), INPUTS[i][0]) == 0 && strcmp(lyn_obj_get_str(p, "valueType", ""), INPUTS[i][1]) == 0 &&
+              strcmp(lyn_obj_get_str(p, "input", ""), INPUTS[i][2]) == 0 && strcmp(lyn_obj_get_str(p, "source", ""), "arg") == 0 &&
+              (*INPUTS[i][3] ? strcmp(lyn_obj_get_str(p, "step", ""), INPUTS[i][3]) == 0 : lyn_obj_get(p, "step")->type == LYN_NULL) &&
+              has_keys(p, "label,required,nullable,default,placeholder,help,options,min,max,rows"),
+              "param %s: %s %s", INPUTS[i][0], INPUTS[i][1], INPUTS[i][2]);
+    }
+    static const char *const TYPES[][2] = {
+        {"admin_rpc:ADMIN-STATS", "stats"}, {"admin_rpc:ADMIN-DELETE-OLD", "action"}, {"admin_rpc:ADMIN-IMPORT-ROWS", "import"},
+        {"admin_rpc:ADMIN-SUMMARY", "stats"}, {"admin_rpc:ADMIN-HISTORY", "log"}, {"admin_rpc:ADMIN-BREAKDOWN", "chart"},
+        {"admin_rpc:ADMIN-HEALTH", "detail"}, {"admin_rpc:ADMIN-GET-ONE", "detail"}, {"admin_rpc:ADMIN-LIST-ALL", "table"},
+        {"admin_rpc:ADMIN-RUN-NOW", "action"}, {"admin_rpc:ADMIN-RENAME", "form"}, {"admin_rpc:ADMIN-POKE", "action"},
+        {"admin_rpc:ADMIN-TIMELINE", "log"}, {"admin_rpc:ADMIN-KV", "detail"}, {"admin_rpc:ADMIN-CARDS", "table"}, {"admin_rpc:ADMIN-HTML", "custom"},
+        {"endpoint:GET:/api/admin/stats/{id}", "stats"}, {"endpoint:POST:/api/admin/users", "form"}, {"endpoint:DELETE:/api/admin/users/{id}", "action"},
+        {"endpoint:GET:/api/report", "table"}, {"rpc:ADMIN-PING", "action"}, {"rpc:BOSS-ONLY", "action"},
+    };
+    for (size_t i = 0; i < sizeof(TYPES) / sizeof(TYPES[0]); i++) {
+        const LynVal *it = item_of(r.json, TYPES[i][0]);
+        CHECK(it && strcmp(lyn_obj_get_str(it, "type", ""), TYPES[i][1]) == 0, "%s is a %s (%s)", TYPES[i][0], TYPES[i][1], it ? lyn_obj_get_str(it, "type", "") : "missing");
+    }
+    const LynVal *del = item_of(r.json, "admin_rpc:ADMIN-DELETE-OLD");
+    CHECK(del && lyn_obj_get_bool(del, "danger", false) && strstr(lyn_obj_get_str(del, "confirm", ""), "Are you sure you want to run") &&
+          strcmp(lyn_obj_get_str(del, "submitLabel", ""), "Run Action") == 0, "a delete is dangerous and asks first");
+    CHECK(lyn_obj_get_bool(item_of(r.json, "admin_rpc:ADMIN-HTML"), "autoLoad", false) && !lyn_obj_get_bool(item_of(r.json, "admin_rpc:ADMIN-GET-ONE"), "autoLoad", true),
+          "autoLoad: set, and never with params");
+    CHECK(strcmp(lyn_obj_get_str(item_of(r.json, "admin_rpc:ADMIN-STATS"), "title", ""), "Stats") == 0 &&
+          strcmp(lyn_obj_get_str(item_of(r.json, "admin_rpc:ADMIN-IMPORT-ROWS"), "submitLabel", ""), "Import CSV") == 0 &&
+          strcmp(lyn_obj_get_str(item_of(r.json, "admin_rpc:ADMIN-HTML"), "submitLabel", ""), "Execute") == 0 &&
+          strcmp(lyn_obj_get_str(item_of(r.json, "admin_rpc:ADMIN-SUMMARY"), "submitLabel", ""), "Fetch") == 0, "labels and titles");
+    const LynVal *stats = item_of(r.json, "endpoint:GET:/api/admin/stats/{id}"), *sp = lyn_arr_get(lyn_obj_get(stats, "params"), 0);
+    CHECK(stats && strcmp(lyn_obj_get_str(stats, "kind", ""), "endpoint") == 0 && strcmp(lyn_obj_get_str(stats, "discovery", ""), "convention") == 0 &&
+          strcmp(lyn_obj_get_str(stats, "group", ""), "Stats") == 0 && strcmp(lyn_obj_get_str(stats, "path", ""), "/api/admin/stats/{id}") == 0 &&
+          strcmp(lyn_as_str(lyn_arr_get(lyn_obj_get(stats, "placeholders"), 0), ""), "id") == 0 && sp && strcmp(lyn_obj_get_str(sp, "source", ""), "path") == 0,
+          "an endpoint under /api/admin: group from its path, {id} a path param: %s", stats ? lyn_json_stringify(stats) : "");
+    const LynVal *add = item_of(r.json, "endpoint:POST:/api/admin/users"), *drop = item_of(r.json, "endpoint:DELETE:/api/admin/users/{id}"), *rep = item_of(r.json, "endpoint:GET:/api/report");
+    CHECK(add && strcmp(lyn_obj_get_str(lyn_arr_get(lyn_obj_get(add, "params"), 0), "source", ""), "body") == 0 && strcmp(lyn_obj_get_str(add, "group", ""), "Users") == 0,
+          "a POST's params are its body");
+    CHECK(drop && lyn_obj_get_bool(drop, "danger", false), "a DELETE is dangerous");
+    CHECK(rep && strcmp(lyn_obj_get_str(rep, "discovery", ""), "attribute") == 0 && strcmp(lyn_obj_get_str(rep, "title", ""), "Report") == 0 &&
+          strcmp(lyn_obj_get_str(lyn_arr_get(lyn_obj_get(rep, "params"), 0), "source", ""), "query") == 0, "an endpoint with @Admin: params from the query");
+    CHECK(!find_by(items, "path", "/api/open") && !item_of(r.json, "rpc:CAN-REPORT") && !item_of(r.json, "admin_rpc:START-UP"), "other programs aren't listed");
+    const LynVal *ping = item_of(r.json, "rpc:ADMIN-PING"), *boss = item_of(r.json, "rpc:BOSS-ONLY"), *guarded = item_of(r.json, "admin_rpc:ADMIN-GUARDED");
+    CHECK(ping && strcmp(lyn_obj_get_str(ping, "discovery", ""), "convention") == 0 && boss && strcmp(lyn_obj_get_str(boss, "ability", ""), "admin") == 0 &&
+          guarded && strcmp(lyn_obj_get_str(item_of(r.json, "admin_rpc:ADMIN-PERM"), "ability", ""), "reports.see") == 0,
+          "programs the browser calls, by name or @Auth(\"admin\"); abilities from @Auth and @Permission");
+    CHECK(strstr(lyn_json_stringify(lyn_obj_get(item_of(r.json, "admin_rpc:ADMIN-LIMITED"), "attributes")), "@RateLimit(1, 60)"), "attributes as written");
+    done(&r);
+}
+
+static void test_admin_invoke(LynApp *app, const char *cookie) {
+    printf("[17] Admin: invoke\n");
+    static const char *const NOID[] = {"{}", "{\"id\":5}", "{\"id\":\"  \"}", "{\"id\":null}", "[]", "\"admin_rpc:ADMIN-POKE\"", "nope", NULL};
+    for (int i = 0; NOID[i]; i++) {
+        R r = go(app, "POST", "/_lyn/admin/api/invoke", NOID[i], cookie, ADMIN);
+        CHECK(r.status == 400 && strcmp(err_of(&r), "Specify an admin item id") == 0, "invoke with %s: 400", NOID[i]);
+        done(&r);
+    }
+    R r = go(app, "POST", "/_lyn/admin/api/invoke", "{\"id\":\"admin_rpc:NOPE </script>\"}", cookie, ADMIN);
+    CHECK(r.status == 404 && strstr(err_of(&r), "Unknown admin action"), "an unknown item: 404");
+    done(&r);
+    CHECK(status_of(app, "POST", "/_lyn/admin/api/invoke", "{\"id\":\"admin_rpc:START-UP\"}", cookie, ADMIN) == 404, "a program that isn't an admin item: 404");
+    r = go(app, "POST", "/_lyn/admin/api/invoke", "{\"id\":\"endpoint:GET:/api/admin/stats/{id}\"}", cookie, ADMIN);
+    CHECK(r.status == 422 && strstr(err_of(&r), "call it at its own URL, GET /api/admin/stats/{id}"), "an endpoint: called at its URL: %s", r.body);
+    done(&r);
+    static const char *const BADARGS[] = {"\"x\"", "5", "[1]", "true", NULL};
+    for (int i = 0; BADARGS[i]; i++) {
+        char body[200];
+        snprintf(body, sizeof(body), "{\"id\":\"admin_rpc:ADMIN-POKE\",\"args\":%s}", BADARGS[i]);
+        r = go(app, "POST", "/_lyn/admin/api/invoke", body, cookie, ADMIN);
+        CHECK(r.status == 422 && strstr(err_of(&r), "args must be an object"), "args %s: 422", BADARGS[i]);
+        done(&r);
+    }
+    static const char *const NOARGS[] = {"", ",\"args\":null", ",\"args\":{}", ",\"args\":[]", NULL};
+    for (int i = 0; NOARGS[i]; i++) {
+        char body[200];
+        snprintf(body, sizeof(body), "{\"id\":\" admin_rpc:ADMIN-POKE \"%s}", NOARGS[i]);
+        r = go(app, "POST", "/_lyn/admin/api/invoke", body, cookie, ADMIN);
+        CHECK(r.status == 200 && lyn_obj_get_bool(r.json, "ok", false) && strcmp(lyn_obj_get_str(r.json, "result", ""), "poked") == 0 &&
+              lyn_obj_get_int(r.json, "status", 0) == 200 && lyn_obj_has(r.json, "durationMs"), "no values%s: runs: %s", NOARGS[i], r.body);
+        done(&r);
+    }
+    r = go(app, "POST", "/_lyn/admin/api/invoke", "{\"id\":\"admin_rpc:ADMIN-PEOPLE\"}", cookie, ADMIN);
+    const LynVal *rows = lyn_obj_get(r.json, "result");
+    CHECK(r.status == 200 && lyn_arr_len(rows) == 3 && strcmp(lyn_obj_get_str(lyn_arr_get(rows, 0), "name", ""), "Ann") == 0, "a table's rows: %s", r.body);
+    done(&r);
+    r = go(app, "POST", "/_lyn/admin/api/invoke", "{\"id\":\"admin_rpc:ADMIN-HTML\"}", cookie, ADMIN);
+    CHECK(r.status == 200 && strcmp(lyn_obj_get_str(r.json, "result", ""), "<b>x</b>") == 0, "html comes as a string (the page shows it as text)");
+    done(&r);
+    /* the form: values coerced as @Params say; NUL, emoji, </script>, numbers beyond 2^53 */
+    r = go(app, "POST", "/_lyn/admin/api/invoke", "{\"id\":\"admin_rpc:ADMIN-GREET\",\"args\":{\"name\":\"Zo\xC3\xAB \xF0\x9F\x98\x80 </script>\",\"age\":\"5\",\"ok\":true,\"price\":1.5,"
+                                                    "\"tags\":[],\"due_date\":\"2026-12-22\",\"email\":\"a@b.c\",\"website_url\":\"https://x\",\"notes\":\"a\\nb\",\"password\":\"p\"}}", cookie, ADMIN);
+    CHECK(r.status == 200 && strncmp(lyn_obj_get_str(r.json, "result", ""), "Zo\xC3\xAB \xF0\x9F\x98\x80 </script>", 17) == 0, "a form's values (\"5\" for an int): %s", r.body);
+    done(&r);
+    r = go(app, "POST", "/_lyn/admin/api/invoke", "{\"id\":\"admin_rpc:ADMIN-GREET\",\"args\":{\"name\":\"x\",\"age\":-1}}", cookie, ADMIN);
+    CHECK(r.status == 400 && strcmp(err_of(&r), "age must be 0 or more") == 0 && !lyn_obj_get_bool(r.json, "ok", true) && lyn_obj_get_int(r.json, "status", 0) == 400,
+          "LYN-RPC-THROW: 400 with its message: %s", r.body);
+    done(&r);
+    r = go(app, "POST", "/_lyn/admin/api/invoke", "{\"id\":\"admin_rpc:ADMIN-GREET\",\"args\":{\"name\":\"x\",\"age\":\"abc\"}}", cookie, ADMIN);
+    CHECK(r.status == 422 && lyn_arr_len(lyn_obj_get(lyn_obj_get(r.json, "errors"), "age")) == 1, "a value of the wrong type: 422 with errors.age: %s", r.body);
+    done(&r);
+    /* odd values: what fits the declared type runs (a NUL ends a COBOL string), the rest is 422 for that field */
+    struct { const char *args; int status; const char *result_or_field; } ODD[] = {
+        {"{\"name\":\"a\\u0000b\",\"age\":1}", 200, "a"},
+        {"{\"name\":\"x\",\"age\":9007199254740993}", 200, "x"},
+        {"{\"name\":\"x\",\"age\":\"9007199254740993\"}", 200, "x"},
+        {"{\"name\":5,\"age\":1}", 200, "5"},
+        {"{\"age\":1}", 200, ""},
+        {"{\"name\":\"x\"}", 200, "x"},
+        {"{\"name\":\"x\",\"age\":99999999999999999999999}", 422, "age"},
+        {"{\"name\":\"x\",\"age\":1e400}", 422, "age"},
+        {"{\"name\":\"x\",\"age\":1.5}", 422, "age"},
+        {"{\"name\":\"x\",\"age\":true}", 422, "age"},
+        {"{\"name\":{\"a\":1},\"age\":1}", 422, "name"},
+        {"{\"name\":[\"a\"],\"age\":1}", 422, "name"},
+    };
+    for (size_t i = 0; i < sizeof(ODD) / sizeof(ODD[0]); i++) {
+        char body[300];
+        snprintf(body, sizeof(body), "{\"id\":\"admin_rpc:ADMIN-GREET\",\"args\":%s}", ODD[i].args);
+        r = go(app, "POST", "/_lyn/admin/api/invoke", body, cookie, ADMIN);
+        bool ok = r.status == ODD[i].status &&
+                  (r.status == 200 ? strcmp(lyn_obj_get_str(r.json, "result", "?"), ODD[i].result_or_field) == 0
+                                   : lyn_arr_len(lyn_obj_get(lyn_obj_get(r.json, "errors"), ODD[i].result_or_field)) == 1);
+        CHECK(ok, "args %s: %d (%s)", ODD[i].args, ODD[i].status, r.body);
+        done(&r);
+    }
+    r = go(app, "POST", "/_lyn/admin/api/invoke", "{\"id\":\"admin_rpc:ADMIN-THROWS\"}", cookie, ADMIN);
+    CHECK(r.status == 400 && strcmp(err_of(&r), "No access <i>here</i>") == 0, "an error message comes as it is (the page shows it as text)");
+    done(&r);
+    r = go(app, "POST", "/_lyn/admin/api/invoke", "{\"id\":\"admin_rpc:ADMIN-LIMITED\"}", cookie, ADMIN);
+    CHECK(r.status == 200, "@RateLimit(1, 60): the first call");
+    done(&r);
+    r = go(app, "POST", "/_lyn/admin/api/invoke", "{\"id\":\"admin_rpc:ADMIN-LIMITED\"}", cookie, ADMIN);
+    CHECK(r.status == 429 && atoi(hdr(&r, "Retry-After")) > 0 && lyn_obj_get_int(r.json, "status", 0) == 429, "the second: 429 with Retry-After: %s", r.body);
+    done(&r);
+    r = go(app, "POST", "/_lyn/admin/api/invoke", "{\"id\":\"admin_rpc:ADMIN-GUARDED\"}", cookie, ADMIN);
+    CHECK(r.status == 200 && strcmp(lyn_obj_get_str(r.json, "result", ""), "guarded") == 0, "@Auth(\"admin\") for an admin: 200");
+    done(&r);
+    r = go(app, "POST", "/_lyn/admin/api/invoke", "{\"id\":\"rpc:BOSS-ONLY\"}", cookie, ADMIN);
+    CHECK(r.status == 200 && strcmp(lyn_obj_get_str(r.json, "result", ""), "boss") == 0, "a program the browser calls, by the console");
+    done(&r);
+    /* the program's own guard still runs: a session of the console's account only (no app user) */
+    setenv("LYN_ADMIN_PASSWORD", "correct horse 1", 1);
+    R in = go(app, "POST", "/_lyn/admin/api/login", "{\"email\":\"admin\",\"password\":\"correct horse 1\"}", NULL, ADMIN_IP("127.0.6.1"));
+    r = go(app, "POST", "/_lyn/admin/api/invoke", "{\"id\":\"admin_rpc:ADMIN-GUARDED\"}", in.cookie, ADMIN);
+    CHECK(r.status == 401, "@Auth(\"admin\") without an app account: refused by the program's guard (%d)", r.status);
+    done(&r);
+    done(&in);
+    unsetenv("LYN_ADMIN_PASSWORD");
+    /* twice at once: two answers, no crash */
+    Job j[2] = {{app, "POST", "/_lyn/admin/api/invoke", "{\"id\":\"admin_rpc:ADMIN-RUN-NOW\"}", cookie, ADMIN, 0, NULL},
+                {app, "POST", "/_lyn/admin/api/invoke", "{\"id\":\"admin_rpc:ADMIN-RUN-NOW\"}", cookie, ADMIN, 0, NULL}};
+    at_once(j, 2);
+    CHECK(j[0].status == 200 && j[1].status == 200, "the same action twice at once: both run");
+    jobs_free(j, 2);
+}
+
+static void test_admin_rbac(LynApp *app, const char *cookie) {
+    printf("[18] Admin: Access Control and Docs\n");
+    R r = go(app, "GET", "/_lyn/admin/api/rbac", NULL, cookie, ADMIN);
+    CHECK(r.status == 200 && lyn_obj_get_bool(r.json, "dbAvailable", false) && has_keys(r.json, "permissions,roles,groups,users"), "rbac: %.300s", r.body);
+    const LynVal *perms = lyn_obj_get(r.json, "permissions"), *see = find_by(perms, "key", "reports.see");
+    CHECK(see && find_by(perms, "key", "reports.export") && lyn_arr_len(lyn_obj_get(see, "sources")) >= 1, "permissions found in the code, with where");
+    CHECK(find_by(lyn_obj_get(r.json, "roles"), "slug", "staff") && lyn_arr_len(lyn_obj_get(r.json, "users")) == 3 && !strstr(r.body, "pbkdf2"), "roles and users, no hashes");
+    done(&r);
+    /* permissions */
+    static const char *const BADKEY[] = {"{}", "{\"key\":\"\"}", "{\"key\":\"has space\"}", "{\"key\":\"\xF0\x9F\x98\x80\"}", "{\"key\":\"a</script>\"}", "{\"key\":5}", NULL};
+    for (int i = 0; BADKEY[i]; i++) {
+        r = go(app, "POST", "/_lyn/admin/api/rbac/permissions", BADKEY[i], cookie, ADMIN);
+        CHECK(r.status == 422 && strstr(err_of(&r), "Invalid permission key"), "permission %s: 422 (%s)", BADKEY[i], r.body);
+        done(&r);
+    }
+    CHECK(status_of(app, "POST", "/_lyn/admin/api/rbac/permissions", "[\"tasks.delete\"]", cookie, ADMIN) == 400, "a list for a body: 400");
+    CHECK(status_of(app, "POST", "/_lyn/admin/api/rbac/permissions", "nope", cookie, ADMIN) == 422, "not JSON (an empty object, as the server reads it): 422");
+    r = go(app, "POST", "/_lyn/admin/api/rbac/permissions", "{\"key\":\"Tasks.Delete\",\"label\":\"Delete </script> tasks\",\"category\":\"Tasks\",\"description\":\"d\"}", cookie, ADMIN);
+    const LynVal *p = lyn_obj_get(r.json, "permission");
+    CHECK(r.status == 200 && strcmp(lyn_obj_get_str(p, "key", ""), "tasks.delete") == 0 && strcmp(lyn_obj_get_str(p, "label", ""), "Delete </script> tasks") == 0,
+          "a permission (key lowercased): %s", r.body);
+    done(&r);
+    r = go(app, "POST", "/_lyn/admin/api/rbac/permissions", "{\"key\":\"tasks.delete\",\"label\":\"Again\"}", cookie, ADMIN);
+    CHECK(r.status == 200 && strcmp(lyn_obj_get_str(lyn_obj_get(r.json, "permission"), "label", ""), "Again") == 0, "saved again: updated");
+    done(&r);
+    /* roles */
+    static const char *const NONAME[] = {"{}", "{\"name\":\"\"}", "{\"name\":\"  \"}", "{\"name\":5}", NULL};
+    for (int i = 0; NONAME[i]; i++) CHECK(status_of(app, "POST", "/_lyn/admin/api/rbac/roles", NONAME[i], cookie, ADMIN) == 422, "role %s: 422", NONAME[i]);
+    r = go(app, "POST", "/_lyn/admin/api/rbac/roles", "{\"name\":\"Editors \xF0\x9F\x98\x80\",\"permissions\":[\"tasks.delete\",\"reports.see\"]}", cookie, ADMIN);
+    const LynVal *role = lyn_obj_get(r.json, "role");
+    int64_t rid = lyn_obj_get_int(role, "id", 0);
+    CHECK(r.status == 200 && rid > 0 && strcmp(lyn_obj_get_str(role, "slug", ""), "editors") == 0 && lyn_arr_len(lyn_obj_get(role, "permissions")) == 2,
+          "a role with an emoji in its name: %s", r.body);
+    done(&r);
+    r = go(app, "POST", "/_lyn/admin/api/rbac/roles", "{\"name\":\"Editors\"}", cookie, ADMIN);
+    CHECK(r.status == 422 && strstr(err_of(&r), "already exists"), "the same slug again: 422");
+    done(&r);
+    CHECK(status_of(app, "POST", "/_lyn/admin/api/rbac/roles", "{\"id\":99999,\"name\":\"X\"}", cookie, ADMIN) == 422, "a role that isn't there: 422");
+    CHECK(status_of(app, "POST", "/_lyn/admin/api/rbac/roles", "{\"id\":\"99999999999999999999\",\"name\":\"X\"}", cookie, ADMIN) == 422, "an id beyond 2^63 as a string: 422");
+    char body[300];
+    snprintf(body, sizeof(body), "{\"id\":%lld,\"name\":\"Editors 2\",\"permissions\":[]}", (long long)rid);
+    r = go(app, "POST", "/_lyn/admin/api/rbac/roles", body, cookie, ADMIN);
+    CHECK(r.status == 200 && lyn_arr_len(lyn_obj_get(lyn_obj_get(r.json, "role"), "permissions")) == 0, "a role updated");
+    done(&r);
+    snprintf(body, sizeof(body), "{\"id\":\"%lld\",\"name\":\"Editors 3\",\"slug\":\"staff\"}", (long long)rid);
+    r = go(app, "POST", "/_lyn/admin/api/rbac/roles", body, cookie, ADMIN);
+    CHECK(r.status == 422 && strstr(err_of(&r), "already in use"), "renamed to a slug that is taken: 422: %s", r.body);
+    done(&r);
+    /* groups */
+    for (int i = 0; NONAME[i]; i++) CHECK(status_of(app, "POST", "/_lyn/admin/api/rbac/groups", NONAME[i], cookie, ADMIN) == 422, "group %s: 422", NONAME[i]);
+    snprintf(body, sizeof(body), "{\"name\":\"Night shift\",\"roleIds\":[%lld, \"x\", 99999],\"memberIds\":[1, \"2\", 9007199254740993, null]}", (long long)rid);
+    r = go(app, "POST", "/_lyn/admin/api/rbac/groups", body, cookie, ADMIN);
+    const LynVal *grp = lyn_obj_get(r.json, "group");
+    int64_t gid = lyn_obj_get_int(grp, "id", 0);
+    CHECK(r.status == 200 && gid > 0 && strcmp(lyn_obj_get_str(grp, "slug", ""), "night_shift") == 0, "a group with odd role and member ids: %s", r.body);
+    done(&r);
+    CHECK(status_of(app, "POST", "/_lyn/admin/api/rbac/groups", "{\"name\":\"Night Shift\"}", cookie, ADMIN) == 422, "the same slug: 422");
+    CHECK(status_of(app, "POST", "/_lyn/admin/api/rbac/groups", "{\"id\":99999,\"name\":\"Y\"}", cookie, ADMIN) == 422, "a group that isn't there: 422");
+    snprintf(body, sizeof(body), "{\"id\":%lld,\"name\":\"Day shift\",\"roleIds\":[],\"memberIds\":[]}", (long long)gid);
+    r = go(app, "POST", "/_lyn/admin/api/rbac/groups", body, cookie, ADMIN);
+    CHECK(r.status == 200 && strcmp(lyn_obj_get_str(lyn_obj_get(r.json, "group"), "name", ""), "Day shift") == 0, "a group updated");
+    done(&r);
+    /* inspect */
+    r = go(app, "GET", "/_lyn/admin/api/rbac/inspect?userId=2&check=reports.see", NULL, cookie, ADMIN);
+    CHECK(r.status == 200 && strstr(r.body, "reports.see"), "inspect Sam: %.300s", r.body);
+    done(&r);
+    r = go(app, "GET", "/_lyn/admin/api/rbac/inspect?userId=99999", NULL, cookie, ADMIN);
+    CHECK(r.status == 200, "inspect an account that isn't there: %s", r.body);
+    done(&r);
+    CHECK(status_of(app, "GET", "/_lyn/admin/api/rbac/inspect", NULL, cookie, ADMIN) == 400, "inspect without userId: 400");
+    CHECK(status_of(app, "GET", "/_lyn/admin/api/rbac/inspect?userId=%20", NULL, cookie, ADMIN) == 400, "inspect with a blank userId: 400");
+    /* deletes: id in the body or the query; twice */
+    static const char *const NODEL[] = {"{}", "{\"id\":0}", "{\"id\":\"x\"}", "{\"id\":-3}", NULL};
+    for (int i = 0; NODEL[i]; i++) {
+        CHECK(status_of(app, "DELETE", "/_lyn/admin/api/rbac/roles", NODEL[i], cookie, ADMIN) == 400, "delete role %s: 400", NODEL[i]);
+        CHECK(status_of(app, "DELETE", "/_lyn/admin/api/rbac/groups", NODEL[i], cookie, ADMIN) == 400, "delete group %s: 400", NODEL[i]);
+    }
+    char url[200];
+    snprintf(url, sizeof(url), "/_lyn/admin/api/rbac/groups?id=%lld", (long long)gid);
+    r = go(app, "DELETE", url, NULL, cookie, ADMIN);
+    CHECK(r.status == 200 && lyn_obj_get_bool(r.json, "deleted", false), "delete a group by the query");
+    done(&r);
+    r = go(app, "DELETE", url, NULL, cookie, ADMIN);
+    CHECK(r.status == 200 && !lyn_obj_get_bool(r.json, "deleted", true), "again: deleted false");
+    done(&r);
+    snprintf(body, sizeof(body), "{\"id\":%lld}", (long long)rid);
+    r = go(app, "DELETE", "/_lyn/admin/api/rbac/roles", body, cookie, ADMIN);
+    CHECK(r.status == 200 && lyn_obj_get_bool(r.json, "deleted", false), "delete a role by the body");
+    done(&r);
+    r = go(app, "DELETE", "/_lyn/admin/api/rbac/roles", body, cookie, ADMIN);
+    CHECK(r.status == 200 && !lyn_obj_get_bool(r.json, "deleted", true), "again: deleted false");
+    done(&r);
+    r = go(app, "DELETE", "/_lyn/admin/api/rbac/permissions?key=tasks.delete", NULL, cookie, ADMIN);
+    CHECK(r.status == 200 && lyn_obj_get_bool(r.json, "deleted", false), "delete a permission by the query");
+    done(&r);
+    r = go(app, "DELETE", "/_lyn/admin/api/rbac/permissions", "{\"key\":\"tasks.delete\"}", cookie, ADMIN);
+    CHECK(r.status == 200 && !lyn_obj_get_bool(r.json, "deleted", true), "again, by the body: deleted false");
+    done(&r);
+    /* no database: Access Control says so */
+    LynDb *db = app->db;
+    app->db = NULL;
+    static const char *const NODB[][2] = {{"POST", "rbac/roles"}, {"POST", "rbac/groups"}, {"POST", "rbac/permissions"}, {"DELETE", "rbac/permissions"},
+                                          {"DELETE", "rbac/roles?id=1"}, {"DELETE", "rbac/groups?id=1"}};
+    for (size_t i = 0; i < sizeof(NODB) / sizeof(NODB[0]); i++) {
+        snprintf(url, sizeof(url), "/_lyn/admin/api/%s", NODB[i][1]);
+        r = go(app, NODB[i][0], url, "{\"name\":\"X\",\"key\":\"x.y\"}", NULL, ADMIN);
+        CHECK(r.status == 422 && strstr(err_of(&r), "needs a database"), "no database: %s %s: 422 (%d %s)", NODB[i][0], NODB[i][1], r.status, r.body);
+        done(&r);
+    }
+    r = go(app, "GET", "/_lyn/admin/api/rbac", NULL, NULL, ADMIN);
+    CHECK(r.status == 200 && !lyn_obj_get_bool(r.json, "dbAvailable", true), "no database: rbac says dbAvailable false");
+    done(&r);
+    r = go(app, "GET", "/_lyn/admin/api/schema", NULL, NULL, ADMIN);
+    CHECK(r.status == 200 && !lyn_obj_get_bool(r.json, "loginAvailable", true), "no database: no users table to sign in with");
+    done(&r);
+    app->db = db;
+    /* Docs */
+    r = go(app, "GET", "/_lyn/admin/api/docs", NULL, cookie, ADMIN);
+    const LynVal *sections = lyn_obj_get(r.json, "sections");
+    bool shaped = lyn_arr_len(sections) == 9;
+    for (size_t i = 0; i < lyn_arr_len(sections) && shaped; i++) shaped = has_keys(lyn_arr_get(sections, i), "id,label,icon,keywords,html");
+    CHECK(r.status == 200 && shaped && strstr(r.body, "IDENTIFICATION DIVISION"), "Docs: 9 sections, in COBOL");
+    done(&r);
+}
+
+static void test_admin_ability(LynApp *app) {
+    printf("[19] Admin: lyn.json \"admin\": {\"ability\"} and Access Control for others\n");
+    LynVal *cfg = lyn_obj_get(app->config, "admin");
+    lyn_obj_set_str(cfg, "ability", "admin.access");
+    lyn_obj_set_str(cfg, "title", "Back <Office>");
+    R r = go(app, "POST", "/_lyn/admin/api/login", "{\"email\":\"mia@example.com\",\"password\":\"ann-password-1\"}", NULL, ADMIN_IP("127.0.7.1"));
+    CHECK(r.status == 403 && strstr(err_of(&r), "required 'admin.access' permission"), "Mia lacks the ability: 403: %s", r.body);
+    done(&r);
+    r = go(app, "POST", "/_lyn/admin/api/login", "{\"email\":\"sam@example.com\",\"password\":\"ann-password-1\"}", NULL, ADMIN_IP("127.0.7.1"));
+    CHECK(r.status == 200, "Sam has it: %s", r.body);
+    char *sam = lyn_strdup(r.cookie ? r.cookie : "");
+    done(&r);
+    r = go(app, "GET", "/_lyn/admin/api/schema", NULL, sam, ADMIN);
+    CHECK(r.status == 200 && strcmp(lyn_obj_get_str(r.json, "title", ""), "Back <Office>") == 0 && strcmp(lyn_obj_get_str(r.json, "mode", ""), "guarded") == 0,
+          "lyn.json's title; mode guarded");
+    CHECK(item_of(r.json, "admin_rpc:ADMIN-PERM") && !item_of(r.json, "admin_rpc:ADMIN-GUARDED") && !item_of(r.json, "rpc:BOSS-ONLY") && item_of(r.json, "admin_rpc:ADMIN-POKE"),
+          "items Sam may use, and not the admin's");
+    done(&r);
+    r = go(app, "POST", "/_lyn/admin/api/invoke", "{\"id\":\"admin_rpc:ADMIN-GUARDED\"}", sam, ADMIN);
+    CHECK(r.status == 403 && strcmp(err_of(&r), "Forbidden") == 0, "and can't run them: 403");
+    done(&r);
+    r = go(app, "POST", "/_lyn/admin/api/invoke", "{\"id\":\"admin_rpc:ADMIN-PERM\"}", sam, ADMIN);
+    CHECK(r.status == 200 && strcmp(lyn_obj_get_str(r.json, "result", ""), "perm") == 0, "@Permission(\"reports.see\") for Sam: 200");
+    done(&r);
+    /* Access Control: Sam has admin.rbac, so may hand out what Sam holds, nothing more */
+    CHECK(status_of(app, "GET", "/_lyn/admin/api/rbac", NULL, sam, ADMIN) == 200, "Sam may see Access Control");
+    r = go(app, "POST", "/_lyn/admin/api/rbac/permissions", "{\"key\":\"reports.see\",\"label\":\"See reports\"}", sam, ADMIN);
+    CHECK(r.status == 200, "a permission Sam holds: 200: %s", r.body);
+    done(&r);
+    r = go(app, "POST", "/_lyn/admin/api/rbac/permissions", "{\"key\":\"secret.thing\"}", sam, ADMIN);
+    CHECK(r.status == 403 && strstr(err_of(&r), "This needs the 'secret.thing' permission"), "one Sam doesn't: 403: %s", r.body);
+    done(&r);
+    CHECK(status_of(app, "DELETE", "/_lyn/admin/api/rbac/permissions?key=secret.thing", NULL, sam, ADMIN) == 403, "nor delete it");
+    r = go(app, "POST", "/_lyn/admin/api/rbac/roles", "{\"name\":\"Viewers\",\"permissions\":[\"reports.see\"]}", sam, ADMIN);
+    int64_t vid = lyn_obj_get_int(lyn_obj_get(r.json, "role"), "id", 0);
+    CHECK(r.status == 200 && vid > 0, "a role of what Sam holds: 200");
+    done(&r);
+    CHECK(status_of(app, "POST", "/_lyn/admin/api/rbac/roles", "{\"name\":\"Gods\",\"permissions\":[\"*\"]}", sam, ADMIN) == 403, "a role of everything: 403");
+    char body[200];
+    snprintf(body, sizeof(body), "{\"name\":\"Mine\",\"roleIds\":[%lld]}", (long long)vid);
+    CHECK(status_of(app, "POST", "/_lyn/admin/api/rbac/groups", body, sam, ADMIN) == 200, "a group of a role Sam may hand out");
+    LynVal *gods = json_of("{\"name\":\"Gods\",\"slug\":\"gods\",\"permissions\":[\"secret.thing\"]}");
+    char err[200];
+    LynVal *g = lyn_rbac_save_role(app->db, gods, err, sizeof(err));
+    int64_t gid = lyn_obj_get_int(g, "id", 0);
+    lyn_free(g); lyn_free(gods);
+    snprintf(body, sizeof(body), "{\"name\":\"Theirs\",\"roleIds\":[%lld]}", (long long)gid);
+    CHECK(status_of(app, "POST", "/_lyn/admin/api/rbac/groups", body, sam, ADMIN) == 403, "a group of a role with more: 403");
+    snprintf(body, sizeof(body), "/_lyn/admin/api/rbac/roles?id=%lld", (long long)gid);
+    CHECK(status_of(app, "DELETE", body, NULL, sam, ADMIN) == 403, "deleting a role with more: 403");
+    snprintf(body, sizeof(body), "{\"id\":%lld,\"name\":\"Gods\",\"permissions\":[]}", (long long)gid);
+    CHECK(status_of(app, "POST", "/_lyn/admin/api/rbac/roles", body, sam, ADMIN) == 403, "emptying a role with more: 403");
+    /* Mia, signed in to the app (not the console), may not even look */
+    R mia = go(app, "POST", "/_lyn/studio/api/impersonation/start", "{\"id\":3}", NULL, STUDIO);
+    r = go(app, "GET", "/_lyn/admin/api/schema", NULL, mia.cookie, ADMIN);
+    CHECK(r.status == 403, "an app account without the ability: 403");
+    done(&r);
+    r = go(app, "GET", "/_lyn/admin", NULL, mia.cookie, NULL);
+    CHECK(r.status == 403 && strstr(r.body, "admin.access"), "and the page says why");
+    done(&r);
+    done(&mia);
+    /* a guest: sign in */
+    CHECK(status_of(app, "GET", "/_lyn/admin/api/schema", NULL, NULL, ADMIN) == 401, "a guest: 401");
+    /* the console's own account is the administrator */
+    setenv("LYN_ADMIN_PASSWORD", "correct horse 1", 1);
+    r = go(app, "POST", "/_lyn/admin/api/login", "{\"email\":\"admin\",\"password\":\"correct horse 1\"}", NULL, ADMIN_IP("127.0.7.2"));
+    char *boss = lyn_strdup(r.cookie ? r.cookie : "");
+    done(&r);
+    r = go(app, "GET", "/_lyn/admin/api/schema", NULL, boss, ADMIN);
+    CHECK(r.status == 200 && item_of(r.json, "admin_rpc:ADMIN-POKE"), "LYN_ADMIN_PASSWORD's account gets in");
+    done(&r);
+    CHECK(status_of(app, "POST", "/_lyn/admin/api/rbac/permissions", "{\"key\":\"secret.thing\"}", boss, ADMIN) == 200, "and may hand out anything");
+    unsetenv("LYN_ADMIN_PASSWORD");
+    setenv("LYN_ADMIN_TOKEN", "t0ken-t0ken-t0ken-t0ken-t0ken-t0ken!", 1);
+    CHECK(status_of(app, "POST", "/_lyn/admin/api/rbac/permissions", "{\"key\":\"other.thing\"}", NULL, HDR("X-Lyn-Admin", "1", "X-Lyn-Admin-Token", "t0ken-t0ken-t0ken-t0ken-t0ken-t0ken!")) == 200,
+          "the token may hand out anything");
+    unsetenv("LYN_ADMIN_TOKEN");
+    /* Sam without admin.rbac: no Access Control */
+    lyn_perms_revoke_role_perm(app->perms, "staff", "admin.rbac");
+    r = go(app, "GET", "/_lyn/admin/api/rbac", NULL, sam, ADMIN);
+    CHECK(r.status == 403 && strstr(err_of(&r), "Access Control is for administrators"), "without admin.rbac: 403: %s", r.body);
+    done(&r);
+    free(sam);
+    free(boss);
+    lyn_obj_del(cfg, "ability");
+    lyn_obj_del(cfg, "title");
+}
+
+static void test_admin_production(LynApp *app) {
+    printf("[20] Admin and Studio in production\n");
+    app->env.is_prod = true;
+    R r = go(app, "GET", "/_lyn/admin/login", NULL, NULL, NULL);
+    CHECK(r.status == 200 && strstr(r.body, "\"studioUrl\":null") && strstr(r.body, "\"devAccounts\":[]"), "the sign-in page: no Studio link, no quick sign-in");
+    done(&r);
+    CHECK(status_of(app, "POST", "/_lyn/admin/api/dev-login", "{\"id\":1}", NULL, ADMIN) == 403, "dev-login: 403");
+    CHECK(status_of(app, "GET", "/_lyn/admin/api/schema", NULL, NULL, ADMIN) == 401, "a guest: 401");
+    CHECK(status_of(app, "GET", "/_lyn/admin/login", NULL, NULL, HDR("Host", "shop.example.com")) == 403, "the users table alone: only local names, unless LYN_ADMIN_HOSTS");
+    setenv("LYN_ADMIN_HOSTS", "shop.example.com", 1);
+    CHECK(status_of(app, "GET", "/_lyn/admin/login", NULL, NULL, HDR("Host", "shop.example.com", "_ip", "203.0.113.9")) == 200, "with LYN_ADMIN_HOSTS: from anywhere");
+    r = go(app, "POST", "/_lyn/admin/api/login", "{\"email\":\"ann@example.com\",\"password\":\"ann-password-1\"}", NULL,
+           HDR("X-Lyn-Admin", "1", "Host", "shop.example.com", "_ip", "203.0.113.9"));
+    CHECK(r.status == 200, "an administrator signs in: %s", r.body);
+    char *cookie = lyn_strdup(r.cookie ? r.cookie : "");
+    done(&r);
+    r = go(app, "GET", "/_lyn/admin/api/schema", NULL, cookie, HDR("X-Lyn-Admin", "1", "Host", "shop.example.com", "_ip", "203.0.113.9"));
+    CHECK(r.status == 200 && strcmp(lyn_obj_get_str(r.json, "mode", ""), "guarded") == 0 && lyn_obj_get(r.json, "studioUrl")->type == LYN_NULL, "mode guarded, no Studio");
+    done(&r);
+    CHECK(status_of(app, "POST", "/_lyn/admin/api/invoke", "{\"id\":\"admin_rpc:ADMIN-POKE\"}", cookie,
+                    HDR("X-Lyn-Admin", "1", "Host", "shop.example.com", "Origin", "https://evil.example")) == 403, "another site's call: 403");
+    unsetenv("LYN_ADMIN_HOSTS");
+    free(cookie);
+    /* production without any setting: the console is off */
+    lyn_db_exec_script(app->db, "ALTER TABLE users RENAME TO users_away;");
+    r = go(app, "GET", "/_lyn/admin", NULL, NULL, NULL);
+    CHECK(r.status == 403 && strcmp(err_of(&r), "Forbidden") == 0, "nothing set: 403");
+    done(&r);
+    r = go(app, "POST", "/_lyn/admin/api/login", "{\"email\":\"a\",\"password\":\"b\"}", NULL, ADMIN_IP("127.0.8.1"));
+    CHECK(r.status == 400 && strstr(err_of(&r), "No authentication backend"), "login: no backend: 400");
+    done(&r);
+    app->env.is_prod = false;
+    /* development without a users table: this computer, no sign-in */
+    r = go(app, "GET", "/_lyn/admin/api/schema", NULL, NULL, ADMIN);
+    CHECK(r.status == 200 && strcmp(lyn_obj_get_str(r.json, "mode", ""), "dev-loopback") == 0 && !lyn_obj_get_bool(r.json, "loggedIn", true) &&
+          !lyn_obj_get_bool(r.json, "loginAvailable", true), "development, no users table: open on this computer");
+    done(&r);
+    CHECK(status_of(app, "GET", "/_lyn/admin", NULL, NULL, NULL) == 200, "the console's page");
+    lyn_db_exec_script(app->db, "ALTER TABLE users_away RENAME TO users;");
+    /* lyn.json without a name, or an unknown auth table */
+    LynVal *name = lyn_clone(lyn_obj_get(app->config, "name"));
+    lyn_obj_del(app->config, "name");
+    r = go(app, "GET", "/_lyn/admin/login", NULL, NULL, NULL);
+    CHECK(strstr(r.body, "<title>Lyn Admin") || strstr(r.body, "Lyn Admin"), "no name: Lyn Admin");
+    done(&r);
+    lyn_obj_set(app->config, "name", name);
+    LynVal *auth = lyn_obj_get(app->config, "auth");
+    lyn_obj_set_str(auth, "table", "bad name;");
+    r = go(app, "GET", "/_lyn/admin/api/schema", NULL, NULL, ADMIN);
+    CHECK(r.status == 200 && !lyn_obj_get_bool(r.json, "loginAvailable", true), "an auth table that isn't a name: as none");
+    done(&r);
+    lyn_obj_set_str(auth, "table", "users");
+    lyn_obj_set_str(auth, "id", "id; DROP");
+    r = dev_login(app, "1");
+    CHECK(r.status == 200, "an auth id column that isn't a name: id");
+    done(&r);
+    lyn_obj_del(auth, "id");
+}
+
+/* A port that is taken, and a "port" in lyn.json that isn't one: lyncb serve says so and stops */
+static void test_ports(void) {
+    printf("[21] ports\n");
+    char err[300] = "";
+    int port = 0;
+    int fd = lyn_server_listen("127.0.0.1", 0, &port, err, sizeof(err));
+    CHECK(fd >= 0 && port > 0, "a free port: %d", port);
+    int fd2 = lyn_server_listen("127.0.0.1", port, NULL, err, sizeof(err));
+    CHECK(fd2 < 0 && strstr(err, "cannot listen on 127.0.0.1:") && strstr(err, "in use"), "the same port again: %s", err);
+    CHECK(lyn_server_listen("127.0.0.1", 70000, NULL, err, sizeof(err)) < 0 && strstr(err, "is not a port"), "port 70000: %s", err);
+    CHECK(lyn_server_listen("example.com", 0, NULL, err, sizeof(err)) < 0 && strstr(err, "IPv4"), "a host name for --host: %s", err);
+    if (!exists("bin/lyncb")) { printf("  (bin/lyncb isn't built: lyncb serve not tested)\n"); if (fd >= 0) close(fd); return; }
+    lyn_mkdir_p(TMP "/serve");
+    put(TMP "/serve/.env", "APP_KEY=0123456789abcdef0123456789abcdef0123456789abcdef\n");
+    char cmd[600];
+    snprintf(cmd, sizeof(cmd), "bin/lyncb serve " TMP "/serve --port %d > " TMP "/serve.out 2>&1", port);
+    CHECK(system(cmd) != 0, "lyncb serve on a port that is taken fails");
+    char *out = slurp(TMP "/serve.out");
+    CHECK(out && strstr(out, "in use"), "and says why: %s", out ? out : "");
+    free(out);
+    if (fd >= 0) close(fd);
+    static const char *const BAD[] = {"{\"port\": \"x\"}", "{\"port\": 80.5}", "{\"port\": [8080]}", "{\"port\": 70000}", "{\"port\": -1}", NULL};
+    for (int i = 0; BAD[i]; i++) {
+        put(TMP "/serve/lyn.json", BAD[i]);
+        CHECK(system("bin/lyncb serve " TMP "/serve > " TMP "/serve.out 2>&1") != 0, "lyn.json %s: lyncb serve stops", BAD[i]);
+        out = slurp(TMP "/serve.out");
+        CHECK(out && strstr(out, "\"port\" in lyn.json is not a port"), "and says so: %s", out ? out : "");
+        free(out);
+    }
+    CHECK(system("bin/lyncb serve " TMP "/serve --port abc > " TMP "/serve.out 2>&1") != 0, "--port abc stops");
+    rm_rf(TMP "/serve");
+}
+
+/* =========================================================================
+ * main
+ * ========================================================================= */
+
+int main(void) {
+    cob_init(0, NULL);
+    setvbuf(stdout, NULL, _IONBF, 0);
+    unsetenv("LYN_ADMIN_PASSWORD");
+    unsetenv("LYN_ADMIN_PASSWORD_HASH");
+    unsetenv("LYN_ADMIN_TOKEN");
+    unsetenv("LYN_ADMIN_HOSTS");
+    unsetenv("LYN_STUDIO_HOSTS");
+    unsetenv("LYN_ENV");
+    unsetenv("APP_ENV");
+    lyn_mkdir_p(TMP);
+    lyn_mkdir_p(TMP "/scripts");
+    printf("Studio, Admin and the project (build/lyn_devtools_test)\n");
+    test_paths();
+    test_scaffold();
+    test_broken_config();
+    test_ports();
+    LynApp *app = load_fixture(TMP "/app");
+    test_shared_pages(app);
+    test_studio_guards(app);
+    test_studio_overview(app);
+    test_studio_auth(app);
+    test_studio_db(app);
+    test_studio_migrations(app);
+    test_studio_queue(app);
+    test_studio_ui(app);
+    test_studio_remote(app);
+    test_admin_guards(app);
+    test_admin_signin(app);
+    test_admin_env_and_token(app);
+    R r = dev_login(app, "1");
+    char *cookie = lyn_strdup(r.cookie ? r.cookie : "");
+    done(&r);
+    test_admin_schema(app, cookie);
+    test_admin_invoke(app, cookie);
+    test_admin_rbac(app, cookie);
+    free(cookie);
+    test_admin_ability(app);
+    test_admin_production(app);
+    lyn_app_free(app);
+    printf("Studio, Admin and the project: %d passed, %d failed\n", g_pass, g_fail);
+    return g_fail ? 1 : 0;
+}
