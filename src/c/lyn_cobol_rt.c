@@ -50,12 +50,26 @@ int lyn_cobrt_invoke(void *fn_ptr) {
  * COBOL Fixed-Width String & DISPLAY Numeric Helpers
  * ========================================================================= */
 
+/* Without the bytes at the end that are only the beginning of a character: MOVE cut it off */
+static int32_t whole_chars(const char *buf, int32_t len) {
+    int32_t at = len, back = 0;
+    while (at > 0 && back < 3 && ((unsigned char)buf[at - 1] & 0xC0) == 0x80) { at--; back++; }
+    if (at == 0) return len;
+    unsigned char lead = (unsigned char)buf[at - 1];
+    int32_t need = lead >= 0xF0 && lead < 0xF8 ? 4 : lead >= 0xE0 ? 3 : lead >= 0xC0 ? 2 : 1;
+    return lead < 0xF8 && need > back + 1 ? at - 1 : len;
+}
+
+/* The text of a field: without the spaces that fill it up */
 static char *cob_str_dup(const char *buf, int32_t len) {
     if (!buf || len <= 0) return lyn_strdup("");
-    int32_t end = len;
+    int32_t end = whole_chars(buf, len);
     while (end > 0 && (buf[end - 1] == ' ' || buf[end - 1] == '\0')) end--;
     return lyn_strndup(buf, (size_t)end);
 }
+
+/* A whole number for a BINARY-LONG; 0 for one that doesn't fit in it, which would otherwise be another row's id */
+static int32_t cob_int(int64_t v) { return v >= INT32_MIN && v <= INT32_MAX ? (int32_t)v : 0; }
 
 static void cob_str_write(char *dst, int32_t cap, const char *src) {
     if (!dst || cap <= 0) return;
@@ -110,7 +124,7 @@ int LYN__PROP__INT(const char *k, int32_t klen, int32_t *out) {
     memset(tmp, ' ', sizeof(tmp));
     LYN__PROP__GET(k, klen, tmp, 64);
     char *s = cob_str_dup(tmp, 64);
-    if (s[0]) *out = (int32_t)strtol(s, NULL, 10);
+    if (s[0]) *out = cob_int(strtoll(s, NULL, 10));
     free(s);
     return 0;
 }
@@ -136,7 +150,7 @@ int LYN__QUERY__INT(const char *k, int32_t klen, int32_t *out) {
         LynVal *q = lyn_obj_get(ctx->rc->req, "query");
         if (q && lyn_obj_has(q, key)) {
             const char *v = lyn_obj_get_str(q, key, "");
-            if (v[0]) *out = (int32_t)strtol(v, NULL, 10);
+            if (v[0]) *out = cob_int(strtoll(v, NULL, 10));
         }
     }
     free(key);
@@ -172,7 +186,7 @@ int LYN__PARAM__INT(const char *k, int32_t klen, int32_t *out) {
     char tmp[64]; memset(tmp, ' ', sizeof(tmp));
     LYN__PARAM__GET(k, klen, tmp, 64);
     char *s = cob_str_dup(tmp, 64);
-    if (s[0]) *out = (int32_t)strtol(s, NULL, 10);
+    if (s[0]) *out = cob_int(strtoll(s, NULL, 10));
     free(s);
     return 0;
 }
@@ -212,7 +226,13 @@ int LYN__RPC__ARG__INT(int32_t idx, int32_t *out) {
     LynCobolExecCtx *ctx = tls_cob_ctx;
     int i = idx - 1;
     if (ctx && ctx->rpc_args && i >= 0 && (size_t)i < lyn_arr_len(ctx->rpc_args)) {
-        *out = (int32_t)lyn_to_int(lyn_arr_get(ctx->rpc_args, (size_t)i));
+        int64_t v = lyn_to_int(lyn_arr_get(ctx->rpc_args, (size_t)i));
+        *out = cob_int(v);
+        if (v != *out && !ctx->has_error) { /* the call fails: 0 isn't what it was called with */
+            ctx->has_error = true;
+            ctx->error_status = 422;
+            snprintf(ctx->error_msg, sizeof(ctx->error_msg), "The number %lld is too large", (long long)v);
+        }
     }
     return 0;
 }
@@ -584,7 +604,15 @@ int LYN__QUEUE__PUSH(const char *typ, int32_t tlen, const char *pjson, int32_t p
     *out_id = -1;
     if (!ctx || !ctx->rc || !ctx->rc->app) return 0;
     char *t = cob_str_dup(typ, tlen), *pj = cob_str_dup(pjson, plen);
-    LynVal *pl = lyn_json_parse(pj, NULL, 0);
+    LynVal *pl = *pj ? lyn_json_parse(pj, NULL, 0) : NULL;
+    if (*pj && !pl) {
+        if (*pj == '{' || *pj == '[') { /* most likely cut off: the job would run without what it is about */
+            fprintf(stderr, "[lyn] LYN-QUEUE-PUSH: the values for %s aren't whole JSON; the job isn't queued. Make the field longer.\n", t);
+            free(t); free(pj);
+            return 0;
+        }
+        pl = lyn_str(pj);
+    }
     char *uid = ctx->rc->user ? lyn_to_cstr_alloc(lyn_obj_get(ctx->rc->user, "id")) : lyn_strdup("");
     *out_id = lyn_queue_push(&ctx->rc->app->queue, t, pl, 5, 0, "", uid, 3);
     free(uid); lyn_free(pl); free(t); free(pj);
@@ -865,6 +893,8 @@ int LYN__LIVE__EMIT(const char *ch, int32_t clen, const char *pj, int32_t plen) 
     if (!ctx || !ctx->rc || !ctx->rc->app) return 0;
     char *c = cob_str_dup(ch, clen);
     LynVal *p = json_value(pj, plen);
+    const char *text = p->type == LYN_STR ? p->u.s.ptr : "";
+    if (*text == '{' || *text == '[') fprintf(stderr, "[lyn] LYN-LIVE-EMIT: what goes to %s isn't whole JSON; it is sent as text. Make the field longer.\n", c);
     lyn_live_emit(&ctx->rc->app->live, c, p);
     lyn_free(p);
     free(c);

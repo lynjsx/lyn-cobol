@@ -2522,8 +2522,9 @@ static void test_admin_invoke(LynApp *app, const char *cookie) {
     /* odd values: what fits the declared type runs (a NUL ends a COBOL string), the rest is 422 for that field */
     struct { const char *args; int status; const char *result_or_field; } ODD[] = {
         {"{\"name\":\"a\\u0000b\",\"age\":1}", 200, "a"},
-        {"{\"name\":\"x\",\"age\":9007199254740993}", 200, "x"},
-        {"{\"name\":\"x\",\"age\":\"9007199254740993\"}", 200, "x"},
+        {"{\"name\":\"x\",\"age\":2147483647}", 200, "x"},
+        {"{\"name\":\"x\",\"age\":2147483648}", 422, NULL}, /* more than a BINARY-LONG holds: refused, not another number */
+        {"{\"name\":\"x\",\"age\":\"9007199254740993\"}", 422, NULL},
         {"{\"name\":5,\"age\":1}", 200, "5"},
         {"{\"age\":1}", 200, ""},
         {"{\"name\":\"x\"}", 200, "x"},
@@ -2539,7 +2540,8 @@ static void test_admin_invoke(LynApp *app, const char *cookie) {
         snprintf(body, sizeof(body), "{\"id\":\"admin_rpc:ADMIN-GREET\",\"args\":%s}", ODD[i].args);
         r = go(app, "POST", "/_lyn/admin/api/invoke", body, cookie, ADMIN);
         bool ok = r.status == ODD[i].status &&
-                  (r.status == 200 ? strcmp(lyn_obj_get_str(r.json, "result", "?"), ODD[i].result_or_field) == 0
+                  (!ODD[i].result_or_field ? strstr(err_of(&r), "is too large") != NULL
+                   : r.status == 200 ? strcmp(lyn_obj_get_str(r.json, "result", "?"), ODD[i].result_or_field) == 0
                                    : lyn_arr_len(lyn_obj_get(lyn_obj_get(r.json, "errors"), ODD[i].result_or_field)) == 1);
         CHECK(ok, "args %s: %d (%s)", ODD[i].args, ODD[i].status, r.body);
         done(&r);
@@ -4390,6 +4392,169 @@ static void test_crud_layout(void) {
     rm_rf(TMP "/crudapp");
 }
 
+/* ui/crud: names that mean something to COBOL, SQL or the page, columns with secrets, and what is there already */
+static void test_crud_names(void) {
+    printf("[30] ui/crud: odd names, secret columns, and names that are taken\n");
+    rm_rf(TMP "/crudapp");
+    put(TMP "/crudapp/lyn.json", "{\"name\": \"Crud\", \"database\": \"crud.sqlite\"}");
+    put(TMP "/crudapp/.env", "APP_KEY=0123456789abcdef0123456789abcdef0123456789abcdef\n");
+    put(TMP "/crudapp/ui/pages/Index.lyncb", HELLO_SRC);
+    put(TMP "/crudapp/ui/pages/Shop.lyncb", "*> @Route(\"/teas\")\n"
+        "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. Shop.\n       PROCEDURE DIVISION.\n           RETURN ( <main>shop</main> ).\n       END PROGRAM Shop.\n");
+    put(TMP "/crudapp/ui/Server.lyncb", PROG("JARS-CREATE", "*> @Public\n", NOFIELDS, TEXTOUT("mine")));
+    LynVal *errs = NULL;
+    LynApp *a = lyn_app_load(TMP "/crudapp", &errs);
+    char *said = errs ? lyn_json_stringify(errs) : NULL;
+    CHECK(a != NULL, "the app loads: %s", said ? said : "");
+    free(said);
+    lyn_free(errs);
+    if (!a) return;
+    lyn_db_exec_script(a->db,
+        "CREATE TABLE sums (id INTEGER PRIMARY KEY, total REAL, page INTEGER, last TEXT, [order] TEXT, [group] TEXT, rows TEXT, error TEXT, args TEXT, \"offset\" TEXT, total_field TEXT, tail_ TEXT, value TEXT, id_ TEXT);"
+        "CREATE TABLE members (id INTEGER PRIMARY KEY, name TEXT, api_token TEXT, password_hash TEXT, pin_hash TEXT);"
+        "INSERT INTO members VALUES (5000000001, 'Ann', 'tok-S3cr/et@1', 'h', 'p'), (705032705, 'Bo', 't2', 'h', 'p');"
+        "CREATE TABLE lyn_mine (id INTEGER PRIMARY KEY, a TEXT); CREATE TABLE [select] (id INTEGER PRIMARY KEY, a TEXT); CREATE TABLE _under (id INTEGER PRIMARY KEY, a TEXT);");
+    static const struct { const char *body; int status; const char *said; } T[] = {
+        {"{\"model\":\"sums\"}", 200, "Sums"},
+        {"{\"model\":\"MEMBERS\"}", 200, "\"table\":\"members\""},
+        {"{\"model\":\"members\",\"fields\":\"name, api_token\",\"force\":true}", 422, "has no column api_token to edit"},
+        {"{\"model\":\"members\",\"fields\":\"nope\",\"force\":true}", 422, "has no column nope to edit"},
+        {"{\"model\":\"lyn_mine\"}", 422, "belong to Lyn"},
+        {"{\"model\":\"lyn_roles\"}", 422, "belong to Lyn"},
+        {"{\"model\":\"select\"}", 422, "word of SQL"},
+        {"{\"model\":\"_under\"}", 422, "no COBOL program can have its name"},
+        {"{\"model\":\"Cup\",\"fields\":\"a, b, A\"}", 422, "is here twice"},
+        {"{\"model\":\"Cup\",\"fields\":\"a1,a2,a3,a4,a5,a6,a7,a8,a9,a10,a11,a12,a13,a14,a15,a16,a17,a18,a19,a20,a21,a22,a23,a24,a25,a26,a27,a28,a29,a30,a31,a32,a33\"}", 422, "At most 32 fields"},
+        {"{\"model\":\"Tea\",\"fields\":\"name\"}", 409, "ui/pages/Shop.lyncb already answers at /teas"},
+        {"{\"model\":\"Jar\",\"fields\":\"name\"}", 409, "ui/Server.lyncb already has a program JARS-CREATE"},
+        {"{\"model\":\"Cup\",\"fields\":\"order, created_at, a_very_long_column_name_that_nobody_would_ever_give_a_column\"}", 200, "pending"},
+        {"{\"model\":\"Cup\",\"fields\":\"name\",\"force\":true}", 409, "hasn't run yet"},
+    };
+    for (size_t i = 0; i < sizeof(T) / sizeof(T[0]); i++) {
+        R r = go(a, "POST", "/_lyn/studio/api/ui/crud", T[i].body, NULL, STUDIO);
+        CHECK(r.status == T[i].status && strstr(r.body, T[i].said), "ui/crud %.90s: %d, %s: %d %s", T[i].body, T[i].status, T[i].said, r.status, r.body);
+        done(&r);
+    }
+    char *page = slurp(TMP "/crudapp/ui/pages/Members.lyncb");
+    CHECK(page && strstr(page, "SELECT id, name FROM members") && !strstr(page, "token") && !strstr(page, "pin_hash"), "the page neither shows nor reads the secret columns: %.900s", page ? page : "");
+    free(page);
+    lyn_app_free(a);
+    errs = NULL;
+    a = lyn_app_load(TMP "/crudapp", &errs);
+    char *why = errs ? lyn_json_stringify(errs) : NULL;
+    CHECK(a != NULL, "the app builds with these pages: %.2000s", why ? why : "");
+    free(why);
+    lyn_free(errs);
+    if (!a) return;
+    CHECK(status_of(a, "POST", "/_lyn/studio/api/migrations/run", "{}", NULL, STUDIO) == 200, "the migration runs");
+    R r = call_fn(a, "SUMS-CREATE", "[\"12.5\",\"3\",\"zz\",\"first\",\"g\",\"r\",\"e\",\"a\",\"o\",\"tf\",\"t\",\"v\",\"i\"]");
+    CHECK(r.status == 200, "a row with fields called total, page, order ...: %s", r.body);
+    done(&r);
+    LynVal *row = lyn_db_query_one(a->db, "SELECT total, page, [order], \"offset\", total_field, tail_, id_ FROM sums", NULL);
+    CHECK(lyn_obj_get_double(row, "total", 0) == 12.5 && lyn_obj_get_int(row, "page", 0) == 3 && strcmp(lyn_obj_get_str(row, "order", ""), "first") == 0 &&
+          strcmp(lyn_obj_get_str(row, "total_field", ""), "tf") == 0 && strcmp(lyn_obj_get_str(row, "id_", ""), "i") == 0, "each value in its own column");
+    lyn_free(row);
+    r = go(a, "GET", "/sums?page=1", NULL, NULL, NULL);
+    CHECK(r.status == 200 && strstr(r.body, "12.5"), "and its page counts and shows them: %s", strstr(r.body, "<section") ? strstr(r.body, "<section") : r.body);
+    done(&r);
+    r = go(a, "GET", "/members", NULL, NULL, NULL);
+    CHECK(r.status == 200 && strstr(r.body, "Ann") && !strstr(r.body, "S3cr"), "nor does the page's source have them");
+    done(&r);
+    /* an id of more than 32 bits is that row, not the one its lower half names */
+    r = call_fn(a, "MEMBERS-DELETE", "[5000000001]");
+    row = lyn_db_query_one(a->db, "SELECT group_concat(name) AS names FROM members", NULL);
+    CHECK(r.status == 200 && strcmp(lyn_obj_get_str(row, "names", ""), "Bo") == 0, "deleting 5000000001 leaves 705032705: %s", lyn_obj_get_str(row, "names", ""));
+    lyn_free(row);
+    done(&r);
+    r = call_fn(a, "CUPS-CREATE", "[\"o\",\"2026-01-02\",\"long\"]");
+    CHECK(r.status == 200, "a table with created_at of its own: %s", r.body);
+    done(&r);
+    lyn_app_free(a);
+    rm_rf(TMP "/crudapp");
+}
+
+/* COBOL's fields have a length: spaces fill them up, MOVE cuts what is longer (in the middle of a character too), and
+ * numbers have signs and decimals. None of that reaches a mail, an event or a job */
+static void test_fixed_length(void) {
+    printf("[32] Fields of a fixed length in mails, events and jobs\n");
+    rm_rf(TMP "/fields");
+    put(TMP "/fields/lyn.json", "{\"name\": \"Fields\", \"database\": \"f.sqlite\"}");
+    put(TMP "/fields/.env", "APP_KEY=0123456789abcdef0123456789abcdef0123456789abcdef\nMAIL_DRIVER=log\nQUEUE_DRIVER=database\n");
+    put(TMP "/fields/ui/pages/Index.lyncb", PROG("Index", "", "       01 WS-R               PIC X(80)   VALUE SPACES IS STATE.\n",
+        "           RETURN ( <main><p>{WS-R}</p><button onClick={CALL \"SEND-ALL\" GIVING WS-R}>send</button></main> ).\n"));
+    put(TMP "/fields/ui/Server.lyncb",
+        PROG("SEND-ALL", "*> @Public\n",
+             "       01 WS-TO              PIC X(40)   VALUE \"ann@example.com\".\n"
+             "       01 WS-LONG            PIC X(40)   VALUE \"Caf\xC3\xA9 menu\".\n"
+             "       01 WS-SUBJECT         PIC X(4)    VALUE SPACES.\n" /* "Caf" and half of the e with its accent */
+             "       01 WS-EMPTY           PIC X(12)   VALUE LOW-VALUES.\n"
+             "       01 WS-AMOUNT          PIC S9(5)V99 COMP-3 VALUE -1234.50.\n"
+             "       01 WS-SHOWN           PIC -(5)9.99.\n"
+             "       01 WS-BODY            PIC X(200)  VALUE SPACES.\n"
+             "       01 WS-JSON            PIC X(200)  VALUE SPACES.\n"
+             "       01 WS-SHORT           PIC X(12)   VALUE SPACES.\n"
+             "       01 WS-N               BINARY-DOUBLE VALUE -7.\n"
+             "       01 WS-ID              BINARY-DOUBLE VALUE 0.\n"
+             "       01 WS-OK              BINARY-LONG VALUE 0.\n",
+             "           MOVE WS-LONG TO WS-SUBJECT\n"
+             "           MOVE WS-AMOUNT TO WS-SHOWN\n"
+             "           STRING \"You owe \" WS-SHOWN DELIMITED BY SIZE INTO WS-BODY\n"
+             "           CALL \"LYN-MAIL-SEND\" USING WS-TO WS-SUBJECT WS-BODY WS-OK\n"
+             "           CALL \"LYN-MAIL-SEND\" USING WS-TO WS-EMPTY WS-LONG WS-OK\n"
+             "           CALL \"LYN-JSON-SET-TEXT\" USING WS-JSON \"amount\" WS-SHOWN\n"
+             "           CALL \"LYN-JSON-SET-INT\" USING WS-JSON \"n\" WS-N\n"
+             "           CALL \"LYN-JSON-SET-TEXT\" USING WS-JSON \"cut\" WS-SUBJECT\n"
+             "           CALL \"LYN-LIVE-EMIT\" USING \"prices\" WS-JSON\n"
+             "           CALL \"LYN-LIVE-EMIT\" USING \"cut\" WS-SUBJECT\n"
+             "           MOVE WS-JSON TO WS-SHORT\n"
+             "           CALL \"LYN-LIVE-EMIT\" USING \"half\" WS-SHORT\n"
+             "           CALL \"LYN-QUEUE-PUSH\" USING \"whole\" WS-JSON WS-ID\n"
+             "           CALL \"LYN-QUEUE-PUSH\" USING \"text\" WS-SUBJECT WS-ID\n"
+             "           CALL \"LYN-QUEUE-PUSH\" USING \"none\" WS-EMPTY WS-ID\n"
+             "           CALL \"LYN-QUEUE-PUSH\" USING \"half\" WS-SHORT WS-ID\n"
+             "           IF WS-ID = -1\n               CALL \"LYN-RPC-RETURN-TEXT\" USING \"half refused\"\n           END-IF\n           GOBACK.\n"));
+    LynVal *errs = NULL;
+    LynApp *a = lyn_app_load(TMP "/fields", &errs);
+    char *said = errs ? lyn_json_stringify(errs) : NULL;
+    CHECK(a != NULL, "the app loads: %.1500s", said ? said : "");
+    free(said);
+    lyn_free(errs);
+    if (!a) return;
+    lyn_activity_keep(a); /* as `lyncb serve` does */
+    CHECK(status_of(a, "GET", "/_lyn/studio/api/mail", NULL, NULL, STUDIO) == 200, "Studio is open: from now on mails are kept");
+    R r = call_fn(a, "SEND-ALL", "[]");
+    CHECK(r.status == 200 && strstr(r.body, "half refused"), "a job whose values were cut off isn't queued, and the number says so: %s", r.body);
+    done(&r);
+    r = go(a, "GET", "/_lyn/studio/api/mail", NULL, NULL, STUDIO);
+    const LynVal *ms = lyn_obj_get(r.json, "messages"), *second = lyn_arr_get(ms, 0), *first = lyn_arr_get(ms, 1);
+    CHECK(lyn_arr_len(ms) == 2 && strcmp(lyn_as_str(lyn_arr_get(lyn_obj_get(first, "to"), 0), ""), "ann@example.com") == 0 &&
+          strcmp(lyn_obj_get_str(first, "subject", "?"), "Caf") == 0 && strcmp(lyn_obj_get_str(second, "subject", "?"), "") == 0, "mail: no spaces, no half character, no NUL: %s", r.body);
+    char url[120];
+    char *mid = lyn_to_cstr_alloc(lyn_obj_get(first, "id"));
+    snprintf(url, sizeof(url), "/_lyn/studio/api/mail/message?id=%s", mid);
+    free(mid);
+    R m = go(a, "GET", url, NULL, NULL, STUDIO);
+    CHECK(m.status == 200 && strcmp(lyn_obj_get_str(m.json, "text", ""), "You owe  -1234.50") == 0, "a number with sign and decimals as COBOL shows it: %s", m.body);
+    done(&m);
+    done(&r);
+    r = go(a, "GET", "/_lyn/studio/api/live", NULL, NULL, STUDIO);
+    const LynVal *ev = lyn_obj_get(r.json, "events");
+    const char *price = lyn_obj_get_str(find_by(ev, "channel", "prices"), "payload", "");
+    LynVal *back = lyn_json_parse(price, NULL, 0);
+    CHECK(back && strcmp(lyn_obj_get_str(back, "cut", ""), "Caf") == 0 && lyn_obj_get_int(back, "n", 0) == -7 && strcmp(lyn_obj_get_str(back, "amount", ""), " -1234.50") == 0, "an event's values: %s", r.body);
+    lyn_free(back);
+    CHECK(strcmp(lyn_obj_get_str(find_by(ev, "channel", "cut"), "payload", ""), "\"Caf\"") == 0 || strcmp(lyn_obj_get_str(find_by(ev, "channel", "cut"), "payload", ""), "Caf") == 0, "an event of text: %s", r.body);
+    CHECK(find_by(ev, "channel", "half") != NULL, "JSON that was cut off goes as the text it is");
+    done(&r);
+    LynVal *jobs = lyn_db_query(a->db, "SELECT type, payload FROM lyn_jobs ORDER BY id", NULL);
+    char *js = lyn_json_stringify(jobs);
+    CHECK(lyn_arr_len(jobs) == 3 && strstr(js, "-1234.50") && strstr(js, "Caf") && !strstr(js, "\"half\"") && !strstr(js, "\\u0000") && !strstr(js, "\xEF\xBF\xBD"), "jobs: %s", js);
+    free(js);
+    lyn_free(jobs);
+    lyn_app_free(a);
+    rm_rf(TMP "/fields");
+}
+
 /* What the branch changed below Studio: typed arguments by name, the file cache's keys, the queue in memory, the LSP's app */
 static void test_beneath(void) {
     printf("[31] Below Studio and the console: arguments by name, the file cache, the queue in memory, the editor's app\n");
@@ -4660,6 +4825,8 @@ int main(int argc, char **argv) {
     test_profiler();
     test_wrong_keys();
     test_crud_layout();
+    test_crud_names();
+    test_fixed_length();
     test_lowercase_folders();
     test_beneath();
     test_project_odds();

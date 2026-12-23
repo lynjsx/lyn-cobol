@@ -334,6 +334,8 @@ bool lyn_db_end_request(LynDb *db) {
     return open;
 }
 
+bool lyn_db_is_keyword(const char *name) { return name && sqlite3_keyword_check(name, (int)strlen(name)) != 0; }
+
 /* A column that holds a secret: never in exports, Studio, the console or the signed-in user's data */
 bool lyn_db_is_secret_column(const char *name) {
     static const char *const PARTS[] = {"password","passwd","pass_hash","pin_hash","secret","token","api_key","private_key","otp","salt",NULL};

@@ -418,9 +418,15 @@ static int parse_fields(const char *spec, CrudField *out, int max, char *err, si
         if (colon) *colon = '\0';
         char *name = lyn_trim_alloc(t), *type = lyn_trim_alloc(colon ? colon + 1 : "string");
         for (char *p = type; *p; p++) *p = (char)tolower((unsigned char)*p);
-        bool ok = ident(name) && strcmp(name, "id") != 0;
-        if (*name && !ok && strcmp(name, "id") != 0) snprintf(err, cap, "\"%s\" isn't a column name", name);
-        if (ok && n < max) {
+        bool ok = false, again = false;
+        for (int i = 0; i < n; i++) again = again || lyn_strcasecmp(out[i].name, name) == 0;
+        if (*name && lyn_strcasecmp(name, "id") != 0) {
+            if (!ident(name)) snprintf(err, cap, "\"%.80s\" isn't a column name: letters, digits and _", name);
+            else if (again) snprintf(err, cap, "The field \"%s\" is here twice", name);
+            else if (n >= max) snprintf(err, cap, "At most %d fields", max);
+            else ok = true;
+        }
+        if (ok) {
             snprintf(out[n].name, sizeof(out[n].name), "%s", name);
             const char *ty = strcmp(type, "int") == 0 || strcmp(type, "integer") == 0 ? "int"
                            : strcmp(type, "float") == 0 || strcmp(type, "real") == 0 || strcmp(type, "decimal") == 0 ? "float"
@@ -522,12 +528,40 @@ static void upper_dash(const char *s, char *out, size_t cap) {
     out[w] = '\0';
 }
 
+/* A column as SQL has it: name, or [order] for a word of SQL */
+static const char *sql_name(const char *name, char *out, size_t cap) {
+    snprintf(out, cap, lyn_db_is_keyword(name) ? "[%s]" : "%s", name);
+    return out;
+}
+
+/* The data names of the fields: WS-<NAME>, and with -FIELD after it when the page has a field of its own by that name
+ * (WS-TOTAL), another column does, or it would end in a hyphen */
+static void data_names(const CrudField *f, int nf, char var[][90]) {
+    static const char *const OWN[] = {"WS-ROWS", "WS-TOTAL", "WS-PAGE", "WS-LAST", "WS-OFFSET", "WS-ARGS", "WS-ERROR", NULL};
+    for (int i = 0; i < nf; i++) {
+        char up[70];
+        upper_dash(f[i].name, up, sizeof(up));
+        snprintf(var[i], 90, "WS-%s", up);
+        size_t len = strlen(var[i]);
+        bool taken = var[i][len - 1] == '-';
+        for (int k = 0; OWN[k]; k++) taken = taken || strcmp(var[i], OWN[k]) == 0;
+        if (taken) snprintf(var[i] + len, 90 - len, "%s", var[i][len - 1] == '-' ? "FIELD" : "-FIELD");
+        if (strlen(var[i]) > 60) snprintf(var[i], 90, "WS-%.40s-%d", up, i + 1); /* COBOL's names have 63 characters at most */
+        for (int k = 0, nr = i + 1; k < i; k++)
+            if (strcmp(var[k], var[i]) == 0) { snprintf(var[i], 90, "WS-%.40s-%d", up, nr); nr += nf; k = -1; }
+    }
+}
+
 static char *crud_source(const char *comp, const char *table, const CrudField *f, int nf, bool virt, bool auth, const CrudId *id) {
-    char up[80], title[96];
+    char up[80], title[96], var[32][90], col[72];
     upper_dash(table, up, sizeof(up));
     studly(table, title, sizeof(title));
-    LynBuf b;
+    data_names(f, nf, var);
+    LynBuf b, cols; /* only what the page shows is read: a password or a token of the table stays where it is */
     lynbuf_init(&b);
+    lynbuf_init(&cols);
+    lynbuf_puts(&cols, "id");
+    for (int i = 0; i < nf; i++) lynbuf_appendf(&cols, ", %s", sql_name(f[i].name, col, sizeof(col)));
     lynbuf_appendf(&b,
         "*> @Namespace(\"App.Pages\")\n"
         "*> /%s: the rows of the table %s, a form that adds one and Delete on each row.\n"
@@ -544,18 +578,14 @@ static char *crud_source(const char *comp, const char *table, const CrudField *f
         "       01 WS-LAST            BINARY-LONG VALUE 1.\n"
         "       01 WS-OFFSET          BINARY-DOUBLE VALUE 0.\n"
         "       01 WS-ARGS            PIC X(128)   VALUE \"[]\".\n", comp);
-    for (int i = 0; i < nf; i++) {
-        char fu[80];
-        upper_dash(f[i].name, fu, sizeof(fu));
-        lynbuf_appendf(&b, "       01 WS-%-16s PIC X(256)   VALUE SPACES IS STATE.\n", fu);
-    }
+    for (int i = 0; i < nf; i++) lynbuf_appendf(&b, "       01 %-19s PIC X(256)   VALUE SPACES IS STATE.\n", var[i]);
     lynbuf_puts(&b, "       01 WS-ERROR           PIC X(256)   VALUE SPACES IS STATE.\n\n"
                     "       PROCEDURE DIVISION.\n"
                     "       RENDER-COMPONENT.\n");
     lynbuf_appendf(&b, "           CALL \"LYN-PAGE-TITLE\" USING \"%s\"\n", title);
     lynbuf_appendf(&b, "           CALL \"LYN-DB-SCALAR-INT\" USING \"SELECT COUNT(*) FROM %s\" \"[]\" WS-TOTAL\n", table);
     if (virt) {
-        lynbuf_appendf(&b, "           CALL \"LYN-DB-QUERY\" USING \"SELECT * FROM %s ORDER BY id DESC LIMIT 1000\" \"[]\" WS-ROWS\n", table);
+        lynbuf_appendf(&b, "           CALL \"LYN-DB-QUERY\" USING \"SELECT %s FROM %s ORDER BY id DESC LIMIT 1000\" \"[]\" WS-ROWS\n", cols.data, table);
     } else {
         lynbuf_appendf(&b,
             "           CALL \"LYN-QUERY-INT\" USING \"page\" WS-PAGE\n"
@@ -568,26 +598,21 @@ static char *crud_source(const char *comp, const char *table, const CrudField *f
             "           END-IF\n"
             "           COMPUTE WS-OFFSET = (WS-PAGE - 1) * 25\n"
             "           CALL \"LYN-JSON-ADD-INT\" USING WS-ARGS WS-OFFSET\n"
-            "           CALL \"LYN-DB-QUERY\" USING \"SELECT * FROM %s ORDER BY id DESC LIMIT 25 OFFSET ?\" WS-ARGS WS-ROWS\n", table);
+            "           CALL \"LYN-DB-QUERY\" USING \"SELECT %s FROM %s ORDER BY id DESC LIMIT 25 OFFSET ?\" WS-ARGS WS-ROWS\n", cols.data, table);
     }
     lynbuf_appendf(&b,
         "           RETURN (\n"
         "               <section class=\"crud\">\n"
         "                   <h1>%s <small>({WS-TOTAL})</small></h1>\n"
         "                   <form class=\"crud-form\" onSubmit={PREVENT-DEFAULT; CALL \"%s-CREATE\" USING", title, up);
-    for (int i = 0; i < nf; i++) {
-        char fu[80];
-        upper_dash(f[i].name, fu, sizeof(fu));
-        lynbuf_appendf(&b, " WS-%s", fu);
-    }
+    for (int i = 0; i < nf; i++) lynbuf_appendf(&b, " %s", var[i]);
     lynbuf_puts(&b, " ON EXCEPTION MOVE EVENT-ERROR TO WS-ERROR NOT ON EXCEPTION RELOAD END-CALL}>\n");
     for (int i = 0; i < nf; i++) {
-        char fu[80], label[96];
-        upper_dash(f[i].name, fu, sizeof(fu));
+        char label[96];
         studly(f[i].name, label, sizeof(label));
         const char *type = strcmp(f[i].type, "int") == 0 || strcmp(f[i].type, "float") == 0 ? "number" : "text";
-        lynbuf_appendf(&b, "                       <label>%s <input type=\"%s\"%s name=\"%s\" value={WS-%s} onInput={MOVE EVENT-VALUE TO WS-%s} /></label>\n",
-                       label, type, strcmp(f[i].type, "float") == 0 ? " step=\"any\"" : "", f[i].name, fu, fu);
+        lynbuf_appendf(&b, "                       <label>%s <input type=\"%s\"%s name=\"%s\" value={%s} onInput={MOVE EVENT-VALUE TO %s} /></label>\n",
+                       label, type, strcmp(f[i].type, "float") == 0 ? " step=\"any\"" : "", f[i].name, var[i], var[i]);
     }
     lynbuf_puts(&b, "                       <button type=\"submit\">Add</button>\n"
                     "                   </form>\n"
@@ -632,7 +657,8 @@ static char *crud_source(const char *comp, const char *table, const CrudField *f
         lynbuf_puts(&b, "           CALL \"LYN-JSON-ADD\" USING WS-VALUES WS-VALUE\n");
     }
     lynbuf_appendf(&b, "           CALL \"LYN-DB-EXEC\" USING \"INSERT INTO %s (%s", table, id->new_id[0] ? "id, " : "");
-    for (int i = 0; i < nf; i++) lynbuf_appendf(&b, "%s%s", i ? ", " : "", f[i].name);
+    for (int i = 0; i < nf; i++) lynbuf_appendf(&b, "%s%s", i ? ", " : "", sql_name(f[i].name, col, sizeof(col)));
+    lynbuf_free(&cols);
     lynbuf_puts(&b, ") VALUES (");
     if (id->new_id[0]) { lynbuf_appendf(&b, id->new_id, table); lynbuf_puts(&b, ", "); } /* the id: a new one */
     for (int i = 0; i < nf; i++) lynbuf_puts(&b, i ? ", ?" : "?");
@@ -641,114 +667,177 @@ static char *crud_source(const char *comp, const char *table, const CrudField *f
     /* delete */
     lynbuf_appendf(&b, "*> Deletes a row of %s by its id.\n", table);
     lynbuf_puts(&b, auth ? "*> @Auth\n" : "*> @Public\n");
-    if (id->text) {
-        lynbuf_appendf(&b, "*> @Params(id: string)\n       IDENTIFICATION DIVISION.\n       PROGRAM-ID. %s-DELETE.\n\n"
-                           "       DATA DIVISION.\n       WORKING-STORAGE SECTION.\n"
-                           "       01 WS-ID              PIC X(256)   VALUE SPACES.\n"
-                           "       01 WS-VALUES          PIC X(600)   VALUE \"[]\".\n\n"
-                           "       PROCEDURE DIVISION.\n"
-                           "           CALL \"LYN-RPC-ARG-STR\" USING 1 WS-ID\n"
-                           "           CALL \"LYN-JSON-ADD\" USING WS-VALUES WS-ID\n"
-                           "           CALL \"LYN-DB-EXEC\" USING \"DELETE FROM %s WHERE id = ?\" WS-VALUES\n"
-                           "           CALL \"LYN-RPC-RETURN-TEXT\" USING \"Deleted\"\n"
-                           "           GOBACK.\n       END PROGRAM %s-DELETE.\n", up, table, up);
-        return lynbuf_steal(&b);
-    }
-    lynbuf_appendf(&b, "*> @Params(id: int)\n       IDENTIFICATION DIVISION.\n       PROGRAM-ID. %s-DELETE.\n\n"
+    lynbuf_appendf(&b, "*> @Params(id: %s)\n       IDENTIFICATION DIVISION.\n       PROGRAM-ID. %s-DELETE.\n\n"
                        "       DATA DIVISION.\n       WORKING-STORAGE SECTION.\n"
-                       "       01 WS-ID              BINARY-LONG   VALUE 0.\n"
-                       "       01 WS-ROW-ID          BINARY-DOUBLE VALUE 0.\n"
-                       "       01 WS-VALUES          PIC X(64)    VALUE \"[]\".\n\n"
+                       "       01 WS-ID              PIC X(256)   VALUE SPACES.\n"
+                       "       01 WS-VALUES          PIC X(600)   VALUE \"[]\".\n\n"
                        "       PROCEDURE DIVISION.\n"
-                       "           CALL \"LYN-RPC-ARG-INT\" USING 1 WS-ID\n"
-                       "           MOVE WS-ID TO WS-ROW-ID\n"
-                       "           CALL \"LYN-JSON-ADD-INT\" USING WS-VALUES WS-ROW-ID\n"
+                       "           CALL \"LYN-RPC-ARG-STR\" USING 1 WS-ID\n"
+                       "           CALL \"LYN-JSON-ADD\" USING WS-VALUES WS-ID\n"
                        "           CALL \"LYN-DB-EXEC\" USING \"DELETE FROM %s WHERE id = ?\" WS-VALUES\n"
                        "           CALL \"LYN-RPC-RETURN-TEXT\" USING \"Deleted\"\n"
-                       "           GOBACK.\n       END PROGRAM %s-DELETE.\n", up, table, up);
+                       "           GOBACK.\n       END PROGRAM %s-DELETE.\n", id->text ? "string" : "int", up, table, up);
     return lynbuf_steal(&b);
 }
 
-static void api_crud(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
-    const LynVal *b = lyn_body(rc->req);
-    if (!TYPED(b, resp, EACH("model", "fields"), EACH("virtual", "auth", "force"))) return;
-    char *model = field(b, "model"), *spec = field(b, "fields"), err[512] = "";
+/* The columns a page of the table edits: not its id, passwords, tokens and other secrets, nor when a row was made */
+static int table_fields(LynDb *db, const char *table, CrudField *out, int max) {
+    LynVal *cols = lyn_db_table_info(db, table);
+    int n = 0;
+    for (size_t i = 0; i < lyn_arr_len(cols) && n < max; i++) {
+        const LynVal *c = lyn_arr_get(cols, i);
+        const char *name = lyn_obj_get_str(c, "name", ""), *t = lyn_obj_get_str(c, "type", "");
+        if (strcmp(name, "id") == 0 || !ident(name) || lyn_obj_get_int(c, "pk", 0) || lyn_db_is_secret_column(name) ||
+            strcmp(name, "created_at") == 0 || strcmp(name, "updated_at") == 0) continue;
+        snprintf(out[n].name, sizeof(out[n].name), "%s", name);
+        snprintf(out[n].type, sizeof(out[n].type), "%s", lyn_strncasecmp(t, "INT", 3) == 0 ? "int"
+                 : lyn_strncasecmp(t, "REAL", 4) == 0 || lyn_strncasecmp(t, "NUM", 3) == 0 || lyn_strncasecmp(t, "DEC", 3) == 0 ? "float" : "string");
+        n++;
+    }
+    lyn_free(cols);
+    return n;
+}
+
+/* The table that a model or table name means: the name itself, else what the model's table would be called, else the singular
+ * ("Person" with a table person). Its own spelling in out (SQLite's names have no case); false and the name of a new one */
+static bool find_table(LynApp *app, const char *model, char *out, size_t cap) {
+    char plural[80], single[80];
+    table_of(model, plural, sizeof(plural));
+    snake_of(model, single, sizeof(single));
+    const char *const NAMES[] = {model, plural, single, NULL};
+    LynVal *tables = app->db ? lyn_db_tables(app->db) : lyn_arr();
+    bool found = false;
+    for (int k = 0; NAMES[k] && !found; k++)
+        for (size_t i = 0; i < lyn_arr_len(tables) && !found; i++) {
+            const char *t = lyn_as_str(lyn_arr_get(tables, i), "");
+            found = lyn_strcasecmp(t, NAMES[k]) == 0;
+            if (found) snprintf(out, cap, "%s", t);
+        }
+    lyn_free(tables);
+    if (!found) snprintf(out, cap, "%s", plural);
+    return found;
+}
+
+/* The migration that makes the table and hasn't run yet; its name in out */
+static bool waiting_migration(LynApp *app, const char *table, char *out, size_t cap) {
+    if (!app->db) return false;
+    char tail[120];
+    snprintf(tail, sizeof(tail), "_create_%s", table);
+    LynVal *all = lyn_migrate_dir_status(app->db, app->paths->migrations);
+    bool found = false;
+    for (size_t i = 0; i < lyn_arr_len(all) && !found; i++) {
+        char name[256];
+        snprintf(name, sizeof(name), "%s", lyn_obj_get_str(lyn_arr_get(all, i), "migration", ""));
+        if (ends_with(name, ".sql")) name[strlen(name) - 4] = '\0';
+        found = ends_with(name, tail) && strcmp(lyn_obj_get_str(lyn_arr_get(all, i), "status", ""), "ran") != 0;
+        if (found) snprintf(out, cap, "%s", name);
+    }
+    lyn_free(all);
+    return found;
+}
+
+/* A migration that makes the table (Studio's Migrations tab and `lyncb migrate` run it) */
+static bool crud_migration(LynApp *app, const char *table, const CrudField *f, int nf) {
+    char path[PATH_MAX], stamp[32], col[72];
+    time_t now = time(NULL);
+    struct tm tmv;
+    gmtime_r(&now, &tmv);
+    strftime(stamp, sizeof(stamp), "%Y_%m_%d_%H%M%S", &tmv);
+    const char *dir = app->paths->migrations;
+    if ((size_t)snprintf(path, sizeof(path), "%s/%s_create_%s.sql", dir, stamp, table) >= sizeof(path)) return false;
+    LynBuf m;
+    lynbuf_init(&m);
+    bool dated = false;
+    lynbuf_appendf(&m, "CREATE TABLE %s (\n    id INTEGER PRIMARY KEY AUTOINCREMENT", table);
+    for (int i = 0; i < nf; i++) {
+        lynbuf_appendf(&m, ",\n    %s %s", sql_name(f[i].name, col, sizeof(col)), strcmp(f[i].type, "int") == 0 || strcmp(f[i].type, "bool") == 0 ? "INTEGER"
+                                                                                  : strcmp(f[i].type, "float") == 0 ? "REAL" : "TEXT");
+        dated = dated || lyn_strcasecmp(f[i].name, "created_at") == 0;
+    }
+    if (!dated) lynbuf_puts(&m, ",\n    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP");
+    lynbuf_appendf(&m, "\n);\n\n-- down\nDROP TABLE %s;\n", table);
+    bool ok = lyn_mkdir_p(dir) && lyn_write_file_atomic(path, m.data, m.len, 0644);
+    lynbuf_free(&m);
+    return ok;
+}
+
+/* Another file's program or component by this name: two of one name would stop the app from being compiled */
+static const char *other_file(const LynVal *all, const char *name, const char *path) {
+    for (size_t i = 0; all && all->type == LYN_OBJ && i < all->u.o.len; i++) {
+        const char *key = all->u.o.entries[i].key, *dot = strrchr(key, '.'), *file = lyn_obj_get_str(all->u.o.entries[i].val, "file", "");
+        if (lyn_strcasecmp(dot ? dot + 1 : key, name) == 0 && strcmp(file, path) != 0) return file;
+    }
+    return NULL;
+}
+
+static void crud(LynApp *app, const LynVal *b, const char *model, const char *spec, LynHttpResponse *resp) {
+    char err[600] = "";
     bool virt = flag_of(b, "virtual"), auth = flag_of(b, "auth"), force = flag_of(b, "force");
-    if (!*model) { free(model); free(spec); fail(app, resp, 400, "Model or table name is required"); return; }
-    if (!ident(model)) { free(model); free(spec); fail(app, resp, 422, "The model or table name takes letters, digits and _"); return; }
-    if (!app->paths->pages[0]) { free(model); free(spec); fail(app, resp, 422, "This project has no pages folder (lyn.json \"pages\": false)"); return; }
+    if (!*model) { fail(app, resp, 400, "Model or table name is required"); return; }
+    if (!ident(model)) { fail(app, resp, 422, "The model or table name takes letters, digits and _"); return; }
+    if (!app->paths->pages[0]) { fail(app, resp, 422, "This project has no pages folder (lyn.json \"pages\": false)"); return; }
     /* The table: the name as it is when there is one, else made from the model's name */
     char table[80];
-    bool exists = false;
-    LynVal *tables = app->db ? lyn_db_tables(app->db) : lyn_arr();
-    for (size_t i = 0; i < lyn_arr_len(tables) && !exists; i++) exists = strcmp(lyn_as_str(lyn_arr_get(tables, i), ""), model) == 0;
-    if (exists) snprintf(table, sizeof(table), "%s", model);
-    else {
-        table_of(model, table, sizeof(table));
-        for (size_t i = 0; i < lyn_arr_len(tables) && !exists; i++) exists = strcmp(lyn_as_str(lyn_arr_get(tables, i), ""), table) == 0;
-        char single[80];
-        snake_of(model, single, sizeof(single));
-        for (size_t i = 0; i < lyn_arr_len(tables) && !exists; i++) /* "Person" with a table person, not persons */
-            if (strcmp(lyn_as_str(lyn_arr_get(tables, i), ""), single) == 0) { exists = true; snprintf(table, sizeof(table), "%s", single); }
+    bool exists = find_table(app, model, table, sizeof(table));
+    if (lyn_strncasecmp(table, "lyn_", 4) == 0 || lyn_strncasecmp(table, "_lyn_", 5) == 0) { fail(app, resp, 422, "The tables whose names start with lyn_ belong to Lyn"); return; }
+    if (table[0] == '_' || table[strlen(table) - 1] == '_' || lyn_db_is_keyword(table)) { /* its name is part of a program's and of the SQL */
+        snprintf(err, sizeof(err), "A page can't be made for a table called %s: no COBOL program can have its name, or it is a word of SQL", table);
+        fail(app, resp, 422, err);
+        return;
     }
-    lyn_free(tables);
     CrudId id = {0};
-    if (exists && !crud_id_of(app->db, table, &id, err, sizeof(err))) { free(model); free(spec); fail(app, resp, 422, err); return; }
-    CrudField fields[32];
-    int nf = 0;
-    if (*spec) nf = parse_fields(spec, fields, 32, err, sizeof(err));
-    else if (exists) {
-        LynVal *cols = lyn_db_table_info(app->db, table);
-        for (size_t i = 0; i < lyn_arr_len(cols) && nf < 32; i++) {
-            const LynVal *c = lyn_arr_get(cols, i);
-            const char *n = lyn_obj_get_str(c, "name", ""), *t = lyn_obj_get_str(c, "type", "");
-            if (strcmp(n, "id") == 0 || !ident(n) || lyn_obj_get_int(c, "pk", 0) || strncmp(n, "password", 8) == 0 ||
-                strcmp(n, "created_at") == 0 || strcmp(n, "updated_at") == 0) continue;
-            snprintf(fields[nf].name, sizeof(fields[nf].name), "%s", n);
-            snprintf(fields[nf].type, sizeof(fields[nf].type), "%s", lyn_strncasecmp(t, "INT", 3) == 0 ? "int"
-                     : lyn_strncasecmp(t, "REAL", 4) == 0 || lyn_strncasecmp(t, "NUM", 3) == 0 || lyn_strncasecmp(t, "DEC", 3) == 0 ? "float" : "string");
-            nf++;
+    if (exists && !crud_id_of(app->db, table, &id, err, sizeof(err))) { fail(app, resp, 422, err); return; }
+    CrudField fields[32], given[32];
+    int nf = exists ? table_fields(app->db, table, fields, 32) : 0;
+    if (*spec) {
+        int ng = parse_fields(spec, given, 32, err, sizeof(err));
+        if (ng < 0) { fail(app, resp, 422, err); return; }
+        for (int i = 0; exists && i < ng; i++) {
+            bool there = false;
+            for (int k = 0; k < nf; k++) if (lyn_strcasecmp(fields[k].name, given[i].name) == 0) { there = true; snprintf(given[i].name, sizeof(given[i].name), "%s", fields[k].name); }
+            if (!there) { snprintf(err, sizeof(err), "The table %s has no column %s to edit", table, given[i].name); fail(app, resp, 422, err); return; }
         }
-        lyn_free(cols);
+        memcpy(fields, given, sizeof(fields));
+        nf = ng;
     }
-    free(spec);
-    if (nf < 0) { free(model); fail(app, resp, 422, err); return; }
-    if (nf == 0) { free(model); fail(app, resp, 422, exists ? "The table has no columns to edit" : "There is no such table: give its fields, e.g. name:string, price:float"); return; }
+    if (nf == 0) { fail(app, resp, 422, exists ? "The table has no columns to edit" : "There is no such table: give its fields, e.g. name:string, price:float"); return; }
+    char mig[PATH_MAX] = "", comp[96], path[PATH_MAX], up[80], route[100], prog[100];
+    if (!exists && waiting_migration(app, table, mig, sizeof(mig))) {
+        snprintf(err, sizeof(err), "The migration %.300s makes the table %s and hasn't run yet: run it in Database & Migrations first, or delete the file", mig, table);
+        fail(app, resp, 409, err);
+        return;
+    }
 
-    char comp[96], path[PATH_MAX], up[80];
     studly(table, comp, sizeof(comp));
     upper_dash(table, up, sizeof(up));
-    char *src = crud_source(comp, table, fields, nf, virt, auth, &id);
-    LynVal *names = components_of(src, "crud.lyncb", err, sizeof(err));
-    if (!names) { free(src); free(model); fail(app, resp, 500, err); return; }
-    lyn_free(names);
-    int status = 500;
-    if (!write_new(app->paths->pages, comp, src, force, path, sizeof(path), &status, err, sizeof(err))) {
-        free(src); free(model); fail(app, resp, status, err); return;
-    }
-    free(src);
-    /* No table yet: a migration makes it (Studio's Migrations tab runs it) */
-    if (!exists) {
-        char mig[PATH_MAX], stamp[32];
-        time_t now = time(NULL);
-        struct tm tmv;
-        gmtime_r(&now, &tmv);
-        strftime(stamp, sizeof(stamp), "%Y_%m_%d_%H%M%S", &tmv);
-        const char *dir = app->paths->migrations;
-        snprintf(mig, sizeof(mig), "%s/%s_create_%s.sql", dir, stamp, table);
-        LynBuf m;
-        lynbuf_init(&m);
-        lynbuf_appendf(&m, "CREATE TABLE %s (\n    id INTEGER PRIMARY KEY AUTOINCREMENT", table);
-        for (int i = 0; i < nf; i++)
-            lynbuf_appendf(&m, ",\n    %s %s", fields[i].name, strcmp(fields[i].type, "int") == 0 || strcmp(fields[i].type, "bool") == 0 ? "INTEGER"
-                                                             : strcmp(fields[i].type, "float") == 0 ? "REAL" : "TEXT");
-        lynbuf_appendf(&m, ",\n    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP\n);\n\n-- down\nDROP TABLE %s;\n", table);
-        if (!lyn_mkdir_p(dir) || !lyn_write_file_atomic(mig, m.data, m.len, 0644)) fprintf(stderr, "[lyn] %s can't be written\n", mig);
-        lynbuf_free(&m);
-    }
-    char route[100];
+    snprintf(path, sizeof(path), "%s/%s" LYN_EXT, app->paths->pages, comp);
     snprintf(route, sizeof(route), "/");
     for (size_t i = 0, w = 1; comp[i] && w + 1 < sizeof(route); i++, w++) { route[w] = (char)tolower((unsigned char)comp[i]); route[w + 1] = '\0'; }
+    for (size_t i = 0; i < lyn_arr_len(app->routes); i++) {
+        const LynVal *at = lyn_arr_get(app->routes, i);
+        if (strcmp(lyn_obj_get_str(at, "path", ""), route) != 0 || strcmp(lyn_obj_get_str(at, "file", ""), path) == 0) continue;
+        snprintf(err, sizeof(err), "%.300s already answers at %s, the address of this page", lyn_paths_rel(app->paths, lyn_obj_get_str(at, "file", "")), route);
+        fail(app, resp, 409, err);
+        return;
+    }
+    static const char *const MADE[] = {"", "-CREATE", "-DELETE", NULL};
+    for (int i = 0; MADE[i]; i++) {
+        snprintf(prog, sizeof(prog), "%s%s", i ? up : comp, MADE[i]);
+        const char *file = other_file(app->functions, prog, path);
+        if (!file) file = other_file(app->components, prog, path);
+        if (!file) continue;
+        snprintf(err, sizeof(err), "%.300s already has a program %s, which this page would have too", lyn_paths_rel(app->paths, file), prog);
+        fail(app, resp, 409, err);
+        return;
+    }
+    char *src = crud_source(comp, table, fields, nf, virt, auth, &id);
+    LynVal *names = components_of(src, "crud" LYN_EXT, err, sizeof(err));
+    int status = 500;
+    bool ok = names != NULL && write_new(app->paths->pages, comp, src, force, path, sizeof(path), &status, err, sizeof(err));
+    lyn_free(names);
+    free(src);
+    if (!ok) { fail(app, resp, status, err); return; }
+    if (!exists && !crud_migration(app, table, fields, nf)) { fail(app, resp, 500, "The page is written, but its migration can't be"); return; }
     LynVal *o = lyn_obj();
     lyn_obj_set_bool(o, "ok", true);
     lyn_obj_set_str(o, "path", lyn_paths_rel(app->paths, path));
@@ -758,7 +847,15 @@ static void api_crud(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
     lyn_obj_set_str(o, "mode", virt ? "Scrolling list (up to 1000 rows)" : "Paginated table (25 rows a page)");
     if (!exists) lyn_obj_set_str(o, "migration", "pending: run it in Database > Migrations");
     reply(resp, 200, o);
+}
+
+static void api_crud(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
+    const LynVal *b = lyn_body(rc->req);
+    if (!TYPED(b, resp, EACH("model", "fields"), EACH("virtual", "auth", "force"))) return;
+    char *model = field(b, "model"), *spec = field(b, "fields");
+    crud(app, b, model, spec, resp);
     free(model);
+    free(spec);
 }
 
 /* =========================================================================
