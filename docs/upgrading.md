@@ -28,6 +28,8 @@
 - **Values longer than their field:** a list of SQL values that its field cut is no JSON any more. Such a statement
   doesn't run (`RETURN-CODE` is -1, a query gives no rows) and the log says so; it used to run with NULL for each value.
   `LYN-QUEUE-PUSH` gives -1 for such values.
+- **`LYN-DB-EXEC` with more than one statement** runs none of them: `RETURN-CODE` is -1, and the log says why. It used to run
+  the first and leave out the others without a word. `LYN-DB-EXEC-SCRIPT` runs several.
 - **Numbers** that a `BINARY-LONG` can't hold: `LYN-RPC-ARG-INT` makes the call fail with 422 and "The number ... is too
   large". It used to give the program another number. Read larger ones with `LYN-RPC-ARG-STR`.
 - **Prefilled fields:** a `<textarea value={...}>` in a condition or a row was empty as soon as the page had loaded; it keeps its

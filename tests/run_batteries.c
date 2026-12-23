@@ -365,13 +365,15 @@ static void test_rules(void) {
 
     static const struct { const char *cron; int min, hour, mday, mon, wday; bool now; } C[] = {
         {"*/15 * * * *", 45, 3, 1, 1, 1, true}, {"*/15 * * * *", 46, 3, 1, 1, 1, false}, {"0 0 1,15 * *", 0, 0, 15, 4, 3, true}, {"0 9 * * 7", 0, 9, 3, 2, 0, true}, {"0 9 * * 0", 0, 9, 3, 2, 0, true},
-        {"0 9 13 * 5", 0, 9, 13, 2, 1, true}, {"0 9 13 * 5", 0, 9, 14, 2, 5, true}, {"0 9 13 * 5", 0, 9, 14, 2, 4, false}, {"5-10/5 * * * *", 10, 0, 1, 1, 1, true}, {"0 0 29 2 *", 0, 0, 29, 2, 1, true}};
+        {"0 9 13 * 5", 0, 9, 13, 2, 1, true}, {"0 9 13 * 5", 0, 9, 14, 2, 5, true}, {"0 9 13 * 5", 0, 9, 14, 2, 4, false}, {"5-10/5 * * * *", 10, 0, 1, 1, 1, true}, {"0 0 29 2 *", 0, 0, 29, 2, 1, true},
+        {"*/4294967297 * * * *", 0, 3, 1, 1, 1, true}, {"*/4294967297 * * * *", 1, 3, 1, 1, 1, false}, {"1/2147483647 * * * *", 1, 3, 1, 1, 1, true}, {"1/2147483647 * * * *", 2, 3, 1, 1, 1, false}};
     for (size_t i = 0; i < sizeof(C) / sizeof(*C); i++) {
         struct tm t = {0};
         t.tm_min = C[i].min; t.tm_hour = C[i].hour; t.tm_mday = C[i].mday; t.tm_mon = C[i].mon - 1; t.tm_wday = C[i].wday;
         CHECK(lyn_cron_matches(C[i].cron, &t) == C[i].now, C[i].cron);
     }
-    static const char *const BAD[] = {"", "* * * *", "* * * * * *", "60 * * * *", "* 24 * * *", "* * 0 * *", "* * * 13 *", "* * * * 8", "5-1 * * * *", "*/0 * * * *", "a * * * *", "1, * * * *", "@daily"};
+    static const char *const BAD[] = {"", "* * * *", "* * * * * *", "60 * * * *", "* 24 * * *", "* * 0 * *", "* * * 13 *", "* * * * 8", "5-1 * * * *", "*/0 * * * *", "a * * * *", "1, * * * *", "@daily",
+        "4294967296 * * * *", "0-4294967296 * * * *", "* * * * 4294967303", "99999999999999999999 * * * *"};
     for (size_t i = 0; i < sizeof(BAD) / sizeof(*BAD); i++) CHECK(!lyn_cron_valid(BAD[i]), BAD[i]);
 
     /* only looked at, never connected to */
@@ -393,6 +395,41 @@ static void test_rules(void) {
     CHECK(lyn_rl_allow(&rl, "ann", 3, 1, NULL), "and after a second again");
     for (int i = 0; i < 3000; i++) { char k[24]; snprintf(k, sizeof(k), "k%d", i); lyn_rl_allow(&rl, k, 3, 60, NULL); }
     lyn_rl_free(&rl);
+
+    /* asking how many there were adds none, and one that is cleared starts anew */
+    lyn_rl_init(&rl);
+    for (int i = 0; i < 5; i++) lyn_rl_allow(&rl, "ann", 3, 60, NULL);
+    for (int i = 0; i < 5; i++) CHECK(lyn_rl_hits(&rl, "ann", 60) == 3, "how many tries counted: those that were refused didn't");
+    CHECK(lyn_rl_hits(&rl, "bob", 60) == 0 && lyn_rl_hits(&rl, NULL, 60) == 0 && lyn_rl_hits(NULL, "ann", 60) == 0, "none of somebody who wasn't there");
+    LynVal *once = lyn_arr();
+    lyn_arr_push(once, lyn_int((int64_t)time(NULL) - 100));
+    lyn_obj_set(rl.buckets, "earlier", once);
+    CHECK(lyn_rl_hits(&rl, "earlier", 60) == 0 && lyn_rl_hits(&rl, "earlier", 3600) == 1, "only those of the time that is asked about");
+    lyn_rl_clear(&rl, "ann");
+    lyn_rl_clear(&rl, "bob");
+    CHECK(lyn_rl_hits(&rl, "ann", 60) == 0 && lyn_rl_allow(&rl, "ann", 3, 60, NULL), "cleared");
+    lyn_rl_free(&rl);
+
+    /* what is forgotten when many came by, and what begins with keep| */
+    static const struct { const char *key; int64_t ago; bool stays; } AGO[] = {{"quiet", 7200, false}, {"lately", 600, true}, {"keep|week", 7 * 86400, true}, {"keep|month", 31 * 86400, false}};
+    for (int many = 999; many <= 100000; many = many == 999 ? 1000 : many * 100) {
+        lyn_rl_init(&rl);
+        for (size_t i = 0; i < sizeof(AGO) / sizeof(*AGO); i++) {
+            LynVal *when = lyn_arr();
+            lyn_arr_push(when, lyn_int((int64_t)time(NULL) - AGO[i].ago));
+            lyn_obj_set(rl.buckets, AGO[i].key, when);
+        }
+        for (int i = 4; i < many; i++) { char k[24]; snprintf(k, sizeof(k), "k%d", i); LynVal *when = lyn_arr(); lyn_arr_push(when, lyn_int((int64_t)time(NULL))); lyn_obj_set(rl.buckets, k, when); }
+        lyn_rl_allow(&rl, "one more", 3, 60, NULL);
+        for (size_t i = 0; i < sizeof(AGO) / sizeof(*AGO); i++) {
+            /* with 999 nothing goes; with 100,000 the older half goes too, but not what is kept */
+            bool there = many < 1000 || (AGO[i].stays && (many < 100000 || strncmp(AGO[i].key, "keep|", 5) == 0));
+            if (lyn_obj_has(rl.buckets, AGO[i].key) != there) { printf("  %s of %d\n", AGO[i].key, many); CHECK(false, "What is forgotten when many came by"); }
+        }
+        CHECK(lyn_obj_has(rl.buckets, "one more") && rl.buckets->u.o.len < 100000, "never more than 100,000");
+        CHECK(lyn_obj_has(rl.buckets, "k10") == (many < 100000), "at 100,000 the older half goes");
+        lyn_rl_free(&rl);
+    }
 
     /* S10 */
     setenv("LYN_PBKDF2_ITERS", "10000", 1);
@@ -466,6 +503,26 @@ static void test_shared(void) {
     CHECK(lyn_arr_len(none) == 0 && lyn_arr_len(ghosts) == 0, "The lists say so too");
     lyn_free(none); lyn_free(ghosts);
     lyn_perms_free(perms);
+    /* Several statements in one text: with a list of values, also an empty one, none of them runs */
+    static const struct { const char *sql, *values; int64_t gives; const char *rows; } EXEC[] = {
+        {"CREATE TABLE sent (x); INSERT INTO sent VALUES (1); INSERT INTO sent VALUES (2)", NULL, 0, "[1,2]"}, {"INSERT INTO sent VALUES (3); INSERT INTO sent VALUES (4)", "[]", -1, "[1,2]"}, {"DELETE FROM sent WHERE x = 1; DROP TABLE sent", "{}", -1, "[1,2]"},
+        {"INSERT INTO sent VALUES (?); DELETE FROM sent", "[5]", -1, "[1,2]"}, {"INSERT INTO sent VALUES (:x); DELETE FROM sent", "{\"x\":5}", -1, "[1,2]"}, {"INSERT INTO sent VALUES (?); no sql", "[5]", -1, "[1,2]"},
+        {"INSERT INTO sent VALUES (?);  -- one more\n /* and that's all */ ; ", "[4]", 1, "[1,2,4]"}, {"DELETE FROM sent WHERE x > 2;", "[]", 1, "[1,2]"}, {"UPDATE sent SET x = x + 1 ;\n", NULL, 2, "[2,3]"}, {"INSERT INTO sent VALUES (9); no sql", NULL, -1, "[2,3,9]"}};
+    db->quiet = true;
+    for (size_t i = 0; i < sizeof(EXEC) / sizeof(*EXEC); i++) {
+        LynVal *values = EXEC[i].values ? lyn_json_parse(EXEC[i].values, NULL, 0) : NULL, *list = lyn_arr();
+        int64_t gave = lyn_db_exec(db, EXEC[i].sql, values);
+        char why[200];
+        snprintf(why, sizeof(why), "%s", db->last_err);
+        LynVal *rows = lyn_db_query(db, "SELECT x FROM sent ORDER BY x", NULL);
+        for (size_t k = 0; k < lyn_arr_len(rows); k++) lyn_arr_push(list, lyn_int(lyn_obj_get_int(lyn_arr_get(rows, k), "x", 0)));
+        char *now = lyn_json_stringify(list);
+        if (gave != EXEC[i].gives || strcmp(now, EXEC[i].rows) != 0) fprintf(stderr, "  gave %lld, and there is %s\n", (long long)gave, now);
+        CHECK(gave == EXEC[i].gives && strcmp(now, EXEC[i].rows) == 0, EXEC[i].sql);
+        CHECK(gave >= 0 || strcmp(why, EXEC[i].values ? "this is more than one statement, and none of them ran: LYN-DB-EXEC-SCRIPT runs several, without values" : "near \"no\": syntax error") == 0, "and it says why");
+        free(now); lyn_free(list); lyn_free(rows); lyn_free(values);
+    }
+    db->quiet = false;
     LynVal *num = lyn_double(1e300);
     bool all = lyn_to_int(num) == INT64_MAX; lyn_free(num);
     num = lyn_double(-1e300); all = all && lyn_to_int(num) == INT64_MIN; lyn_free(num);

@@ -256,6 +256,19 @@ LynVal *lyn_db_query_one(LynDb *db, const char *sql, const LynVal *params) {
     return first;
 }
 
+/* Is there another statement in this, or only blanks, semicolons and comments? */
+static bool more_sql(sqlite3 *h, const char *rest) {
+    while (rest && *rest) {
+        sqlite3_stmt *next = NULL;
+        const char *from = rest;
+        int rc = sqlite3_prepare_v2(h, from, -1, &next, &rest);
+        sqlite3_finalize(next);
+        if (rc != SQLITE_OK || next) return true;
+        if (rest == from) break;
+    }
+    return false;
+}
+
 int64_t lyn_db_exec(LynDb *db, const char *sql, const LynVal *params) {
     if (!db || !db->sqlite_handle || !sql) return -1;
     pthread_mutex_lock(&db->mu);
@@ -270,10 +283,9 @@ int64_t lyn_db_exec(LynDb *db, const char *sql, const LynVal *params) {
         pthread_mutex_unlock(&db->mu);
         return -1;
     }
-    while (rest && isspace((unsigned char)*rest)) rest++;
-    if (rest && *rest) {
+    if (more_sql(h, rest)) { /* LYN-DB-EXEC always has a list of values: a text in its SQL can't bring a second statement along */
         sqlite3_finalize(stmt);
-        if (params) db_failed(db, "only one statement can have parameters", sql);
+        if (params) db_failed(db, "this is more than one statement, and none of them ran: LYN-DB-EXEC-SCRIPT runs several, without values", sql);
         pthread_mutex_unlock(&db->mu);
         return !params && lyn_db_exec_script(db, sql) ? 0 : -1;
     }

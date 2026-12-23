@@ -1356,6 +1356,28 @@ static void test_studio_queue(LynApp *app) {
     CHECK(r.status == 200 && !lyn_obj_get_bool(r.json, "initialized", true) && lyn_obj_get_int(lyn_obj_get(r.json, "stats"), "pending", -1) == 0, "no queue table: zeros");
     done(&r);
     lyn_db_exec_script(app->db, "ALTER TABLE lyn_jobs_away RENAME TO lyn_jobs;");
+    /* a database that refuses: the queue says why, without secrets, and doesn't look empty */
+    int64_t dead = lyn_queue_push(&app->queue, "nope", NULL, 0, 0, NULL, NULL, 1);
+    lyn_db_exec_script(app->db, "UPDATE lyn_jobs SET status = 'dead' WHERE type = 'nope'; CREATE TRIGGER full BEFORE UPDATE ON lyn_jobs BEGIN SELECT RAISE(ABORT, 'app:S3cr/et@1@db.internal is full'); END;"
+                                "CREATE TRIGGER full2 BEFORE DELETE ON lyn_jobs BEGIN SELECT RAISE(ABORT, 'the disk is full'); END;");
+    lyn_obj_set_str(app->env.vars, "MAIL_PASSWORD", "S3cr/et@1");
+    snprintf(body, sizeof(body), "{\"id\":%lld}", (long long)dead);
+    const struct { const char *action, *body, *why; } REFUSED[] = {{"retry", body, "••••••••@db.internal is full"}, {"retry", "{\"all\":true}", "••••••••@db.internal is full"}, {"forget", body, "the disk is full"},
+                                                                   {"forget", "{\"all\":true}", "the disk is full"}, {"work", "{}", "••••••••@db.internal is full"}};
+    for (size_t i = 0; i < sizeof(REFUSED) / sizeof(REFUSED[0]); i++) {
+        char url[60];
+        snprintf(url, sizeof(url), "/_lyn/studio/api/queue/%s", REFUSED[i].action);
+        if (strcmp(REFUSED[i].action, "work") == 0) lyn_queue_push(&app->queue, "cleanup", NULL, 0, 0, NULL, NULL, 3);
+        r = go(app, "POST", url, REFUSED[i].body, NULL, STUDIO);
+        CHECK(r.status == 500 && strcmp(err_of(&r), REFUSED[i].why) == 0, "%s %s with a database that refuses: 500 and why: %d %s", REFUSED[i].action, REFUSED[i].body, r.status, r.body);
+        done(&r);
+    }
+    lyn_obj_del(app->env.vars, "MAIL_PASSWORD");
+    lyn_db_exec_script(app->db, "DROP TRIGGER full; DROP TRIGGER full2;");
+    r = go(app, "GET", "/_lyn/studio/api/queue", NULL, NULL, NULL);
+    CHECK(lyn_arr_len(lyn_obj_get(r.json, "failed")) == 1 && lyn_obj_get_int(lyn_obj_get(r.json, "stats"), "pending", 0) == 1, "and both jobs are still there: %s", r.body);
+    done(&r);
+    lyn_db_exec_script(app->db, "DELETE FROM lyn_jobs;");
 
     /* cache: keys, never values */
     LynVal *v = lyn_str("secret value");
@@ -2323,6 +2345,26 @@ static void test_admin_signin(LynApp *app) {
     r = go(app, "POST", "/_lyn/admin/api/login", "{\"email\":\"ann@example.com\",\"password\":\"ann-password-1\"}", NULL, ADMIN_IP("127.0.4.1"));
     CHECK(r.status == 200, "another account isn't held up");
     done(&r);
+
+    /* others can't lock somebody out: an address that has signed in to the account isn't held up by their tries */
+    static const char ANN[] = "{\"email\":\"ann@example.com\",\"password\":\"ann-password-1\"}", WRONG[] = "{\"email\":\"ann@example.com\",\"password\":\"nope-nope-nope\"}", SHOUTED[] = "{\"email\":\"ANN@example.com\",\"password\":\"nope-nope-nope\"}";
+    int tried = 0;
+    for (int i = 0; i < 25; i++) {
+        char ip[32];
+        snprintf(ip, sizeof(ip), "127.0.6.%d", i + 1);
+        tried += status_of(app, "POST", "/_lyn/admin/api/login", i % 2 ? WRONG : SHOUTED, NULL, ADMIN_IP(ip)) == 401;
+    }
+    CHECK(tried == 20, "20 tries at one account, in capitals or not: %d", tried);
+    r = go(app, "POST", "/_lyn/admin/api/login", ANN, NULL, ADMIN_IP("127.0.7.1"));
+    CHECK(r.status == 429 && atoi(hdr(&r, "Retry-After")) > 0, "then a new address has to wait, with the right password too: %d", r.status);
+    done(&r);
+    CHECK(status_of(app, "POST", "/_lyn/admin/api/login", WRONG, NULL, ADMIN_IP("127.0.4.1")) == 401, "the one that signed in before may try");
+    CHECK(status_of(app, "POST", "/_lyn/admin/api/login", ANN, NULL, ADMIN_IP("127.0.4.1")) == 200, "and gets in");
+    CHECK(status_of(app, "POST", "/_lyn/admin/api/login", ANN, NULL, ADMIN_IP("127.0.7.1")) == 200, "after which the others may try again");
+    /* (it is known for this account only) */
+    last = 0;
+    for (int i = 0; i < 2; i++) last = status_of(app, "POST", "/_lyn/admin/api/login", "{\"email\":\"ghost@example.com\",\"password\":\"nope-nope-nope\"}", NULL, ADMIN_IP("127.0.4.1"));
+    CHECK(last == 429, "at another account it is one of the others: %d", last);
 }
 
 static void test_admin_env_and_token(LynApp *app) {
@@ -2648,6 +2690,51 @@ static size_t rows_in(LynDb *db, const char *sql) {
 }
 
 /* A change of Access Control is all of it or nothing, is written down, and leaves nobody with what no role gives */
+static void *commit_later(void *other) {
+    struct timespec t = {0, 400000000};
+    nanosleep(&t, NULL);
+    lyn_db_exec_script(other, "COMMIT;");
+    return NULL;
+}
+
+/* Another process at the same database: it takes a role away while this one is about to give it, or keeps the lock */
+static void test_admin_rbac_two(LynApp *app, const char *cookie, int64_t gid) {
+    LynDb *db = app->db, *other = lyn_db_open(db->path);
+    char body[300], want[80];
+    R r = go(app, "POST", "/_lyn/admin/api/rbac/roles", "{\"name\":\"Doomed\"}", cookie, ADMIN);
+    int64_t doomed = lyn_obj_get_int(lyn_obj_get(r.json, "role"), "id", 0);
+    done(&r);
+    CHECK(other && doomed > 0 && lyn_db_exec_script(other, "BEGIN IMMEDIATE; DELETE FROM lyn_roles WHERE name = 'doomed';"), "another process takes a role away");
+    pthread_t later;
+    pthread_create(&later, NULL, commit_later, other);
+    snprintf(body, sizeof(body), "{\"id\":%lld,\"name\":\"Changed\",\"roleIds\":[%lld],\"memberIds\":[]}", (long long)gid, (long long)doomed);
+    r = go(app, "POST", "/_lyn/admin/api/rbac/groups", body, cookie, ADMIN);
+    pthread_join(later, NULL);
+    snprintf(want, sizeof(want), "Role #%lld not found.", (long long)doomed);
+    CHECK(r.status == 422 && strcmp(err_of(&r), want) == 0 && rows_in(db, "SELECT 1 FROM lyn_user_groups WHERE name = 'Night shift'") == 1 && rows_in(db, "SELECT 1 FROM lyn_user_group_members") == 3,
+          "while this one is about to give it: 422, and the group is as it was: %d %s", r.status, r.body);
+    done(&r);
+    static const char NEW[] = "{\"name\":\"Too late\",\"permissions\":[\"tasks.delete\"]}";
+    lyn_db_exec_script(db, "PRAGMA busy_timeout = 100;");
+    lyn_db_exec_script(other, "BEGIN IMMEDIATE;");
+    r = go(app, "POST", "/_lyn/admin/api/rbac/roles", NEW, cookie, ADMIN);
+    CHECK(r.status == 500 && strcmp(err_of(&r), "Nothing was saved: database is locked") == 0, "the other keeps the lock: 500: %d %s", r.status, r.body);
+    done(&r);
+    lyn_db_exec_script(other, "ROLLBACK;");
+    lyn_db_exec_script(db, "PRAGMA busy_timeout = 5000;");
+    lyn_db_close(other);
+    /* what only fails when all of it is to be kept */
+    lyn_db_exec_script(db, "CREATE TABLE nobody (x TEXT PRIMARY KEY); CREATE TABLE late (x TEXT REFERENCES nobody (x) DEFERRABLE INITIALLY DEFERRED);"
+                           "CREATE TRIGGER late_in AFTER INSERT ON lyn_roles BEGIN INSERT INTO late VALUES ('gone'); END;");
+    r = go(app, "POST", "/_lyn/admin/api/rbac/roles", NEW, cookie, ADMIN);
+    CHECK(r.status == 500 && strcmp(err_of(&r), "Nothing was saved: FOREIGN KEY constraint failed") == 0 && rows_in(db, "SELECT 1 FROM lyn_roles WHERE name = 'too_late'") == 0 &&
+          rows_in(db, "SELECT 1 FROM late") == 0, "a change that can't be kept: 500, and nothing of it is there: %d %s", r.status, r.body);
+    done(&r);
+    lyn_db_exec_script(db, "DROP TRIGGER late_in; DROP TABLE late; DROP TABLE nobody;");
+    CHECK(status_of(app, "POST", "/_lyn/admin/api/rbac/roles", NEW, cookie, ADMIN) == 200 && rows_in(db, "SELECT 1 FROM lyn_roles WHERE name = 'too_late'") == 1, "and the next change goes through");
+    lyn_db_exec_script(db, "DELETE FROM lyn_role_permissions WHERE role_name = 'too_late'; DELETE FROM lyn_roles WHERE name = 'too_late';");
+}
+
 static void test_admin_rbac_changes(LynApp *app, const char *cookie, int64_t rid, int64_t gid) {
     LynDb *db = app->db;
     char body[300];
@@ -2707,6 +2794,7 @@ static void test_admin_rbac_changes(LynApp *app, const char *cookie, int64_t rid
     done(&r);
     static const char *const NOKEY[] = {"{}", "{\"key\":\"\"}", "{\"key\":\"  \"}", "{\"key\":null}", NULL};
     for (int i = 0; NOKEY[i]; i++) CHECK(status_of(app, "DELETE", "/_lyn/admin/api/rbac/permissions", NOKEY[i], cookie, ADMIN) == 400, "delete permission %s: 400", NOKEY[i]);
+    test_admin_rbac_two(app, cookie, gid);
 }
 
 static void test_admin_rbac(LynApp *app, const char *cookie) {
@@ -3960,6 +4048,13 @@ static void test_profiler_units(void) {
         {"SELECT 1 FROM people WHERE id = ? /* (SELECT *", false},
         {"INSERT INTO people VALUES (?, ?)", true},
         {"INSERT INTO notes VALUES (?, ?)", false},
+        {"INSERT INTO main.people VALUES (?, ?)", true},
+        {"insert into \"main\" . [people] values (?, ?)", true},
+        {"REPLACE INTO `people` SELECT ?, ?", true},
+        {"INSERT INTO /* here */ notes VALUES (?, ?)", true},
+        {"INSERT INTO main.notes VALUES (?, ?)", false},
+        {"INSERT INTO people (id) VALUES (?)", false},
+        {"INSERT INTO not_there VALUES (?)", false},
     };
     for (size_t i = 0; i < sizeof(ALL) / sizeof(ALL[0]); i++) CHECK(lyn_db_fills_a_secret(mem, ALL[i].sql) == ALL[i].hides, "%s: its values are %s", ALL[i].sql, ALL[i].hides ? "hidden" : "shown");
     LynBuf many;
@@ -3969,6 +4064,21 @@ static void test_profiler_units(void) {
     lynbuf_puts(&many, ")");
     CHECK(lyn_db_fills_a_secret(mem, many.data), "a statement of hundreds of names isn't read any further: hidden");
     lynbuf_free(&many);
+    /* of a long value the first 2,000 bytes are kept, whole characters */
+    char value[2010];
+    mem->log_queries = true;
+    if (!mem->query_log) mem->query_log = lyn_arr();
+    for (int more = 0; more < 2; more++) {
+        memset(value, 'a', sizeof(value));
+        strcpy(value + 1998 + more, "\xc3\xa9");
+        LynVal *two = lyn_arr();
+        lyn_arr_push(two, lyn_int(1));
+        lyn_arr_push(two, lyn_str(value));
+        lyn_db_exec(mem, "INSERT INTO notes VALUES (?, ?)", two);
+        lyn_free(two);
+        const LynVal *kept = lyn_arr_get(lyn_obj_get(lyn_arr_get(mem->query_log, lyn_arr_len(mem->query_log) - 1), "bindings"), 1);
+        CHECK(kept && valid_utf8(kept->u.s.ptr) && (more ? kept->u.s.len == 1999 + 3 && strcmp(kept->u.s.ptr + 1999, "…") == 0 : strcmp(kept->u.s.ptr, value) == 0), "a value of %d bytes", 2000 + more);
+    }
     lyn_db_close(mem);
     char longsql[400];
     snprintf(longsql, sizeof(longsql), "SELECT * FROM t WHERE token = %090d?", 0);
@@ -4904,6 +5014,41 @@ static void test_ports(void) {
  * main
  * ========================================================================= */
 
+/* The file with the last runs is held by another process: the task isn't held up for it, and only the line about it is missing */
+static void test_held_runs(void) {
+    printf("[33] Schedules: another process holds the file with the last runs\n");
+    rm_rf(TMP "/held");
+    put(TMP "/held/lyn.json", "{\"name\": \"Held\"}");
+    put(TMP "/held/.env", "APP_KEY=0123456789abcdef0123456789abcdef0123456789abcdef\n");
+    put(TMP "/held/ui/pages/Index.lyncb", PROG("Index", "", "       01 WS-N               PIC 9       VALUE 0.\n", "           RETURN ( <p>{WS-N}</p> ).\n"));
+    put(TMP "/held/ui/Tasks.lyncb", PROG("NIGHTLY", "*> @Scheduled(\"0 3 * * *\")\n", "       01 WS-N               PIC 9       VALUE 0.\n", "           GOBACK.\n"));
+    LynVal *errs = NULL;
+    LynApp *a = lyn_app_load(TMP "/held", &errs);
+    CHECK(a != NULL, "the app loads");
+    lyn_free(errs);
+    if (!a) return;
+    lyn_activity_keep(a);
+    CHECK(status_of(a, "GET", "/_lyn/studio/api/schedules", NULL, NULL, STUDIO) == 200, "Studio is open: from now on runs are written down");
+    for (int held = 1; held >= 0; held--) {
+        LynRunMark *mark = lyn_activity_run_start(a, 0);
+        int lock = open(TMP "/held/.lyn-cache/studio/schedule.lock", O_RDWR | O_CREAT, 0600);
+        CHECK(mark && lock >= 0 && (!held || flock(lock, LOCK_EX) == 0), "a run begins%s", held ? " while the file is held" : "");
+        R r = go(a, "GET", "/_lyn/studio/api/schedules", NULL, NULL, STUDIO);
+        CHECK(lyn_obj_get_bool(lyn_arr_get(lyn_obj_get(r.json, "tasks"), 0), "running", false), "the list says that it runs: %s", r.body);
+        done(&r);
+        time_t t0 = time(NULL);
+        lyn_activity_run_end(a, mark, 5, held ? NULL : "No ink");
+        CHECK(time(NULL) - t0 < 3, "and ends at once");
+        r = go(a, "GET", "/_lyn/studio/api/schedules", NULL, NULL, STUDIO);
+        const LynVal *task = lyn_arr_get(lyn_obj_get(r.json, "tasks"), 0), *last = lyn_obj_get(task, "lastRun");
+        CHECK(!lyn_obj_get_bool(task, "running", true) && last && (held ? last->type == LYN_NULL : strcmp(lyn_obj_get_str(last, "error", ""), "No ink") == 0),
+              "%s: %s", held ? "it isn't in the list then, not as failed either" : "the next one is", r.body);
+        done(&r);
+        if (lock >= 0) close(lock);
+    }
+    lyn_app_free(a);
+}
+
 int main(int argc, char **argv) {
     cob_init(0, NULL);
     if (argc == 3 && strcmp(argv[1], "studio:demo") == 0) return lyn_studio_print_demo(argv[2]); /* Studio runs a demo apart */
@@ -4934,6 +5079,7 @@ int main(int argc, char **argv) {
     test_lowercase_folders();
     test_beneath();
     test_project_odds();
+    test_held_runs();
     LynApp *app = load_fixture(TMP "/app");
     test_shared_pages(app);
     test_studio_guards(app);

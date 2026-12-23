@@ -99,7 +99,7 @@ For one or two texts there is a shortcut: `CALL "LYN-JSON-ARR1" USING WS-SKU WS-
 | `LYN-DB-QUERY` | all rows, as a list |
 | `LYN-DB-ONE` | the first row, as an object; spaces when there is none |
 | `LYN-DB-SCALAR-INT` | the first column of the first row, as a number |
-| `LYN-DB-EXEC` | changes something |
+| `LYN-DB-EXEC` | changes something, in one statement |
 | `LYN-DB-LAST-ID` | the `id` of the last `INSERT` |
 | `LYN-DB-EXEC-SCRIPT` | several statements, without values |
 | `LYN-CSV-FROM-QUERY` | rows as CSV |

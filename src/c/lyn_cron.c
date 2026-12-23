@@ -10,6 +10,12 @@
  * Minute, hour, day of the month, month, day of the week (0 and 7 are Sunday). When both days are given, one of
  * them is enough, as cron does it. */
 
+/* A number, never cut: one that is too large for each of the five stays too large */
+static int number(const char *f, char **end) {
+    long n = strtol(f, end, 10);
+    return n > 9999 ? 9999 : (int)n;
+}
+
 /* One of the five: lists, ranges, steps. *star: it begins with "*". false = it isn't written right */
 static bool cron_field(const char *f, int val, int lo, int hi, bool *match, bool *star) {
     *match = false;
@@ -20,17 +26,17 @@ static bool cron_field(const char *f, int val, int lo, int hi, bool *match, bool
         if (*f == '*') f++;
         else {
             if (!isdigit((unsigned char)*f)) return false;
-            a = b = (int)strtol(f, &e, 10);
+            a = b = number(f, &e);
             f = e;
             if (*f == '-') {
                 if (!isdigit((unsigned char)f[1])) return false;
-                b = (int)strtol(f + 1, &e, 10);
+                b = number(f + 1, &e);
                 f = e;
             } else if (*f == '/') b = hi;
         }
         if (*f == '/') {
             if (!isdigit((unsigned char)f[1])) return false;
-            step = (int)strtol(f + 1, &e, 10);
+            step = number(f + 1, &e);
             f = e;
         }
         if (a < lo || b > hi || a > b || step < 1) return false;

@@ -73,7 +73,7 @@ Write the values after `USING` in the order of the table. Those in **bold** get 
 | `LYN-DB-QUERY` | sql, values, **rows** | all rows, as a JSON list |
 | `LYN-DB-ONE` | sql, values, **row** | the first row as a JSON object, or spaces |
 | `LYN-DB-SCALAR-INT` | sql, values, **number** (`BINARY-DOUBLE`) | the first column of the first row |
-| `LYN-DB-EXEC` | sql, values | change something; `RETURN-CODE` is how many rows |
+| `LYN-DB-EXEC` | sql, values | change something, in one statement; `RETURN-CODE` is how many rows |
 | `LYN-DB-EXEC-SCRIPT` | sql | several statements |
 | `LYN-DB-LAST-ID` | **number** (`BINARY-DOUBLE`) | the `id` of the last `INSERT` |
 | `LYN-CSV-FROM-QUERY` | sql, values, **csv** | rows as CSV |

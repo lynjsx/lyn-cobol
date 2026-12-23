@@ -186,7 +186,7 @@ void lyn_rl_free(LynRateLimiter *rl) {
 
 /* Addresses that came by once don't stay in memory: past a thousand keys, those that were quiet for an hour go.
  * Past 100,000 at once the oldest half goes too; that is an attack from many addresses, which a limit per address
- * doesn't stop anyway. */
+ * doesn't stop anyway. What begins with keep| stays for its 30 days, then too. */
 static void forget_old(LynRateLimiter *rl, int64_t now) {
     size_t n = rl->buckets->u.o.len;
     if (n < 1000 || (n < 100000 && now - rl->swept < 60)) return;
@@ -194,8 +194,9 @@ static void forget_old(LynRateLimiter *rl, int64_t now) {
     LynVal *keep = lyn_obj();
     for (size_t i = 0; i < n; i++) {
         LynKV *kv = &rl->buckets->u.o.entries[i];
+        bool stays = strncmp(kv->key, "keep|", 5) == 0;
         int64_t last = lyn_to_int(lyn_arr_get(kv->val, lyn_arr_len(kv->val) - 1));
-        if (now - last > (strncmp(kv->key, "keep|", 5) == 0 ? 30 * 86400 : 3600) || (n >= 100000 && i < n / 2)) continue;
+        if (now - last > (stays ? 30 * 86400 : 3600) || (n >= 100000 && i < n / 2 && !stays)) continue;
         lyn_obj_set(keep, kv->key, kv->val);
         kv->val = NULL;
     }

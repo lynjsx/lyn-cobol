@@ -500,32 +500,6 @@ static bool access_refused(const LynApp *app, LynReqCtx *rc, LynHttpResponse *re
  * Sign-in
  * ========================================================================= */
 
-/* Addresses that signed in to an account in the last 30 days aren't held up by others' wrong guesses */
-static pthread_mutex_t known_mu = PTHREAD_MUTEX_INITIALIZER;
-static LynVal *known_addresses = NULL;
-
-static bool known_address(const char *key) {
-    pthread_mutex_lock(&known_mu);
-    bool ok = known_addresses && lyn_obj_get_int(known_addresses, key, 0) > (int64_t)time(NULL);
-    pthread_mutex_unlock(&known_mu);
-    return ok;
-}
-
-static void remember_address(const char *key) {
-    pthread_mutex_lock(&known_mu);
-    if (!known_addresses) known_addresses = lyn_obj();
-    int64_t now = (int64_t)time(NULL);
-    if (known_addresses->u.o.len > 10000) { /* drop what has expired */
-        LynVal *fresh = lyn_obj();
-        for (size_t i = 0; i < known_addresses->u.o.len; i++)
-            if (lyn_as_int(known_addresses->u.o.entries[i].val, 0) > now) lyn_obj_set(fresh, known_addresses->u.o.entries[i].key, lyn_clone(known_addresses->u.o.entries[i].val));
-        lyn_free(known_addresses);
-        known_addresses = fresh;
-    }
-    lyn_obj_set_int(known_addresses, key, now + KNOWN_ADDRESS_SECONDS);
-    pthread_mutex_unlock(&known_mu);
-}
-
 static void too_many(LynHttpResponse *resp, int retry) {
     char wait[24], msg[96];
     snprintf(wait, sizeof(wait), "%d", retry > 0 ? retry : 1);
@@ -601,14 +575,15 @@ static void api_login(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
         return;
     }
 
-    /* Per account too: many addresses mustn't guess one password between them */
+    /* Per account too: many addresses mustn't guess one password between them. One that signed in to the account in the
+     * last 30 days isn't held up by the others, so they can't lock its owner out. */
     char *lower = lyn_strdup(identity), account[65], acct_bucket[120], known_key[300];
     for (char *p = lower; *p; p++) *p = (char)tolower((unsigned char)*p);
     lyn_sha256_hex((const uint8_t *)lower, strlen(lower), account);
     free(lower);
     snprintf(acct_bucket, sizeof(acct_bucket), "lyn_admin_login_account:%s", account);
-    snprintf(known_key, sizeof(known_key), "%s:%.150s", account, ip);
-    if (!known_address(known_key) && !lyn_rl_allow(&app->rl, acct_bucket, ACCOUNT_ATTEMPTS, ACCOUNT_WINDOW, &retry)) {
+    snprintf(known_key, sizeof(known_key), "keep|lyn_admin_known:%s:%.150s", account, ip);
+    if (!lyn_rl_hits(&app->rl, known_key, KNOWN_ADDRESS_SECONDS) && !lyn_rl_allow(&app->rl, acct_bucket, ACCOUNT_ATTEMPTS, ACCOUNT_WINDOW, &retry)) {
         free(identity);
         too_many(resp, retry);
         return;
@@ -672,7 +647,8 @@ static void api_login(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
     free(mark);
     /* (the address's count stays: signing in to an account of your own must not buy more guesses at another) */
     lyn_rl_clear(&app->rl, acct_bucket);
-    remember_address(known_key);
+    lyn_rl_clear(&app->rl, known_key);
+    lyn_rl_allow(&app->rl, known_key, 1, KNOWN_ADDRESS_SECONDS, NULL); /* the 30 days begin again */
     LynVal *o = lyn_obj();
     lyn_obj_set_bool(o, "ok", true);
     lyn_obj_set(o, "user", user);
