@@ -330,7 +330,7 @@ static LynApp *load_fixture(const char *dir) {
  * The shared pages: lyn-php's files byte for byte, served with only their placeholders filled
  * ========================================================================= */
 
-/* lyn-php studio-pages (049105a): src/Dev/ui/<file> */
+/* lyn-php studio-pages (526536b): src/Dev/ui/<file> */
 static const char *const SHARED[][2] = {
     {"studio.html", "1af507295f019ce5d2013dccbcea52c4df0565350ab44c1b7bfd67b395355c7c"},
     {"studio-graph.js", "7fa92d536a4584e9d39c6a51505d993c2cf44e47338fc7f1133c532c4e035125"},
@@ -3905,6 +3905,16 @@ static void test_profiler_units(void) {
         {"SELECT * FROM t WHERE a = ? AND b = ? AND c = ?", "[98765,\"eyJa.eyJb.c\",true]", "[\"" M "\",\"" M "\",true]"},
         {"SELECT * FROM t WHERE a = ?", "[{\"password\":\"x\",\"n\":1}]", "[{\"password\":\"" M "\",\"n\":1}]"},
         {"SELECT 1", "[]", "[]"},
+        /* the key of a secret in JSON, another name for a column, and a function that says what it takes */
+        {"SELECT * FROM t WHERE data->>'token' = ? AND n = ?", "[\"a\",\"b\"]", "[\"" M "\",\"" M "\"]"},
+        {"UPDATE t SET data = json_set(data, '$.password', ?)", "[\"a\"]", "[\"" M "\"]"},
+        {"WITH u AS (SELECT token AS k FROM t) SELECT * FROM u WHERE k = ?", "[\"a\"]", "[\"" M "\"]"},
+        {"SELECT set_password(?)", "[\"a\"]", "[\"" M "\"]"},
+        {"INSERT INTO t (a, token, b) VALUES (?3, ?1, ?2)", "[\"a\",\"b\",\"c\"]", "[\"" M "\",\"" M "\",\"" M "\"]"},
+        /* a quote of any kind that never ends */
+        {"SELECT \"open, a = ?", "[\"a\"]", "[\"" M "\"]"},
+        {"SELECT `open, a = ?", "[\"a\"]", "[\"" M "\"]"},
+        {"SELECT [open, a = ?", "[\"a\"]", "[\"" M "\"]"},
     };
     for (size_t i = 0; i < sizeof(Q) / sizeof(Q[0]); i++) {
         char *got = bindings_of(secrets, Q[i][0], Q[i][1]);

@@ -487,6 +487,19 @@ static void test_shared(void) {
     lyn_free(sent); lyn_free(row_in); lyn_free(kept); lyn_free(parsed); free(stored);
 
     lyn_db_close(db);
+    /* A commit that fails leaves no transaction open behind it */
+    {
+        LynDb *fk = lyn_db_open(":memory:");
+        lyn_db_exec_script(fk, "PRAGMA foreign_keys = ON; CREATE TABLE a (id INTEGER PRIMARY KEY);"
+                               "CREATE TABLE b (a_id INTEGER REFERENCES a(id) DEFERRABLE INITIALLY DEFERRED);");
+        bool went = lyn_db_begin(fk) && lyn_db_exec(fk, "INSERT INTO b VALUES (9)", NULL) >= 0;
+        CHECK(went && !lyn_db_commit(fk) && strstr(fk->last_err, "FOREIGN KEY") && !lyn_db_end_request(fk), "A failed commit rolls back, and its own error is the one that is kept");
+        LynVal *left = lyn_db_query(fk, "SELECT * FROM b", NULL);
+        CHECK(lyn_arr_len(left) == 0 && lyn_db_begin(fk) && lyn_db_commit(fk), "and the next transaction works");
+        lyn_free(left);
+        lyn_db_close(fk);
+    }
+
     /* What a demo and the compiler that builds it can read: app/.env, app/demo/own, tools/bin/cobc, tools/lib/x, bin/cobc beside the app */
     char why[200] = "", base[] = "build/sandbox-XXXXXX", root[PATH_MAX], paths[6][PATH_MAX + 32], demo_dir[PATH_MAX + 32], beside[PATH_MAX + 32], tools[PATH_MAX + 32];
     if (lyn_sandbox_works(why, sizeof(why))) {

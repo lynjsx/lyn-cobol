@@ -63,6 +63,9 @@ Give a field `IS STATE`, show it with `value`, and change it with `EVENT-VALUE`:
 
 - `required`, `min` and `disabled` help the visitor. They guard nothing: the server function checks again.
 - The picture is the longest value: `PIC X(40)` keeps 40 characters, `PIC 9(2)` keeps two digits.
+- What somebody typed, ticked or chose in an `<input>` or `<textarea>` before the page's JavaScript ran stays. The state
+  gets it from the first event of that field; until then a re-rendering shows the state again. A `<select>` shows the state
+  from the start.
 
 ## What an event knows
 

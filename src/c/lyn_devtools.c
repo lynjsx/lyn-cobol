@@ -261,6 +261,12 @@ bool lyn_env_key_is_secret(const char *k) {
            strstr(low, "private") || strstr(low, "credential") || strstr(low, "auth") || strstr(low, "dsn");
 }
 
+void lyn_close_rest(int from) {
+    long most = sysconf(_SC_OPEN_MAX);
+    if (most < 1024 || most > 65536) most = 65536;
+    for (int fd = from; fd < (int)most; fd++) close(fd);
+}
+
 bool lyn_own_path(char *out, size_t cap) {
 #if defined(__APPLE__)
     uint32_t room = (uint32_t)cap;

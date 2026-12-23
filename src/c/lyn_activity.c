@@ -780,7 +780,7 @@ static TaskRun *start_task(LynApp *app, size_t index, const char *id) {
         dup2(null, 0);
         dup2(2, 1); /* what the task prints is for the server's log */
         if (fd[1] != 3) dup2(fd[1], 3);
-        for (int i = 4; i < 4096; i++) close(i);
+        lyn_close_rest(4);
         execv(self, argv);
         _exit(127);
     }

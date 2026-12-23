@@ -51,6 +51,8 @@ int64_t lyn_body_int(const LynVal *body, const char *key, int64_t fallback, int6
 size_t lyn_utf8_at(const unsigned char *s, size_t left);
 /* Is this setting of .env a secret, by its name? */
 bool lyn_env_key_is_secret(const char *key);
+/* In a new process: closes every descriptor from this one on, the app's connections and its database, and what others wait at the end of */
+void lyn_close_rest(int from);
 /* The path of this program */
 bool lyn_own_path(char *out, size_t cap);
 

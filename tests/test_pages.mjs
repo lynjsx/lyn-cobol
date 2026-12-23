@@ -5,7 +5,7 @@
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
-import { ROOT, app, ask, check, done, hub, program, rpc, run, same, serve } from './lib.mjs';
+import { ROOT, app, ask, check, done, hub, program, rpc, run, same, serve, sleep } from './lib.mjs';
 
 const PORT = Number(process.env.LYN_TEST_PORT || 5230), TMP = path.join(ROOT, 'build/tmp');
 const COMMIT = 'a1b2c3d4'.repeat(5), LIBRARY = 'components/Feedback/StatusBadge/', REPO = 'lynjsx/cobol-components';
@@ -185,6 +185,80 @@ if (fs.existsSync(path.join(ROOT, 'tests/pages/node_modules/jsdom'))) {
     await click();
     same([values(), errors], [all, []], 'and come back with their text');
     dom.window.close();
+  } finally { await s.stop(); }
+}
+// ---------------------------------------------------------------------------------------------------------------------
+// What a visitor typed, ticked or chose before the page's scripts ran stays, where the server wrote the field for the value
+// the state has; a select shows the state. In a block that keeps the server's fields (keep-), in one that makes them again
+// (copy-), and in rows. (After lyn-php's tests/js/typed-before.js.)
+// ---------------------------------------------------------------------------------------------------------------------
+if (fs.existsSync(path.join(ROOT, 'tests/pages/node_modules/jsdom'))) {
+  const { JSDOM } = createRequire(path.join(ROOT, 'tests/pages/package.json'))('jsdom');
+  const fields = `       01 WS-N               PIC 9(3)    VALUE 0 IS STATE.
+       01 WS-TEXT            PIC X(20)   VALUE "saved" IS STATE.
+       01 WS-NOTE            PIC X(20)   VALUE "a note" IS STATE.
+       01 WS-NUM             PIC 9(3)    VALUE 5 IS STATE.
+       01 WS-ZERO            PIC 9(3)    VALUE 0 IS STATE.
+       01 WS-NONE            PIC X(20)   VALUE SPACES IS STATE.
+       01 WS-YES             PIC 9       VALUE 1 IS STATE.
+       01 WS-PICK            PIC X       VALUE "a" IS STATE.
+       01 WS-ROWS            PIC X(60)   VALUE '[{"id":1},{"id":2},{"id":3}]' IS JSON IS STATE.`;
+  const inputs = b => `<input id="${b}-text" value={WS-TEXT} onInput={MOVE EVENT-VALUE TO WS-TEXT} /><input id="${b}-number" type="number" value={WS-NUM} />
+                   <input id="${b}-range" type="range" value={WS-NUM} /><input id="${b}-zero" value={WS-ZERO} /><input id="${b}-none" value={WS-NONE} /><input id="${b}-free" type="range" />
+                   <input id="${b}-hidden" type="hidden" value={WS-TEXT} /><textarea id="${b}-note" value={WS-NOTE} onInput={MOVE EVENT-VALUE TO WS-NOTE}></textarea>
+                   <input id="${b}-on" type="checkbox" checked={WS-YES = 1} onChange={MOVE EVENT-CHECKED TO WS-YES} /><input id="${b}-off" type="checkbox" checked={WS-YES = 0} />
+                   <input id="${b}-a" type="radio" name="${b}" checked={WS-PICK = "a"} /><input id="${b}-b" type="radio" name="${b}" checked={WS-PICK = "b"} /><input id="${b}-c" type="radio" name="${b}" checked={WS-PICK = "c"} />
+                   <select id="${b}-select" value={WS-PICK}><option>a</option><option>b</option><option>c</option></select>`;
+  const dir = app('pages-typed', { 'ui/pages/Index.lyncb': program('Index', fields, `           RETURN (
+               <form>
+                   <button type="button" onClick={ADD 1 TO WS-N}>{WS-N}</button><button type="button" id="new" onClick={MOVE "new" TO WS-TEXT; MOVE 6 TO WS-NUM; MOVE "b" TO WS-PICK}>new</button>
+                   <div>{WS-N < 99 ? <section>${inputs('keep')}</section> : null}</div>
+                   <div>{WS-N < 99 ? <section><i>{WS-N}</i>{WS-N < 98 ? <u>${inputs('copy')}</u> : null}</section> : null}</div>
+                   <ul>{WS-ROWS.map((r) => (<li key={r.id}><b>{WS-N}</b><input class="row" type="radio" name="row" checked={r.id = 1} /></li>))}</ul>
+               </form>
+           ).`) });
+  s = await serve(dir, PORT, { env: { LYN_JOBS: 'off' } });
+  try {
+    let html = (await ask(s, '/')).text;
+    for (const [tag, src] of [...html.matchAll(/<script\b[^>]*\bsrc="([^"]*)"[^>]*><\/script>/g)]) { const js = await ask(s, src.replace(/&amp;/g, '&')); check(js.status === 200, `${src} is served`); html = html.replace(tag, () => `<script>${js.text.replace(/<\/script/g, '<\\/script')}</script>`); }
+    const BOTH = ['keep', 'copy'], NAMES = ['text', 'number', 'range', 'zero', 'none', 'free', 'hidden', 'note', 'select'];
+    const saved = ['saved', '5', '5', '0', '', '50', 'saved', 'a note', 'a'], typed = ['typed', '7', '7', '12', 'some', '80', 'saved', 'my note', 'a'];
+    /** The page after the visitor, who comes before its scripts */
+    const visit = async (before, edit = h => h) => {
+      const code = [], errors = [], page = edit(html).replace(/<script(?![^>]*type="(?!text\/javascript|module))[^>]*>([\s\S]*?)<\/script>/g, (_, js) => { code.push(js); return ''; });
+      const { window: w } = new JSDOM(page, { url: `${s.base}/`, runScripts: 'outside-only' }), $ = id => w.document.getElementById(id);
+      Object.assign(w, { matchMedia: () => ({ matches: false, addEventListener() {} }), scrollTo() {}, fetch: () => new Promise(() => {}), EventSource: class { addEventListener() {} close() {} } });
+      w.addEventListener('error', e => errors.push(String(e.message))); w.addEventListener('lyn:error', e => errors.push(String(e.detail?.error || e.detail)));
+      if (w.document.readyState === 'loading') await new Promise(r => w.document.addEventListener('DOMContentLoaded', r));
+      before($, w); const first = $('keep-text');
+      for (const js of code) w.eval(js);
+      await sleep(30);
+      const click = async sel => { w.document.querySelector(sel).click(); await sleep(30); };
+      return { $, w, errors, click, kept: first === $('keep-text'), values: b => NAMES.map(n => $(`${b}-${n}`).value), checked: b => ['on', 'off', 'a', 'b', 'c'].filter(n => $(`${b}-${n}`).checked).join(), rows: () => [...w.document.querySelectorAll('.row')].map(r => r.checked) };
+    };
+    const type = $ => BOTH.forEach(b => NAMES.forEach((n, i) => { if (!['hidden', 'select'].includes(n)) $(`${b}-${n}`).value = typed[i]; else if (n === 'select') $(`${b}-${n}`).value = 'c'; }));
+    const choose = ($, w) => { BOTH.forEach(b => { $(`${b}-on`).checked = false; $(`${b}-off`).checked = true; $(`${b}-c`).checked = true; }); w.document.querySelectorAll('.row')[1].checked = true; };
+    let p = await visit(() => {});
+    for (const b of BOTH) same([p.values(b), p.checked(b)], [saved, 'on,a'], `nobody typed: ${b} shows the state`);
+    same([p.kept, p.rows(), p.errors], [true, [true, false, false], []], 'and one block keeps the server\'s fields');
+    await p.click('#new');
+    for (const b of BOTH) same([p.values(b), p.checked(b)], [['new', '6', '6', '0', '', '50', 'new', 'a note', 'b'], 'on,b'], `a new state is shown in ${b}`);
+    p = await visit(type);
+    for (const b of BOTH) same(p.values(b), typed, `typed before the scripts ran: it stays in ${b}, and the select shows the state`);
+    await p.click('button');
+    for (const b of BOTH) same(p.values(b).filter((_, i) => NAMES[i] !== 'free'), saved.filter((_, i) => NAMES[i] !== 'free'), `nothing told the state: the next rendering of ${b} shows it`);
+    for (const [event, n, want] of [['copy-text', 'text', 'typed'], ['keep-note', 'note', 'my note']]) {
+      p = await visit(type);
+      p.$(event).dispatchEvent(new p.w.Event('input', { bubbles: true }));
+      await sleep(30);
+      same(BOTH.map(b => p.$(`${b}-${n}`).value), [want, want], `the first event of ${event} tells the state what was typed`);
+    }
+    p = await visit(choose);
+    for (const b of BOTH) same(p.checked(b), 'off,c', `ticked and chosen before the scripts ran: ${b} keeps it`);
+    same([p.rows(), p.errors], [[false, true, false], []], 'also over the rows of a list');
+    /* A page that was kept somewhere while the state changed: what the state says counts */
+    p = await visit(($, w) => { type($); choose($, w); }, h => { const all = [...h.matchAll(/"WS_TEXT":"saved"/g)]; check(all.length === 1, 'the page carries its state', h.slice(h.indexOf('data-pe-state'), h.indexOf('data-pe-state') + 500)); return h.replace('"WS_TEXT":"saved"', '"WS_TEXT":"newer"').replace('"WS_PICK":"a"', '"WS_PICK":"b"'); });
+    for (const b of BOTH) same([p.$(`${b}-text`).value, p.$(`${b}-number`).value, p.checked(b).split(',').pop()], ['newer', '7', 'b'], `markup of another state: ${b} shows the state, and keeps what was typed where the value is the same`);
   } finally { await s.stop(); }
 }
 done('The shared pages in use');

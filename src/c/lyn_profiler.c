@@ -604,7 +604,7 @@ static bool open_quote(const char *sql) {
     char in = '\0';
     for (; *sql; sql++) {
         if (in) { if (*sql == in) in = '\0'; }
-        else if (strchr("'\"`", *sql)) in = *sql;
+        else if (strchr("'\"`[", *sql)) in = *sql == '[' ? ']' : *sql;
     }
     return in != '\0';
 }

@@ -213,7 +213,7 @@ try {
   await until('the streams are counted', async () => (await followers()).orders === 2);
   same(await followers(), { orders: 2, 'orders:*': 2, private: 0 }, 'a page counts once for a pattern');
   streams.splice(1).forEach(q => q.destroy());
-  await until('those that left aren\'t', async () => (await followers()).orders === 1);
+  await until('those that left aren\'t', async () => { const f = await followers(); return f.orders === 1 && f['orders:*'] === 0; }); // (one after the other)
   same(await followers(), { orders: 1, 'orders:*': 0, private: 0 }, 'and only while it is there');
   streams[0].destroy();
 
@@ -476,6 +476,8 @@ try {
   const down = (await get('overview')).json;
   same([down.dbConnected, down.dbDriver, down.tablesCount, down.pagesCount > 0], [false, 'sqlite', 0, true], 'the overview still comes, and says that the database is not there');
   const why = 'malformed database schema (half) - incomplete input';
+  const kit = await get('ui/catalog');
+  same([kit.status, kit.json.catalog?.length > 0, kit.json.tables], [200, true, []], 'components can be added without the database');
   for (const a of ['db/rows?table=users', 'migrations', 'queue', 'impersonation']) { const r = await get(a); same([r.status, r.json.error], [500, why], `nor for ${a}`); }
   for (const [a, body] of [['queue/work', {}], ['queue/retry', { all: true }], ['queue/forget', { id: 1 }], ['impersonation/start', { id: 1 }], ['migrations/run', {}]]) { const r = await post(a, body); same([r.status, r.json.error], [500, why], `nor for ${a}`); }
   for (const a of ['rbac', 'rbac/inspect?userId=1']) { const r = await ask(s, `/_lyn/admin/api/${a}`, { headers: { 'X-Lyn-Admin': '1' } }); same([r.status, r.json.error], [500, `The database can't be read: ${why}`], `nor for ${a} of the console`); }
@@ -566,11 +568,13 @@ try {
   const r = (await post('schedules/run', { id: '0:NIGHTLY' })).json;
   same([r.status, /in memory/.test(r.error)], ['skipped', true], 'a task isn\'t run where it would find another database');
 } finally { await s.stop(); }
-dir = app('activity-no-database', { 'ui/pages/Index.lyncb': FILES['ui/pages/Index.lyncb'], 'ui/Tasks.lyncb': task('NIGHTLY', '0 3 * * *', '           CONTINUE') }, { database: undefined });
+dir = app('activity-no-database', { 'ui/pages/Index.lyncb': FILES['ui/pages/Index.lyncb'], 'ui/Tasks.lyncb': `${task('NIGHTLY', '0 3 * * *', '           CONTINUE')}\n${task('CLEARS', '0 0 1 1 *', '           CALL "SYSTEM" USING "rm -r .lyn-cache/studio"')}` }, { database: undefined });
 s = await serve(dir, PORT, { env: { LYN_JOBS: 'off' } });
 try {
   const [t] = (await get('schedules')).json.tasks;
   same((await post('schedules/run', { id: t.id })).json.status, 'ran', 'an app without a database runs its tasks');
+  for (let i = 0; i < 2; i++) same((await post('schedules/run', { id: '1:CLEARS' })).json.status, 'ran', 'one that deletes the files Studio keeps for its runs is answered as any other');
+  same([(await get('schedules')).status, (await post('schedules/run', { id: t.id })).json.status], [200, 'ran'], 'and the next one runs');
 } finally { await s.stop(); }
 await new Promise(r => relay.close(r));
 done('Studio\'s Activity pages');

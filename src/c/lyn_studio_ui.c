@@ -892,13 +892,6 @@ void lyn_studio_stop(void) {
     pthread_mutex_unlock(&g_demo_mu);
 }
 
-/* From descriptor `from` on: the app's connections and its database, and what others wait at the end of */
-static void close_rest(int from) {
-    long most = sysconf(_SC_OPEN_MAX);
-    if (most < 1024 || most > 65536) most = 65536;
-    for (int fd = from; fd < (int)most; fd++) close(fd);
-}
-
 static int curl_fetch(const char *url, LynBuf *out);
 static LynFetcher g_fetch = curl_fetch;
 
@@ -914,7 +907,7 @@ static int curl_fetch(const char *url, LynBuf *out) {
     if (pid < 0) { close(fd[0]); close(fd[1]); return 0; }
     if (pid == 0) {
         dup2(fd[1], 1);
-        close_rest(3);
+        lyn_close_rest(3);
         int null = open("/dev/null", O_WRONLY);
         if (null >= 0) dup2(null, 2);
         char maxsize[32];
@@ -1688,7 +1681,7 @@ static int run_apart(const char *dir, LynBuf *out, LynBuf *says) {
         dup2(e[1], STDERR_FILENO);
         int null = open("/dev/null", O_RDONLY); /* (ACCEPT reads nothing) */
         if (null >= 0) dup2(null, STDIN_FILENO);
-        close_rest(3);
+        lyn_close_rest(3);
         if (chdir(tmp) == 0) execve(self, argv, envp);
         _exit(127);
     }
