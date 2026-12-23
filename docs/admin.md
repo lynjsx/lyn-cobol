@@ -199,8 +199,10 @@ a spreadsheet would read as a formula (`=`, `+`, `-`, `@`) starts with `'`.
 - Ten tries to sign in a minute from one address, and 20 in five minutes at one account from addresses that haven't
   signed in to it in the last 30 days. Then 429.
 - A session ends when the password changes, or when the account is deleted or is no administrator any more.
-- Without a password, a token or an ability, the console only answers to `localhost`, `*.localhost` and IP addresses.
-  `LYN_ADMIN_HOSTS` adds names, separated by commas. With one of them, `LYN_ADMIN_HOSTS`, when it is set, is the list.
+- In development the console only answers to `localhost`, `*.localhost` and IP addresses, also when a password is set.
+  `LYN_ADMIN_HOSTS` adds names, separated by commas. With an ability, for a script with the token, and in production,
+  `LYN_ADMIN_HOSTS`, when it is set, is the list, and otherwise any name will do.
+- While the database can't be read nobody can sign in: calls answer 500 and say why.
 - Without a password, a token or an ability, it also answers only to this computer, not through a tunnel, and the
   quick sign-in works only at `localhost`: see [In development](security.md#in-development).
 - Every call of the page carries `X-Lyn-Admin: 1` and is refused from other sites. No answer of the console may be
@@ -229,4 +231,4 @@ Roles, permissions and user groups, with names people read, kept in the same tab
 permissions, and whether one key is allowed.
 
 Changes need a database. Access Control is for administrators and accounts with the permission `admin.rbac`; such an
-account may only hand out the permissions it has.
+account may only hand out the permissions it has, and none that is denied to it. A change is made whole or not at all.

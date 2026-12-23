@@ -49,6 +49,7 @@ Put a job into the queue, and answer the visitor at once:
 - Values arrive in their order, as in a server function.
 - `LYN-RPC-THROW` makes the job fail. It is tried 3 times, with 10 and then 20 seconds between. After that it is `dead`.
 - A job can run twice, for example after a crash. Write it so that this does no harm.
+- Values that aren't whole JSON, such as a list that is longer than its field, aren't queued: the job's number is -1.
 - A job has 300 seconds; every `LYN-JOB-PROGRESS` starts them anew.
 
 ## What is in the queue
@@ -104,7 +105,15 @@ Minute, hour, day, month, day of the week: 8:30 from Monday to Friday, in the ti
 | `*/15 * * * *` | every 15 minutes |
 | `0 9 1 * *` | at 9:00 on the first of the month |
 
-`lyncb schedule:list` shows them. Each server runs the schedule: with two servers, a program runs twice.
+`lyncb schedule:list` shows them, and [Studio](studio.md#activity) when each runs next and how it went; **Run now** there
+runs one at once. Each server runs the schedule: with two servers, a program runs twice.
+
+- `LYN-RPC-THROW` makes a run fail, with its message in the log and in Studio. The other programs of that minute still
+  run.
+- An error of the COBOL runtime ends the process, and `lyncb serve` starts another one. That one doesn't run the
+  program again in the same minute.
+- A program that still runs when its minute comes again is left out that time.
+- Commit what you began: a transaction that is open at the end is undone.
 
 ## Long jobs
 

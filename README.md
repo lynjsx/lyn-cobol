@@ -60,7 +60,7 @@ make                              # bin/lyncb
 ```
 
 `lyncb check my-app` reports mistakes with file and line. `make test` runs all tests; it needs Node 22 or later, the
-`sqlite3` command, and Chrome for the browser tests.
+`sqlite3` command, `npm ci --ignore-scripts` in `tests/pages` once, and Chrome for the browser tests.
 
 ## Demos
 

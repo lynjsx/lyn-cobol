@@ -23,3 +23,17 @@
 - **Studio** has the page every Lyn port shares, with the database, the queue, the cache, migrations and the UI kit.
 - **Development tools:** Studio, reloading and the Admin Console without signing in are closed to visitors who come
   [through a tunnel or proxy](security.md#in-development). Sessions of the console's quick sign-in ended.
+- **The console through a tunnel** with `LYN_ADMIN_PASSWORD`, in development: name the tunnel in `LYN_ADMIN_HOSTS`. The
+  console answers a name it doesn't know with 403, which says what to write.
+- **Values longer than their field:** a list of SQL values that its field cut is no JSON any more. Such a statement
+  doesn't run (`RETURN-CODE` is -1, a query gives no rows) and the log says so; it used to run with NULL for each value.
+  `LYN-QUEUE-PUSH` gives -1 for such values.
+- **Numbers** that a `BINARY-LONG` can't hold: `LYN-RPC-ARG-INT` makes the call fail with 422 and "The number ... is too
+  large". It used to give the program another number. Read larger ones with `LYN-RPC-ARG-STR`.
+- **Cache in Redis:** keys start with `lyn:cache:`, and emptying the cache deletes only those. What was cached before
+  isn't found any more, and stays in Redis until it expires or you delete it.
+- **Schedules:** a program that ended the server's process isn't started again in the same minute.
+- **CRUD pages** that Studio writes leave out columns with passwords, tokens and other secrets. Pages it wrote before
+  are your files: look whether one shows such a column.
+- **Studio's demos** of other repositories run only where the system can confine them: [what they may
+  do](studio.md#demos-of-others).

@@ -69,7 +69,7 @@ public/, files programs write in storage/. Old projects with src/ and data/ stil
 - Other programs: @Endpoint(GET, "/api/x") @Init @Job("type") @Scheduled("30 8 * * 1-5") @Service
   @Admin(title="Members", type="table", group="People"): the Admin Console at /_lyn/admin; type is table, stats,
   chart, log, detail, form, import, action or custom; @Params make its form. Studio (/_lyn/studio) is for
-  development only.
+  development only: its Activity tab shows live events, runs a @Scheduled program now, and shows sent mail.
 
 ## Fields
 

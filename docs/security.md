@@ -83,7 +83,8 @@ proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
 ```
 
 Apache sends `X-Forwarded-For` by itself, and needs `ProxyPreserveHost On`. With an HTTP tunnel such as ngrok or
-cloudflared others see the app but none of these tools. To show them the Admin Console, set `LYN_ADMIN_PASSWORD`.
+cloudflared others see the app but none of these tools. To show them the Admin Console, set `LYN_ADMIN_PASSWORD`, and
+`LYN_ADMIN_HOSTS` to the tunnel's name.
 
 The console's quick sign-in is one click on an administrator's account, without a password. It is there while nothing
 else says who may come in: no `LYN_ADMIN_PASSWORD` or its hash, no `LYN_ADMIN_TOKEN`, no `admin.ability` in `lyn.json`.

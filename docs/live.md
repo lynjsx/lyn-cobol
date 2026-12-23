@@ -57,5 +57,6 @@ Nobody, until `LYN-LIVE-ALLOW` says so:
 
 - The browser asks every few seconds. Other programs can read a stream at `/_lyn/live?channel=score&stream=1`.
 - The value is not stored. For a new visitor, read the current one from the database in the page.
+- [Studio](studio.md#activity) shows the channels and the last events, and can send one.
 - Messages are kept in the memory of one server. Two servers don't hear each other, and a job in `lyncb queue:work`
   can't send to the pages.
