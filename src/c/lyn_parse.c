@@ -846,6 +846,16 @@ static LynVal *bin(const char *op, LynVal *l, LynVal *r) {
     return n;
 }
 
+/* a + b + c is read in a loop, but as a tree it is as deep as it is long, and whoever goes through it later goes down to
+ * its end. One in another adds up, one beside another doesn't: chain() before the first part, link_() after each
+ * operator, chained() at the end. */
+static int chain(LynParser *p) { int before = p->high; p->high = 0; return before; }
+static LynVal *link_(LynParser *p, LynVal *n) {
+    if (++p->high > 500) fail(p, p->pos, "SYNTAX", "This is too long: put a part of it in a field of its own");
+    return n;
+}
+static LynVal *chained(LynParser *p, int before, LynVal *n) { if (before > p->high) p->high = before; return n; }
+
 static bool is_lambda(LynParser *p) {
     size_t i = p->pos + 1;
     while (i < p->len && (isalnum((unsigned char)TEXT(p)[i]) || strchr(" \t\r\n,_$", TEXT(p)[i]))) i++;
@@ -951,6 +961,7 @@ static LynVal *primary(LynParser *p) {
 }
 
 static LynVal *postfix(LynParser *p) {
+    int before = chain(p);
     LynVal *n = primary(p);
     while (!p->bad) {
         size_t st = p->pos;
@@ -968,14 +979,14 @@ static LynVal *postfix(LynParser *p) {
             lyn_obj_set(m, "obj", n);
             lyn_obj_set_str(m, "prop", prop);
             free(prop);
-            n = m;
+            n = link_(p, m);
         } else if (c == '[') {
             p->pos++;
             LynVal *m = with_pos(lyn_node("index"), st);
             lyn_obj_set(m, "obj", n);
             lyn_obj_set(m, "idx", lyn_parse_expr(p));
             want(p, "]", "after the key");
-            n = m;
+            n = link_(p, m);
         } else if (c == '(') {
             p->pos++;
             LynVal *m = with_pos(lyn_node("call"), (size_t)lyn_obj_get_int(n, "pos", (int64_t)st)), *args = lyn_arr();
@@ -989,10 +1000,10 @@ static LynVal *postfix(LynParser *p) {
                 else if (pk(p, 0) != ')' && !p->cobol) break;
             }
             want(p, ")", "after the values");
-            n = m;
+            n = link_(p, m);
         } else break;
     }
-    return n;
+    return chained(p, before, n);
 }
 
 static LynVal *unary(LynParser *p) {
@@ -1019,24 +1030,26 @@ static LynVal *unary(LynParser *p) {
 }
 
 static LynVal *mul(LynParser *p) {
+    int before = chain(p);
     LynVal *l = unary(p);
     for (skip(p); !p->bad && ((pk(p, 0) == '*' && pk(p, 1) != '*') || (pk(p, 0) == '/' && pk(p, 1) != '>') || pk(p, 0) == '%'); skip(p)) {
         char op[2] = {TEXT(p)[p->pos++], 0};
-        l = bin(op, l, unary(p));
+        l = link_(p, bin(op, l, unary(p)));
     }
-    return l;
+    return chained(p, before, l);
 }
 
 static LynVal *add(LynParser *p) {
+    int before = chain(p);
     LynVal *l = mul(p);
     for (skip(p); !p->bad; skip(p)) {
         char c = pk(p, 0);
         if (c != '+' && c != '-' && !(c == '&' && pk(p, 1) != '&')) break;
         p->pos++;
         char op[2] = {c, 0};
-        l = bin(op, l, mul(p));
+        l = link_(p, bin(op, l, mul(p)));
     }
-    return l;
+    return chained(p, before, l);
 }
 
 /* = == != <> < > <= >= and the words: IS [NOT] EQUAL TO, GREATER THAN OR EQUAL TO, LESS THAN */
@@ -1095,11 +1108,12 @@ static LynVal *class_test(LynParser *p, LynVal *l) {
 }
 
 static LynVal *rel(LynParser *p) {
+    int before = chain(p);
     LynVal *l = add(p);
     const char *op;
     if (!p->bad) l = class_test(p, l);
-    while (!p->bad && (op = relop(p))) l = bin(op, l, add(p));
-    return l;
+    while (!p->bad && (op = relop(p))) l = link_(p, bin(op, l, add(p)));
+    return chained(p, before, l);
 }
 
 /* COBOL's short form: A = 1 OR 2, A > 1 AND < 5 */
@@ -1114,37 +1128,41 @@ static LynVal *short_form(LynParser *p, const LynVal *prev) {
     return r;
 }
 
-static LynVal *and_(LynParser *p, const LynVal *before) {
-    LynVal *l = before ? short_form(p, before) : rel(p);
+static LynVal *and_(LynParser *p, const LynVal *left) {
+    int before = chain(p);
+    LynVal *l = left ? short_form(p, left) : rel(p);
     while (!p->bad && ((skip(p), pk(p, 0) == '&' && pk(p, 1) == '&') || see(p, "AND"))) {
         p->pos += pk(p, 0) == '&' ? 2 : 3;
-        l = bin("&&", l, short_form(p, l));
+        l = link_(p, bin("&&", l, short_form(p, l)));
     }
-    return l;
+    return chained(p, before, l);
 }
 
 static LynVal *or_(LynParser *p) {
+    int before = chain(p);
     LynVal *l = and_(p, NULL);
     while (!p->bad) {
         skip(p);
         const char *op = pk(p, 0) == '|' && pk(p, 1) == '|' ? "||" : pk(p, 0) == '?' && pk(p, 1) == '?' ? "??" : see(p, "OR") ? "||" : NULL;
         if (!op) break;
         p->pos += 2;
-        l = bin(op, l, and_(p, strcmp(op, "||") == 0 ? l : NULL));
+        l = link_(p, bin(op, l, and_(p, strcmp(op, "||") == 0 ? l : NULL)));
     }
-    return l;
+    return chained(p, before, l);
 }
 
 LynVal *lyn_parse_expr(LynParser *p) {
     LynVal *c = or_(p);
     skip(p);
     if (p->bad || p->cobol || pk(p, 0) != '?') return c;
+    p->depth++; /* how deep is too deep: unary() says */
     p->pos++;
     LynVal *n = lyn_node("tern");
     lyn_obj_set(n, "cond", c);
     lyn_obj_set(n, "then", lyn_parse_expr(p));
     want(p, ":", "between the two values of ?");
     lyn_obj_set(n, "else", lyn_parse_expr(p));
+    p->depth--;
     return n;
 }
 

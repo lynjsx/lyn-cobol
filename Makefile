@@ -68,9 +68,12 @@ build/lyn_batteries_test: tests/run_batteries.c build/liblyncob.a
 build/lyn_devtools_test: tests/run_devtools.c build/liblyncob.a
 	$(CC) $(CFLAGS) $(EXPORT) $< $(FORCE_LIB) -L$(BREW_LIB) -lcob $(LDFLAGS) $(COV_LD) -o $@
 
+build/lyn_broken_test: tests/run_broken.c build/liblyncob.a
+	$(CC) $(CFLAGS) $(EXPORT) $< $(FORCE_LIB) -L$(BREW_LIB) -lcob $(LDFLAGS) $(COV_LD) -o $@
+
 # The C tests, then every tests/test_*.mjs (Node 22 or later; those with a page also need Chrome)
-test: bin/lyncb build/lyn_test build/lyn_batteries_test build/lyn_devtools_test
-	@bad=; for t in ./build/lyn_test ./build/lyn_batteries_test ./build/lyn_devtools_test $(wildcard tests/test_*.mjs); do \
+test: bin/lyncb build/lyn_test build/lyn_batteries_test build/lyn_devtools_test build/lyn_broken_test
+	@bad=; for t in ./build/lyn_test ./build/lyn_batteries_test ./build/lyn_devtools_test ./build/lyn_broken_test $(wildcard tests/test_*.mjs); do \
 		case $$t in *.mjs) node $$t;; *) $$t;; esac || bad="$$bad $$t"; done; \
 	if [ -n "$$bad" ]; then echo "Failed:$$bad"; exit 1; fi
 
@@ -78,7 +81,7 @@ test: bin/lyncb build/lyn_test build/lyn_batteries_test build/lyn_devtools_test
 # Starts from nothing, so that no file is counted from an older build.
 coverage:
 	rm -rf build bin/lyncb
-	$(MAKE) COVERAGE=1 bin/lyncb build/lyn_test build/lyn_batteries_test build/lyn_devtools_test
+	$(MAKE) COVERAGE=1 bin/lyncb build/lyn_test build/lyn_batteries_test build/lyn_devtools_test build/lyn_broken_test
 	-$(MAKE) COVERAGE=1 test
 	node tools/coverage.mjs $(COVERAGE_ARGS)
 

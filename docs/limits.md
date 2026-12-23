@@ -17,6 +17,8 @@ Files in `public/` and `/_lyn/health` don't wait.
 | calls in one batch from the browser | 100 |
 | live channels in one request | 32 |
 | a line of COBOL | 512 characters |
+| `IF`, `PERFORM` and `EVALUATE` in one another | 200 deep |
+| one expression in markup | 500 operators in a row, 400 brackets or `? :` in one another |
 
 ## Fields have a size
 

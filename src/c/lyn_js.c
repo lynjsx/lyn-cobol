@@ -248,6 +248,7 @@ static void expr(E *e, const LynVal *n, LynBuf *b) {
             lynbuf_putc(b, ')');
             return;
         }
+        if (!strcmp(k, "call") && !IS(lyn_obj_get(n, "callee"), "member")) { lynbuf_puts(b, "null"); return; } /* path() would ask here again */
         all_of(path(e, n, b));
         return;
     }

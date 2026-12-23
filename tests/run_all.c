@@ -254,6 +254,25 @@ static void test_db_auth_rbac(void) {
     };
     CHECK(lyn_migrator_run(db, migs, 1) == 1, "Migrator applies 001_items");
     CHECK(lyn_migrator_run(db, migs, 1) == 0, "Migrator idempotent on second run");
+    /* back: the last batch only, the newest first; one that can't go back stays applied */
+    LynMigration three[] = {migs[0], {"002_tags", "CREATE TABLE tags (item INTEGER);", "DROP TABLE tags;"}, {"003_tag_of", "CREATE VIEW tag_of AS SELECT item FROM tags; CREATE TABLE marks (tag INTEGER);", "SELECT item FROM tag_of; DROP VIEW tag_of; DROP TABLE marks;"}};
+    CHECK(lyn_migrator_run(db, three, 3) == 2 && lyn_migrator_rollback(db, three, 3), "Two more, and back again");
+    LynVal *st = lyn_migrator_status(db, three, 3), *left = lyn_db_query(db, "SELECT name FROM sqlite_master WHERE name IN ('items', 'tags', 'tag_of', 'marks')", NULL);
+    CHECK(lyn_obj_get_bool(lyn_arr_get(st, 0), "applied", false) && !lyn_obj_get_bool(lyn_arr_get(st, 1), "applied", true) && !lyn_obj_get_bool(lyn_arr_get(st, 2), "applied", true), "The batch before stays");
+    CHECK(lyn_arr_len(left) == 1 && strcmp(lyn_obj_get_str(lyn_arr_get(left, 0), "name", ""), "items") == 0, "And nothing of the last one is left");
+    lyn_free(st); lyn_free(left);
+    three[2].down_sql = "DROP TABLE not_there;";
+    db->quiet = true;
+    CHECK(lyn_migrator_run(db, three, 3) == 2 && !lyn_migrator_rollback(db, three, 3) && strstr(db->last_err, "not_there"), "A part that fails: it says so");
+    db->quiet = false;
+    st = lyn_migrator_status(db, three, 3);
+    CHECK(lyn_obj_get_bool(lyn_arr_get(st, 2), "applied", false) && lyn_obj_get_bool(lyn_arr_get(st, 1), "applied", false), "And it still counts as applied");
+    lyn_free(st);
+    three[2].down_sql = NULL; /* nothing to undo */
+    CHECK(lyn_migrator_rollback(db, three, 3) && lyn_migrator_run(db, three, 1) == 0, "One without a way back is only forgotten");
+    LynDb *empty = lyn_db_open(":memory:");
+    CHECK(lyn_migrator_rollback(empty, three, 3), "Nothing to go back to");
+    lyn_db_close(empty);
 
     LynModelSchema closed_schema = { "items", "id", NULL, NULL };
     LynVal *a1 = lyn_obj(); lyn_obj_set_str(a1, "name", "x"); lyn_obj_set_int(a1, "is_admin", 1);
@@ -413,6 +432,70 @@ static void test_batteries(void) {
 /* =========================================================================
  * 5. .lyncb Compiler (H-03, H-14 sendOnly, 0-byte static JS, GnuCOBOL syntax) & LSP
  * ========================================================================= */
+/* What the compiler says first about a program with this code and this markup (on line 12 when there is no code), as "line: text"; "" when nothing is wrong */
+static const char *first_error(const char *code, const char *markup) {
+    static char out[600];
+    LynBuf b;
+    lynbuf_init(&b);
+    lynbuf_appendf(&b, "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. X.\n       DATA DIVISION.\n       WORKING-STORAGE SECTION.\n       01 WS-T.\n          05 WS-E            PIC X(9)    OCCURS 5 TIMES.\n"
+        "       01 WS-S               PIC X(30)   VALUE \"abc\" IS STATE.\n       01 WS-J               PIC X(200)  VALUE \"[]\" IS STATE IS JSON.\n       01 WS-N               PIC 9(4)    VALUE 1 IS STATE.\n"
+        "       PROCEDURE DIVISION.\n%s           RETURN (\n               <p>%s</p>\n           ).\n", code, markup);
+    LynCompileResult *r = lyn_compile_source(b.data, "ui/X.lyncb");
+    const LynVal *e = lyn_arr_get(r->errors, 0);
+    out[0] = '\0';
+    if (e) snprintf(out, sizeof(out), "%lld: %s", (long long)lyn_obj_get_int(e, "line", 0), lyn_obj_get_str(e, "message", ""));
+    if (r->ok == (e != NULL)) snprintf(out, sizeof(out), "refused without a reason, or accepted with one");
+    lyn_compile_free(r);
+    lynbuf_free(&b);
+    return out;
+}
+
+/* What isn't allowed is told with its line, and nothing makes the compiler go round in circles or use up its stack: each of these did, or read what was freed */
+static void test_compiler_mistakes(void) {
+    static const char TABLES[] = "tables don't work in markup. Put the value in a field of its own, or use JSON in a PIC X field with IS JSON";
+    static const struct { const char *code, *before, *again; int times; const char *after, *want; } M[] = {
+        {"", "{ws-e}", "", 0, "", "12: WS-E is in a table (OCCURS): put what you want to show in a field of its own, or as JSON in a PIC X field with IS JSON"},
+        {"", "{Ws-T}", "", 0, "", "12: WS-T is a group: put what you want to show in a field of its own, or as JSON in a PIC X field with IS JSON"},
+        {"", "{WS-E(1)}", "", 0, "", "12: WS-E(...): "}, {"", "{WS-S(1:3)}", "", 0, "", "12: Expected ) after the values"},
+        /* a value isn't a function */
+        {"", "{WS-J[0](1)}", "", 0, "", "12: This can't be called"}, {"", "{WS-J.a(1)(2)}", "", 0, "", "12: This can't be called"}, {"", "{(WS-N + 1)(2)}", "", 0, "", "12: This can't be called"},
+        {"", "{FUNCTION TRIM(WS-S)(1)}", "", 0, "", "12: This can't be called"}, {"", "{FUNCTION UPPER-CASE(WS-S)(1:2)}", "", 0, "", "12: Expected ) after the values"}, {"", "{(WS-N = 1 ? WS-J : WS-S)(1)}", "", 0, "", "12: This can't be called"},
+        {"", "{WS-J.map((x) => <b>{x[0](1)}</b>)}", "", 0, "", "12: This can't be called"}, {"", "{Object.keys(WS-J)(1)}", "", 0, "", "12: This can't be called"}, {"", "{\"a\"(1)}", "", 0, "", "12: This can't be called"},
+        /* more values than the program takes, and one of them follows the state */
+        {"           CALL \"LYN-DB-ONE\" USING \"SELECT 1\" \"[]\" WS-S WS-S WS-S WS-S WS-S WS-S\n", "{WS-S}", "", 0, "", "11: LYN-DB-ONE takes 3 values, and here are 8"},
+        {"           CALL \"LYN-RPC-ARG-STR\" USING 4294967297 WS-S\n", "{WS-S}", "", 0, "", "11: X has no value 4294967297: name its values above it, for example *> @Params(id: int, name: string)"},
+        /* long and deep: so far, and no further */
+        {"", "{", "WS-N + ", 400, "1}", ""}, {"", "{", "WS-N + ", 600, "1}", "12: This is too long: put a part of it in a field of its own"},
+        {"", "{WS-J", ".a", 400, "}", ""}, {"", "{WS-J", "[0]", 60000, "}", "12: This is too long: put a part of it in a field of its own"},
+        {"", "{", "WS-N = 1 ? ", 60000, "1}", "12: This is nested too deep"}, {"", "{", "(", 60000, "1}", "12: This is nested too deep"},
+    };
+    for (size_t i = 0; i < sizeof(M) / sizeof(*M); i++) {
+        LynBuf b;
+        lynbuf_init(&b);
+        lynbuf_puts(&b, M[i].before);
+        for (int k = 0; k < M[i].times; k++) lynbuf_puts(&b, M[i].again);
+        lynbuf_puts(&b, M[i].after);
+        const char *got = first_error(M[i].code, b.data);
+        bool same = strcmp(M[i].want, "12: WS-E(...): ") == 0 ? strncmp(got, M[i].want, 15) == 0 && strcmp(got + 15, TABLES) == 0 : strcmp(got, M[i].want) == 0;
+        if (!same) fprintf(stderr, "  %.60s... %d times: \"%s\"\n", b.data, M[i].times, got);
+        CHECK(same, M[i].times ? M[i].again : M[i].before);
+        lynbuf_free(&b);
+    }
+    static const struct { const char *first, *last; } NEST[] = {{"           IF WS-N = 1\n", "           END-IF\n"}, {"           PERFORM UNTIL WS-N = 1\n", "           END-PERFORM\n"}, {"           EVALUATE WS-N WHEN 1\n", "           END-EVALUATE\n"}};
+    for (size_t i = 0; i < sizeof(NEST) / sizeof(*NEST); i++) for (int deep = 200; deep <= 60000; deep = deep == 200 ? 201 : deep == 201 ? 60000 : 60001) {
+        LynBuf b;
+        lynbuf_init(&b);
+        for (int k = 0; k < deep; k++) lynbuf_puts(&b, NEST[i].first);
+        lynbuf_puts(&b, "           CONTINUE\n");
+        for (int k = 0; k < deep; k++) lynbuf_puts(&b, NEST[i].last);
+        const char *got = first_error(b.data, "{WS-N}");
+        bool same = strcmp(got, deep == 200 ? "" : "211: These statements are nested more than 200 deep: put the inner ones in a paragraph of their own") == 0;
+        if (!same) fprintf(stderr, "  %d times: \"%s\"\n", deep, got);
+        CHECK(same, NEST[i].first);
+        lynbuf_free(&b);
+    }
+}
+
 static void test_compiler_and_lsp(void) {
     printf("[5] .lyncb Compiler (Valid COBOL + JSX, H-03, H-14 sendOnly, 0-byte static JS, cobc) & LSP 3.17...\n");
     LynCompileResult *r1 = lyn_compile_source(
@@ -441,6 +524,7 @@ static void test_compiler_and_lsp(void) {
         "       END PROGRAM BAD3.\n", "bad3.lyncb");
     CHECK(!r3->ok && strcmp(lyn_obj_get_str(lyn_arr_get(r3->errors, 0), "code", ""), "H-03") == 0, "H-03 rejects html={} with children");
     lyn_compile_free(r3);
+    test_compiler_mistakes();
 
     /* User's exact approved COBOL + JSX TICKETS component */
     LynCompileResult *rt = lyn_compile_source(

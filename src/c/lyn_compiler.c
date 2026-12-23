@@ -638,7 +638,7 @@ static void procedure_division(PS *ps) {
 
 /* Nodes: {k:"do",s,e} a statement; {k:"if",cs,ce,then,else}; {k:"case",s,e,whens:[{conds:[{s,e}],body}]};
  * {k:"view",v}; {k:"run",name,s,e} PERFORM of a paragraph; {k:"loop",s,e,body}; {k:"call",c}; {k:"end"}; {k:"go"} */
-typedef struct { PS *ps; LynVal *p; size_t pos, end; bool dot, odd; } FL;
+typedef struct { PS *ps; LynVal *p; size_t pos, end; bool dot, odd; int depth; } FL;
 
 static LynTok fnext(FL *f) { LynTok t = lyn_next_token(&f->ps->m->src, f->pos, f->end, false); f->pos = t.end; return t; }
 static LynTok flook(FL *f) { return lyn_next_token(&f->ps->m->src, f->pos, f->end, false); }
@@ -778,6 +778,10 @@ static void statement_flow(FL *f, LynVal *out, LynTok t) {
 
 static LynVal *block(FL *f) {
     LynVal *out = lyn_arr();
+    if (++f->depth > 201) { /* (the paragraph itself is the first) */
+        ERR(f->ps->m, f->pos, "SYNTAX", "These statements are nested more than 200 deep: put the inner ones in a paragraph of their own");
+        f->pos = f->end;
+    }
     while (!f->dot) {
         LynTok t = flook(f);
         if (t.type == LYN_T_EOF) break;
@@ -788,11 +792,12 @@ static LynVal *block(FL *f) {
         if (t.type != LYN_T_WORD) continue;
         statement_flow(f, out, t);
     }
+    f->depth--;
     return out;
 }
 
 static void read_flow(PS *ps, LynVal *p) {
-    FL f = {ps, p, (size_t)INT(p, "body"), (size_t)INT(p, "body_end"), false, false};
+    FL f = {ps, p, (size_t)INT(p, "body"), (size_t)INT(p, "body_end"), false, false, 0};
     LynVal *paras = lyn_obj_get(p, "paras"), *list = lyn_arr();
     lyn_obj_set(p, "flow", list);
     while (f.pos < f.end) {
@@ -1206,9 +1211,9 @@ static void link_calls(Link *L, LynModule *m, LynVal *p) {
             link_host_call(m, p, c, h);
             const LynVal *a0 = AT(lyn_obj_get(c, "args"), 0);
             if (strncmp(h->name, "LYN-RPC-ARG", 11) == 0 && !strcmp(KIND(a0), "number") && strcmp(KIND(p), "helper") != 0 && !lyn_obj_has(lyn_obj_get(p, "anns"), "Job")) {
-                int want = atoi(m->src.text + INT(a0, "s"));
+                long want = strtol(m->src.text + INT(a0, "s"), NULL, 10);
                 if (want < 1 || (size_t)want > np)
-                    ERR(m, INT(c, "pos"), "CALL", "%s has no value %d: name its values above it, for example *> @Params(id: int, name: string)", STR(p, "name"), want);
+                    ERR(m, INT(c, "pos"), "CALL", "%s has no value %ld: name its values above it, for example *> @Params(id: int, name: string)", STR(p, "name"), want);
             }
             if ((!strcmp(h->name, "LYN-PERM-GRANT-ROLE")) && LEN(lyn_obj_get(c, "args")) == 2) {
                 const LynVal *a1 = AT(lyn_obj_get(c, "args"), 1);
@@ -1282,6 +1287,7 @@ static void rx_id(RX *r, LynVal *n) {
             return;
         }
         lyn_obj_set_str(n, "name", STR(f, "name"));
+        name = STR(n, "name"); /* (the one from before is gone) */
         if (BOOL(f, "occurs") || !strcmp(t, "group")) ERR(r->m, pos, "DATA", "%s is %s: put what you want to show in a field of its own, or as JSON in a PIC X field with IS JSON", name, BOOL(f, "occurs") ? "in a table (OCCURS)" : "a group");
         else if (!strcmp(t, "float") || !strcmp(t, "other") || INT(f, "digits") > 19 || INT(f, "dec") > 9 || BOOL(f, "twice"))
             ERR(r->m, pos, "DATA", "%s can't be shown: %s", name, BOOL(f, "twice") ? "there are two fields with this name" : "MOVE it to a PIC 9 or PIC X field first");
@@ -1837,7 +1843,7 @@ static bool taint(TA *t, LynVal *list, bool live) {
             bool in_live = false;
             for (size_t j = 0; j < LEN(args); j++) {
                 const LynVal *f = lyn_field(t->p, STR(AT(args, j), "name"));
-                if (f && is_live_field(f) && (*sig ? !host_out(sig[j]) : true)) in_live = true;
+                if (f && is_live_field(f) && (!*sig || (j < strlen(sig) && !host_out(sig[j])))) in_live = true;
             }
             /* A CALL that asks the server something gives the value of when the page was drawn. One that only
              * works something out follows the state like any other statement. */
@@ -2424,7 +2430,7 @@ static void describe(LynCompileResult *res) {
             lyn_obj_set(o, "calls", lyn_clone(lyn_obj_get(p, "rpc")));
             lyn_obj_set_bool(o, "is_reactive", BOOL(p, "reactive"));
             LynVal *send = lyn_arr(), *st = lyn_arr();
-            if (BOOL(p, "reactive")) {
+            if (BOOL(p, "reactive") && !LEN(res->errors)) { /* (what was refused can't be written as browser code) */
                 LynVal *code = lyn_emit_component(m, p, NULL, -1, STR(p, "qname"));
                 static const char *const N[] = {"needs_blocks", "needs_context", "needs_server", "needs_live", NULL};
                 copy_keys(o, code, N);
