@@ -101,11 +101,17 @@ try {
 } finally { await s.stop(); }
 
 s = await serve(team, PORT, { env: { ...DEV, LYN_ADMIN_PASSWORD: PASSWORD } });
+const tunnel = TUNNELS.find(h => h.length > 4), NAME = tunnel.find(h => /^Host:/i.test(h)).slice(5).trim();
 try {
-  const tunnel = TUNNELS.find(h => h.length > 4);
   const again = await raw(s, QUICK[0], [X], { body: QUICK[1] });
   same([again.status, again.cookie], [403, ''], 'no quick sign-in while a password is set');
   same((await raw(s, 'POST /_lyn/rpc', ['X-Lyn-Rpc: 1', `Cookie: ${quick}`], { body: '{"fn":"forAdmin","args":[]}' })).status, 401, 'and its older sessions are over');
+  const shut = await raw(s, 'GET /_lyn/admin', tunnel);
+  check(shut.status === 403 && shut.text.includes(`LYN_ADMIN_HOSTS=${NAME}`), 'in development a password alone does not open the console to another host name', shut.text.slice(0, 300));
+} finally { await s.stop(); }
+
+s = await serve(team, PORT, { env: { ...DEV, LYN_ADMIN_PASSWORD: PASSWORD, LYN_ADMIN_HOSTS: NAME } });
+try {
   const page = await raw(s, 'GET /_lyn/admin', tunnel);
   check(page.status === 200 && page.text.includes('id="admin-login-form"') && !page.text.includes('People'), 'through a tunnel the console asks for the password', page.text.slice(0, 300));
   const inside = await raw(s, 'POST /_lyn/admin/api/login', [X, ...tunnel], { body: JSON.stringify({ username: 'admin', password: PASSWORD }) });

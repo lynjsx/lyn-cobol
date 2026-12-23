@@ -1582,6 +1582,11 @@ int lyn_studio_print_demo(const char *dir) {
     dup2(STDERR_FILENO, STDOUT_FILENO);
     char why[300] = "";
     if (!lyn_sandbox_works(why, sizeof(why))) { fprintf(stderr, "%s\n", why); return DEMO_OPEN; }
+    char whole[PATH_MAX], tmp[PATH_MAX + 8]; /* where cobc may write, also when nobody set TMPDIR to it before */
+    if (realpath(dir, whole)) {
+        snprintf(tmp, sizeof(tmp), "%s/tmp", whole);
+        if (lyn_mkdir_p(tmp)) setenv("TMPDIR", tmp, 1);
+    }
     lyn_cobc_reads_only(dir);
     lyn_app_before_load = demo_is_compiled;
     LynApp *d = lyn_app_load(dir, &errors);

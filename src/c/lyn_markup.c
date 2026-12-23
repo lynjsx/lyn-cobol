@@ -759,7 +759,7 @@ static Drawn draw(Ev *e, Local *l, const LynVal *n, LynBuf *b) {
         else {
             lynbuf_putc(b, '>');
             if (inner && html) lynbuf_puts(b, inner);
-            else if (inner) { if (*inner == '\n') lynbuf_putc(b, '\n'); put_text(inner, b); }
+            else if (inner) { if (*inner == '\n' || *inner == '\r') lynbuf_putc(b, '\n'); put_text(inner, b); } /* browsers leave out the first line break */
             else if (in.data) lynbuf_append(b, in.data, in.len);
             lynbuf_appendf(b, "</%s>", tag);
         }

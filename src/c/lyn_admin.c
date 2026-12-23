@@ -417,12 +417,12 @@ static void forbidden_page(const LynApp *app, LynHttpResponse *resp, const char 
  * ========================================================================= */
 
 /* The Host: names that can't be pointed here by another site's DNS. In development also when a password is set: it doesn't
- * stop another site's page from reaching this computer under a name of its own. With an ability, or a password on a
- * server, only LYN_ADMIN_HOSTS counts, if it names any. */
+ * stop another site's page from reaching this computer under a name of its own. With an ability, the token of a script, or
+ * a password on a server, only LYN_ADMIN_HOSTS counts, if it names any. */
 static bool host_refused(const LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
     const char *raw = lyn_http_header(headers_of(rc), "Host");
     char *list = env_str(app, "LYN_ADMIN_HOSTS");
-    bool have_list = list != NULL, any_name = ability_of(app) || (guarded(app) && lyn_env_is_prod(&app->env));
+    bool have_list = list != NULL, any_name = ability_of(app) || token_passes(app, rc) || (guarded(app) && lyn_env_is_prod(&app->env));
     free(list);
     if (any_name && !have_list) return false;
     if (!raw || !*raw) return false;
