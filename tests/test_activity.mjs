@@ -64,7 +64,7 @@ const NO_FILE = `*> @Scheduled("0 0 1 1 *")
 `;
 const TASKS = [
   task('NIGHTLY', '0 3 * * *', note('nightly')),
-  task('NEVER', '0 0 31 2 *', `           DISPLAY "printed by a task"\n           DISPLAY "and on stderr" UPON SYSERR\n${note('never')}`),
+  task('NEVER', '0 0 31 2 *', `           DISPLAY "printed by a task"\n           DISPLAY "and on stderr" UPON SYSERR\n${note('never')}\n           MOVE 8 TO RETURN-CODE`),
   task('FAILS', '0 0 29 2 *', `${note('undone')}\n${SECRETS}\n           CALL "LYN-RPC-THROW" USING WS-WHY`, WHY),
   task('CRASHES', '0 0 1 1 *', ...CRASH),
   NO_FILE,
@@ -75,7 +75,7 @@ const TASKS = [
   task('NO-WORDS', '0 0 1 1 *', '           CALL "LYN-RPC-THROW" USING " "'),
   task('WRITES', '0 0 1 1 *', '           CALL "LYN-MAIL-SEND" USING "ann@example.com" "From a task" "x" WS-OK', '       01 WS-OK              BINARY-LONG VALUE 0.'),
   task('MINUTE', '* * * * *', note('minute')),
-  program('LETTER', '       01 WS-SUBJECT         PIC X(60)   VALUE SPACES.\n       01 WS-OK              BINARY-LONG VALUE 0.', '           CALL "LYN-RPC-ARG-STR" USING 1 WS-SUBJECT\n           CALL "LYN-MAIL-SEND" USING "ben@example.com" WS-SUBJECT "by a worker" WS-OK\n           GOBACK.', '*> @Job("letter")\n'),
+  program('LETTER', '       01 WS-SUBJECT         PIC X(60)   VALUE SPACES.\n       01 WS-OK              BINARY-LONG VALUE 0.', '           CALL "LYN-RPC-ARG-STR" USING 1 WS-SUBJECT\n           CALL "LYN-MAIL-SEND" USING "ben@example.com" WS-SUBJECT "by a worker" WS-OK\n           MOVE 8 TO RETURN-CODE\n           GOBACK.', '*> @Job("letter")\n'),
   program('BYTES-JOB', WHY, `           STRING "${ADDRESS} " "password='a b' ${TOKEN}" DELIMITED BY SIZE INTO WS-WHY\n           CALL "LYN-RPC-THROW" USING WS-WHY\n           GOBACK.`, '*> @Job("bytes")\n'),
   program('HALF', '       01 WS-P               BINARY-LONG VALUE 50.', `           CALL "LYN-JOB-PROGRESS" USING WS-P "at ${ADDRESS}"\n           GOBACK.`, '*> @Job("half")\n'),
 ].join('\n');
@@ -238,7 +238,7 @@ try {
     same([r.status, r.json.error], [status, error], `Run now of ${JSON.stringify(id)}`);
   }
   let r = await go('NEVER');
-  same([r.ok, r.status, r.error, typeof r.durationMs], [true, 'ran', null, 'number'], 'Run now of a task that is never due');
+  same([r.ok, r.status, r.error, typeof r.durationMs], [true, 'ran', null, 'number'], 'Run now of a task that is never due: it ran, whatever its RETURN-CODE is');
   same(String(r.durationMs).split('.')[1]?.length > 2, false, 'its time has two decimals at most');
   check(s.log.includes('printed by a task') && s.log.includes('and on stderr'), 'what it prints is in the server\'s log', s.log);
   same(await effects('never'), '1', 'it did its work once');
@@ -567,6 +567,11 @@ s = await serve(dir, PORT, { env: { LYN_JOBS: 'off' } });
 try {
   const r = (await post('schedules/run', { id: '0:NIGHTLY' })).json;
   same([r.status, /in memory/.test(r.error)], ['skipped', true], 'a task isn\'t run where it would find another database');
+  const worker = await run(['queue:work', dir, '--once']);
+  same([worker.code, /keeps its database in memory/.test(worker.out)], [1, true], 'nor would a worker beside the server find its jobs');
+  await call('/api/push', { job: 'half' });
+  const q = await post('queue/work', {});
+  same([q.status, q.json.processed, q.json.stats.pending], [200, 1, 0], 'Studio works on the queue of this server');
 } finally { await s.stop(); }
 dir = app('activity-no-database', { 'ui/pages/Index.lyncb': FILES['ui/pages/Index.lyncb'], 'ui/Tasks.lyncb': `${task('NIGHTLY', '0 3 * * *', '           CONTINUE')}\n${task('CLEARS', '0 0 1 1 *', '           CALL "SYSTEM" USING "rm -r .lyn-cache/studio"')}` }, { database: undefined });
 s = await serve(dir, PORT, { env: { LYN_JOBS: 'off' } });

@@ -21,12 +21,12 @@ const team = app('visitor-team', { ...files, 'ui/Start.lyncb': program('START-UP
            GOBACK.`, '*> @Init\n') }, { database: 'database/app.sqlite', auth: { table: 'users' } });
 const lan = Object.values(os.networkInterfaces()).flat().find(a => a?.family === 'IPv4' && !a.internal)?.address;
 
-/** One request as it is written here: headers may come twice. to: the address it is sent to, and so comes from */
-const raw = (s, line, headers, { body = '', to = '127.0.0.1' } = {}) => new Promise((ready, fail) => {
+/** One request as it is written here: headers may come twice. to: the address it is sent to, and so comes from; named: with a Host */
+const raw = (s, line, headers, { body = '', to = '127.0.0.1', http = '1.1', named = true } = {}) => new Promise((ready, fail) => {
   const c = net.connect(s.port, to);
   let got = '';
   c.setTimeout(20000, () => c.destroy(new Error(`no answer to ${line}`)));
-  c.on('connect', () => c.write(Buffer.from(`${line} HTTP/1.1\r\n${headers.some(h => /^host:/i.test(h)) ? '' : `Host: localhost:${s.port}\r\n`}${headers.map(h => `${h}\r\n`).join('')}` +
+  c.on('connect', () => c.write(Buffer.from(`${line} HTTP/${http}\r\n${!named || headers.some(h => /^host:/i.test(h)) ? '' : `Host: localhost:${s.port}\r\n`}${headers.map(h => `${h}\r\n`).join('')}` +
     `${body ? `Content-Type: application/json\r\nContent-Length: ${body.length}\r\n` : ''}\r\n${body}`, 'latin1')));
   const end = () => { c.destroy(); ready({ status: Number(got.split(' ')[1]) || 0, text: got, cookie: got.match(/^set-cookie: ([^;]+)/im)?.[1] || '' }); };
   c.on('data', d => { got += d.toString('latin1'); if (/^content-type: text\/event-stream/im.test(got)) end(); }); // it wouldn't end
@@ -98,6 +98,24 @@ try {
   const back = await as('stop', '{}', sam);
   same([await run(back), await run(back, ['X-Real-IP: 203.0.113.7'])], [200, 401], 'and back');
   quick = back;
+
+  // Names that are no text, headers that are there twice, and headers that somebody tries to hide
+  const studio = async (more, options) => (await raw(s, 'GET /_lyn/studio/api/overview', [XS, ...more], options)).status, login = async (more, options = {}) => (await raw(s, QUICK[0], [X, ...more], { body: QUICK[1], ...options })).status;
+  for (const j of ['\xff\xfe', 'localhost\0', 'localhost\xc3', '\xed\xa0\x80', 'local\0host', 'localhost\x7f', '\0', '\xe2\x98', '\xe2\x80\xaelocalhost', '<script>', 'a b', 'a'.repeat(9000), `${'a'.repeat(245)}.localhost.evil.test`]) {
+    const got = [await studio([`Host: ${j}`]), await login([`Host: ${j}`]), await studio([`Origin: http://${j}`]), await login([`Origin: http://${j}`]), await studio([`Sec-Fetch-Site: same-origin${j}`]), await studio([`X-Forwarded-For: ${j}`]), await login([`X-Forwarded-Host: ${j}`])];
+    check(got.every(c => c === 400 || c === 403), `Host, Origin, Sec-Fetch-Site and what a proxy adds with ${JSON.stringify(j).slice(0, 40)} are refused`, got);
+  }
+  for (const [what, status, ...twice] of [['Host', 400, 'Host: localhost', 'Host: evil.test'], ['Host, the same', 400, 'Host: localhost', 'Host: localhost'], ['Origin', 400, 'Origin: http://localhost', 'Origin: http://evil.test'], ['Sec-Fetch-Site', 403, 'Sec-Fetch-Site: same-origin', 'Sec-Fetch-Site: cross-site'],
+    ['Sec-Fetch-Site, one of them empty', 403, 'Sec-Fetch-Site: cross-site', 'Sec-Fetch-Site:'], ['X-Forwarded-For', 403, 'X-Forwarded-For: 127.0.0.1', 'x-forwarded-for: 9.9.9.9'], ['Forwarded', 403, 'Forwarded: for=127.0.0.1', 'Forwarded: for=9.9.9.9']])
+    same([await studio(twice), await login(twice), await studio([...twice].reverse()), await login([...twice].reverse())], [status, status, status, status], `twice, in either order: ${what}`);
+  const few = Array.from({ length: 90 }, (_, i) => `A${i}: 1`);
+  same([await studio(few), await login(few), await studio([...few, 'X-Forwarded-For: 9.9.9.9']), await login([...few, 'X-Forwarded-For: 9.9.9.9'])], [200, 200, 403, 403], 'one header of a proxy behind 90 others is enough');
+  for (const [what, ...more] of [['300 others', ...few, ...few.map(h => `B${h}`), ...few.map(h => `C${h}`), 'X-Forwarded-For: 9.9.9.9'], ['a blank after its name', 'X-Real-IP : 9.9.9.9'], ['a NUL in its name', 'X-Real\0-IP: 9.9.9.9'], ['a folded line', 'A: 1', ' X-Real-IP: 9.9.9.9'], ['a bare line feed', 'A: 1\nX-Real-IP: 9.9.9.9'], ['a bare carriage return', 'A: 1\rX-Real-IP: 9.9.9.9']]) {
+    const got = [await studio(more), await login(more)];
+    check(got.every(c => c === 400 || c === 403), `a proxy's header can't be hidden by ${what}`, got);
+  }
+  const old = { http: '1.0', named: false }, relayed = 'X-Real-IP: 203.0.113.7'; // (no Host: the address it comes from decides)
+  same([await login([], old), await login(['Host: \t '], old), await studio([], old), await login([relayed], old), await login(['Host:', relayed], old), await studio([relayed], old)], [200, 200, 200, 403, 403, 403], 'a request that names no host');
 } finally { await s.stop(); }
 
 s = await serve(team, PORT, { env: { ...DEV, LYN_ADMIN_PASSWORD: PASSWORD } });

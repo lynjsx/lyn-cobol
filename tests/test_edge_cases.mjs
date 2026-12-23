@@ -141,7 +141,17 @@ try {
   for (const [q, status] of [['SELECT 1; -- a comment', 200], ['SELECT 1 /* a */ ; /* b */ -- c', 200], ['/* a */ SELECT 1', 200], ['SELECT 1; /* a */ DELETE FROM users', 403], ['SELECT 1; -- a\nDELETE FROM users', 403], [';;', 403], ['\t\n DELETE FROM users', 403], ['WITH d AS (SELECT 1) INSERT INTO users (name) SELECT 1', 403],
     ["SELECT load_extension('x')", 500], ["SELECT writefile('x', 'y')", 500], ['PRAGMA query_only = OFF', 403], ["ATTACH DATABASE '/tmp/x' AS y", 403], ['DETACH main', 403], ['REINDEX', 403], ['ANALYZE', 403], ['SAVEPOINT a', 403], ['EXPLAIN DELETE FROM users', 403], ['EXPLAIN QUERY PLAN SELECT * FROM users', 200]])
     same((await post('db/query', { sql: q })).status, status, `SQL Runner: ${q}`);
+  for (const q of ['SELECT 1; DELETE FROM users', 'WITH x AS (SELECT 1) DELETE FROM users', 'PRAGMA user_version = 5', 'PRAGMA user_version(5)', '/*xxx table_info(*/PRAGMA writable_schema=1', 'PRAGMA journal_mode(DELETE)', 'PRAGMA table_info = 5', 'PRAGMA', "ATTACH 'x.db' AS x", 'BEGIN', 'VACUUM', '-- SELECT\nDROP TABLE users', "INSERT INTO users (name) VALUES ('x') RETURNING id"]) {
+    const r = await post('db/query', { sql: q });
+    check(r.status === 403 && /^Not run, because .*\. To run it anyway, enable "Allow write queries"$/s.test(r.json?.error), `not run: ${q}`, `${r.status} ${r.text}`);
+  }
+  for (const q of ['EXPLAIN SELECT * FROM users', 'PRAGMA table_info(users)', 'PRAGMA main.table_info(users)', 'PRAGMA user_version;', 'VALUES (1), (2)', ' select 1 ; ', "SELECT * FROM pragma_table_info('users')"]) same((await post('db/query', { sql: q })).status, 200, `a read: ${q}`);
+  const upTo = more => ({ sql: `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n${more}) SELECT i FROM n` });
+  const many = (await post('db/query', upTo(' WHERE i < 500'))).json, endless = await post('db/query', upTo(''));
+  same([many.rows.length, many.count, endless.status, endless.json.error], [200, 500, 500, 'Stopped: it took more than 10 seconds'], 'the first 200 rows and how many there are; a query without an end is stopped');
   same((await sql(dir, 'SELECT count(*) FROM users')).out.trim(), '3', 'nothing was written');
+  const wrote = (await post('db/query', { sql: "UPDATE \"order\" SET count = 1; UPDATE \"order-items\" SET \"unit price\" = 2.5; UPDATE odd SET blank = 'x' WHERE big > 0; UPDATE odd SET blank = NULL", allowWrite: true })).json;
+  same([wrote.type, wrote.affected, typeof wrote.durationMs], ['statement', 5, 'number'], 'with "Allow write queries" several run, and all they changed counts');
   same([(await post('db/query', { sql: 'SELECT * FROM nowhere' })).status, (await post('db/query', { sql: 'DELETE FROM empty_one', allowWrite: true })).status, (await rpc(s, 'nothing')).status !== 500], [500, 200, true], 'after a failed read the connection still writes');
 
   /* ---------------- values that their field cut ---------------- */
@@ -265,7 +275,9 @@ try {
     same([r.status, typeof r.json?.error, (await get('overview')).status], [502, 'string', 200], `GitHub: ${what}`);
   }
   for (const [what, more, want] of [['a registry that is no JSON, and no tree', { [REG]: [200, 'junk'], [TREE]: [500, ''] }, null], ['a registry with values of the wrong kind', { [REG]: [200, JSON.stringify({ components: [5, null, 'x', { file: 7 }, { file: 'A.lyncb', name: ['x'], tags: 'x', contributor: 'me', website: 'https://x.test' }, { name: 'B', file: '/B.lyncb', tags: [1, null, { a: 1 }], contributor: { website: 'java\nscript:x' } }] })] }, ['A.lyncb', 'B.lyncb']],
-    ['no list at all', { [REG]: [200, '{"components":{"a":1}}'] }, []]]) {
+    ['no list at all', { [REG]: [200, '{"components":{"a":1}}'] }, []],
+    ['a tree with values of the wrong kind', { [REG]: [404, ''], [TREE]: [200, JSON.stringify({ tree: [5, null, 'x', { path: 7, type: 'blob' }, { path: 'A.lyncb', type: 'blob' }, { path: 'B.lyncb', type: 'tree' }, { path: ['C.lyncb'], type: 'blob' }, { path: 'x/../D.lyncb', type: 'blob' }] })] }, ['A.lyncb']],
+    ['a tree that is no list', { [REG]: [404, ''], [TREE]: [200, '{"tree":{"path":"A.lyncb"}}'] }, []]]) {
     tell(more);
     const r = await remote(`&branch=${sha2}`);
     if (want === null) same([r.status, typeof r.json?.error], [502, 'string'], what);
@@ -287,6 +299,11 @@ try {
   const lacks = await post('ui/install', { bundle: JSON.stringify({ schema: 'lyn-ui/v1', name: 'Uses', source: program('Uses', none, '           RETURN ( <div><Missing /></div> ).'), requires: ['App.Components.Missing'] }) });
   check(lacks.status === 422 && /Missing/.test(lacks.json.error), 'a component that needs another one says which', lacks.text);
   same((await ask(s, '/')).status, 200, 'nothing is written and the app goes on');
+  const uses = () => post('ui/install', { bundle: JSON.stringify({ schema: 'lyn-ui/v1', name: 'Uses', source: program('Uses', none, '           RETURN ( <div><Missing /></div> ).') }) });
+  const silent = await uses(), there = f => fs.existsSync(path.join(site, 'ui/components', f));
+  check(silent.status === 422 && /Missing/.test(silent.json.error) && !there('Uses.lyncb') && !there('Missing.lyncb'), 'one that doesn\'t say so too, and it isn\'t written', silent.text);
+  const missing = await post('ui/install', { bundle: JSON.stringify({ schema: 'lyn-ui/v1', name: 'Missing', source: program('Missing', none, '           RETURN ( <i>here</i> ).') }) });
+  same([missing.status, (await uses()).status, there('Uses.lyncb')], [200, 200, true], 'with the other one in place it goes in');
   /* A file is saved while a demo runs: the demo makes room for the new app */
   tell({});
   await sleep(3000);
