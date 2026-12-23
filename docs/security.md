@@ -106,7 +106,8 @@ APP_KEY=at-least-32-characters-from-openssl-rand-hex-32
 TRUSTED_PROXIES=127.0.0.1
 ```
 
-**`serve` runs in development unless `LYN_ENV` (or `APP_ENV`) is `production`.** In production it doesn't start without
+**`serve` runs in development when neither `LYN_ENV` nor `APP_ENV` is set,** or with [a name for
+it](cli.md#env); every other name, a mistyped `prodution` too, is production. In production it doesn't start without
 `APP_KEY`, and Studio and reloading are off. Keep `.env` out of git: the `.gitignore` of `lyncb new` does.
 
 Put a web server in front for TLS and for slow or very many visitors: Lyn speaks HTTP/1.1 without TLS, and takes 256

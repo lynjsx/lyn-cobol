@@ -52,6 +52,11 @@
 - **JSON** with half of a surrogate pair (`"\ud800"`) is answered with 400: it is no character.
 - **`.env` and `lyn.json`** that are there but can't be read stop the start. Such an `.env` counted as missing, so the
   app ran in development. An empty `LYN_ENV` doesn't hide `APP_ENV` any more.
+- **A comment behind a value in `.env`** (`LYN_ENV=production # live`) isn't part of the value any more, and a byte order
+  mark in front of the file is skipped: both started a production app in development. A value with ` #` in it needs
+  quotes now.
+- **`LYN_ENV=staging`,** or any name that Lyn doesn't know, is production; it was development. Development is
+  `development`, `dev`, `local`, `test`, `testing`, or nothing set.
 - **`@RateLimit`** counts an IPv6 visitor by their network (/64). Behind your own web servers the last address in
   `X-Forwarded-For` that isn't one of theirs counts, also with a port behind it.
 - **`LYN-VALIDATE`:** `email` and `url` refuse blanks and line breaks, and no text with a NUL in it is right.

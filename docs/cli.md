@@ -68,12 +68,12 @@ When one file fails, nothing of the run stays, and it ends with status 1. Two at
 
 ## .env
 
-Settings and secrets, one `NAME=value` on a line. What is set in the environment wins. An `.env` or `lyn.json` that is
-there but can't be read stops the start.
+Settings and secrets, one `NAME=value` on a line. A value may stand in quotes, and a comment behind it: ` # ...`. What is
+set in the environment wins. An `.env` or `lyn.json` that is there but can't be read, or isn't text, stops the start.
 
 | | |
 |---|---|
-| `LYN_ENV` | `production` or `development` (the default); `APP_ENV` when it is empty or not set |
+| `LYN_ENV` | `production` (or `prod`), or `development` (or `dev`, `local`, `test`, `testing`), which is also the default when nothing is set. Any other name counts as production, and the terminal says so. `APP_ENV` when it is empty or not set |
 | `APP_KEY` | signs sessions and addresses; 32 characters or more |
 | `TRUSTED_PROXIES` | addresses of your own web servers in front, separated by commas |
 | `LYN_JOBS` | `off`: this server runs no jobs and no schedule |

@@ -1097,10 +1097,10 @@ static LynApp *load(const char *root_dir, bool check, LynVal **errors_out) {
     lyn_env_init_in(&app->env, dir, app->paths->cache);
     if (app->env.unreadable) {
         snprintf(path, sizeof(path), "%s/.env", dir);
-        add_error(errors, "ENV", path, 1, "This file can't be read, so nobody knows whether this is production. Does it belong to the account that runs this?");
+        add_error(errors, "ENV", path, 1, "This file can't be read, so nobody knows whether this is production. Is it text, and may the account that runs this read it?");
         ok = false;
     }
-    if (!check && !lyn_env_validate_app_key(&app->env, key_err, sizeof(key_err))) {
+    if (!check && !app->env.unreadable && !lyn_env_validate_app_key(&app->env, key_err, sizeof(key_err))) {
         add_error(errors, "H-05", NULL, 0, key_err);
         ok = false;
     }

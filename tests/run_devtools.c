@@ -3487,7 +3487,12 @@ static void test_small_apps(void) {
     /* LYN_ENV, else APP_ENV: one that is set to nothing says nothing */
     static const struct { const char *dotenv; bool prod; } ENVS[] = {
         {"LYN_ENV=\nAPP_ENV=production\n", true}, {"APP_ENV=Prod\r\nLYN_ENV=\"\"\r\n", true}, {"LYN_ENV=\"  \"\nAPP_ENV=production\n", true}, {"LYN_ENV=development\nAPP_ENV=production\n", false},
-        {"LYN_ENV=production\nAPP_ENV=local\n", true}, {"LYN_ENV=\" production \"\n", true}, {"LYN_ENV=\nAPP_ENV=\n", false}, {"LYN_ENV=productive\n", false}, {"# LYN_ENV=production\n", false}};
+        {"LYN_ENV=production\nAPP_ENV=local\n", true}, {"LYN_ENV=\" production \"\n", true}, {"LYN_ENV=\nAPP_ENV=\n", false}, {"LYN_ENV=productive\n", true}, {"# LYN_ENV=production\n", false},
+        /* a comment behind the value, a byte order mark, blanks and quotes in it: none of them makes development of a server */
+        {"APP_ENV=\"production\" # live\n", true}, {"APP_ENV=production # live\r\n", true}, {"APP_ENV=production\t# live\n", true}, {"APP_ENV='production'\t# it's live\n", true}, {"\xEF\xBB\xBF" "APP_ENV=production\n", true},
+        {"\xEF\xBB\xBFLYN_ENV = prod\n", true}, {"# caf\xE9\nAPP_ENV=production\nNAME=caf\xE9\n", true}, {"export APP_ENV=\"production\"#\n", true}, {"APP_ENV= # not yet\n", false},
+        {"APP_ENV=\"development\" # here\n", false}, {"APP_ENV=Dev\n", false}, {"APP_ENV= LOCAL \n", false}, {"APP_ENV=test\n", false}, {"LYN_ENV=Testing\n", false}, {"APP_ENV=staging\n", true}, {"APP_ENV=\"\"\n", false}};
+    stderr_to(TMP "/env.err");
     for (size_t i = 0; i < sizeof(ENVS) / sizeof(*ENVS); i++) {
         LynEnv e;
         put(TMP "/noenv/.env", ENVS[i].dotenv);
@@ -3495,6 +3500,30 @@ static void test_small_apps(void) {
         CHECK(lyn_env_is_prod(&e) == ENVS[i].prod && !e.unreadable, "%s: %s", ENVS[i].dotenv, ENVS[i].prod ? "production" : "development");
         lyn_env_free(&e);
     }
+    LynEnv twice;
+    lyn_env_init(&twice, TMP "/noenv");
+    lyn_env_free(&twice);
+    put(TMP "/noenv/.env", "APP_ENV=staging\n");
+    for (int i = 0; i < 2; i++) { lyn_env_init(&twice, TMP "/noenv"); lyn_env_free(&twice); }
+    char *warned = stderr_back(TMP "/env.err");
+    const char *staging = strstr(warned, "APP_ENV is \"staging\", which Lyn doesn't know: it counts as production");
+    CHECK(staging && !strstr(staging + 1, "staging\"") && strstr(warned, "LYN_ENV is \"productive\"") && !strstr(warned, "\"local\""), "a name that isn't known is said, once: %s", warned);
+    free(warned);
+    static const char *const VALUES[][3] = {{"A=\"it # is\" # a comment", "A", "it # is"}, {"A='it''s' #x", "A", "it''s"}, {"A=a#b", "A", "a#b"}, {"A=\"open # one", "A", "\"open"}, {"A=pass\"word\"", "A", "pass\"word\""},
+                                            {"A=\"x\" y", "A", "\"x\" y"}, {"A=#b", "A", "#b"}, {"A=\"\"", "A", ""}, {"export B = c d # e", "B", "c d"}};
+    for (size_t i = 0; i < sizeof(VALUES) / sizeof(*VALUES); i++) {
+        LynEnv e;
+        put(TMP "/noenv/.env", VALUES[i][0]);
+        lyn_env_init(&e, TMP "/noenv");
+        CHECK(strcmp(lyn_env_get(&e, VALUES[i][1], "none"), VALUES[i][2]) == 0, "%s: %s", VALUES[i][0], lyn_env_get(&e, VALUES[i][1], "none"));
+        lyn_env_free(&e);
+    }
+    /* not text: the settings in it would be none */
+    lyn_write_file_atomic(TMP "/noenv/.env", "\xFF\xFE" "A\0P\0P\0_\0E\0N\0V\0=\0d\0e\0v\0", 24, 0600);
+    LynEnv wide;
+    lyn_env_init(&wide, TMP "/noenv");
+    CHECK(wide.unreadable && lyn_env_is_prod(&wide), "an .env in UTF-16 can't be read, and nobody takes it for development");
+    lyn_env_free(&wide);
     /* A setting that can't be read isn't one that isn't there: without .env a production server would run in development,
      * and without lyn.json the console would forget who may use it. So the app doesn't start (a folder with the name, as
      * Docker makes one for a file that is missing; or a file of another account) */

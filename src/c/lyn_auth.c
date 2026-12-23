@@ -4,10 +4,12 @@
 #include "lyn_cobol_abi.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -15,11 +17,37 @@
  * LynEnv & H-05 APP_KEY Enforcement
  * ========================================================================= */
 
-/* False when the file is there, but can't be read */
+/* Nothing more is in p, or a comment */
+static bool ends_here(const char *p) {
+    const char *q = p + strspn(p, " \t\r\v\f");
+    return !*q || (*q == '#' && q > p);
+}
+
+/* What stands behind the = of a line: "it # is" # a comment -> it # is */
+static char *dotenv_value(const char *raw) {
+    char *v = lyn_trim_alloc(raw);
+    if (*v == '"' || *v == '\'') { /* to its quote: the first one with nothing but a comment behind it */
+        for (char *e = strchr(v + 1, *v); e; e = strchr(e + 1, *v)) {
+            if (!ends_here(e + 1)) continue;
+            *e = '\0';
+            memmove(v, v + 1, (size_t)(e - v));
+            return v;
+        }
+    }
+    for (char *c = v; *c; c++) if (*c == '#' && isspace((unsigned char)(c > v ? c[-1] : *raw))) { *c = '\0'; break; }
+    char *out = lyn_trim_alloc(v);
+    free(v);
+    return out;
+}
+
+/* False when the file is there, but can't be read, or isn't text: UTF-16 would be a file without a setting */
 static bool parse_dotenv(LynVal *vars, const char *path) {
-    char *txt = lyn_read_file_alloc(path, NULL);
-    if (!txt) return access(path, F_OK) != 0;
-    char *line = txt;
+    size_t len = 0;
+    struct stat st;
+    char *txt = lyn_read_file_alloc(path, &len);
+    if (!txt) return lstat(path, &st) != 0 && (errno == ENOENT || errno == ENOTDIR);
+    if (memchr(txt, 0, len)) { free(txt); return false; }
+    char *line = strncmp(txt, "\xEF\xBB\xBF", 3) == 0 ? txt + 3 : txt;
     while (line && *line) {
         char *nl = strchr(line, '\n');
         if (nl) *nl = '\0';
@@ -31,12 +59,7 @@ static bool parse_dotenv(LynVal *vars, const char *path) {
             if (eq && eq > p) {
                 char *kraw = lyn_strndup(p, (size_t)(eq - p));
                 char *k = lyn_trim_alloc(kraw);
-                char *v = lyn_trim_alloc(eq + 1);
-                size_t vl = strlen(v);
-                if (vl >= 2 && ((v[0] == '"' && v[vl-1] == '"') || (v[0] == '\'' && v[vl-1] == '\''))) {
-                    v[vl - 1] = '\0';
-                    memmove(v, v + 1, vl - 1);
-                }
+                char *v = dotenv_value(eq + 1);
                 lyn_obj_set_str(vars, k, v);
                 free(kraw); free(k); free(v);
             }
@@ -47,11 +70,23 @@ static bool parse_dotenv(LynVal *vars, const char *path) {
     return true;
 }
 
-/* LYN_ENV, else APP_ENV; one that is set to nothing says nothing */
+/* LYN_ENV, else APP_ENV; one that is set to nothing says nothing. A name that isn't known (staging, prodution) is production:
+ * the other way round a server on the internet would have Studio open. It is said once. */
 static bool says_production(const LynEnv *e) {
-    char *v = lyn_trim_alloc(lyn_env_get(e, "LYN_ENV", ""));
-    if (!*v) { free(v); v = lyn_trim_alloc(lyn_env_get(e, "APP_ENV", "")); }
-    bool yes = lyn_strcasecmp(v, "production") == 0 || lyn_strcasecmp(v, "prod") == 0;
+    static const char *const DEVELOPMENT[] = {"development", "dev", "local", "test", "testing", ""};
+    static char told[64];
+    const char *key = "LYN_ENV";
+    char *v = lyn_trim_alloc(lyn_env_get(e, key, ""));
+    if (!*v) { free(v); v = lyn_trim_alloc(lyn_env_get(e, key = "APP_ENV", "")); }
+    bool yes = true;
+    for (size_t i = 0; i < sizeof(DEVELOPMENT) / sizeof(*DEVELOPMENT) && yes; i++) yes = lyn_strcasecmp(v, DEVELOPMENT[i]) != 0;
+    if (yes && lyn_strcasecmp(v, "production") != 0 && lyn_strcasecmp(v, "prod") != 0) {
+        char shown[64];
+        snprintf(shown, sizeof(shown), "%s", v);
+        for (char *p = shown; *p; p++) if ((unsigned char)*p < 0x20 || *p == 0x7f) *p = '?';
+        if (strcmp(told, shown) != 0) fprintf(stderr, "[lyn] %s is \"%s\", which Lyn doesn't know: it counts as production. For development set %s=development\n", key, shown, key);
+        snprintf(told, sizeof(told), "%s", shown);
+    }
     free(v);
     return yes;
 }
@@ -66,7 +101,7 @@ void lyn_env_init_in(LynEnv *e, const char *project_dir, const char *cache_dir) 
         snprintf(p, sizeof(p), "%s/.env", project_dir);
         e->unreadable = !parse_dotenv(e->vars, p);
     }
-    e->is_prod = says_production(e);
+    e->is_prod = e->unreadable || says_production(e);
     const char *key = lyn_env_get(e, "APP_KEY", "");
     if (key && *key) {
         e->app_key = lyn_strdup(key);
