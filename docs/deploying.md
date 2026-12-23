@@ -11,7 +11,8 @@ APP_KEY=the-64-characters-of-openssl-rand-hex-32
 TRUSTED_PROXIES=127.0.0.1
 ```
 
-**Without `LYN_ENV=production` it runs in development**, with Studio, and the Admin Console open to this computer.
+**Without `LYN_ENV=production` it runs in development**, with Studio, and the Admin Console open to this computer. Behind
+a web server that doesn't send `X-Forwarded-For` that means [to everybody](security.md#in-development).
 
 In production the Admin Console asks for a sign-in: set `LYN_ADMIN_PASSWORD_HASH`, or give the app a users table
 with administrators, see [Who gets in](admin.md#who-gets-in). With nothing set it answers 403.

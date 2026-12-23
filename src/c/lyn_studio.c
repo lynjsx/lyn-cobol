@@ -468,6 +468,16 @@ static bool same_text(const LynVal *a, const LynVal *b) {
     return same;
 }
 
+/* Signing in as somebody else doesn't change how the session was made: one of the quick sign-in works only at this
+ * computer (lyn_eval.c) */
+static bool switch_to(LynReqCtx *rc, const LynVal *account) {
+    const LynVal *quick = lyn_session_get(&rc->session, "_quick");
+    LynVal *how = quick ? lyn_clone(quick) : NULL;
+    bool in = lyn_req_login(rc, account);
+    if (in && how) lyn_session_set(&rc->session, "_quick", how); else lyn_free(how);
+    return in;
+}
+
 static void api_impersonate_start(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
     const LynVal *b = body_of(rc), *id = lyn_obj_get(b, "id"), *email = lyn_obj_get(b, "email");
     bool has_id = id && id->type != LYN_NULL && !(id->type == LYN_STR && !id->u.s.len);
@@ -485,7 +495,7 @@ static void api_impersonate_start(LynApp *app, LynReqCtx *rc, LynHttpResponse *r
     const LynVal *before = lyn_session_get(&rc->session, "_lyn_impersonator");
     LynVal *by = before ? lyn_clone(before) : rc->user ? lyn_clone(rc->user) : lyn_obj();
     lyn_db_drop_secrets(by);
-    bool in = lyn_req_login(rc, target);
+    bool in = switch_to(rc, target);
     lyn_free(accounts);
     if (!in) { lyn_free(by); fail(resp, 404, "This account can't be signed in"); return; }
     lyn_session_set(&rc->session, "_lyn_impersonator", by);
@@ -499,7 +509,7 @@ static void api_impersonate_stop(LynReqCtx *rc, LynHttpResponse *resp) {
     if (by) {
         LynVal *back = lyn_clone(by);
         lyn_session_del(&rc->session, "_lyn_impersonator");
-        if (!lyn_obj_get(back, "id") || !lyn_req_login(rc, back)) lyn_req_logout(rc);
+        if (!lyn_obj_get(back, "id") || !switch_to(rc, back)) lyn_req_logout(rc);
         lyn_free(back);
     }
     LynVal *o = ok_obj();

@@ -3231,7 +3231,7 @@ static void test_local_visitor(LynApp *app) {
         {"10.0.0.5", {"X-Forwarded-For", "127.0.0.1"}, false}, /* headers only make a visitor less local */
         /* a loopback proxy that passes on only loopback addresses is local (lyn-php) */
         {"127.0.0.1", {"X-Forwarded-For", "127.0.0.1"}, true},
-        {"127.0.0.1", {"X-Forwarded-For", "127.0.0.1, ::1, [::1]:4711, 127.0.0.1:80, localhost"}, true},
+        {"127.0.0.1", {"X-Forwarded-For", "127.0.0.1, ::1, [::1]:4711, 127.0.0.1:80"}, true},
         {"127.0.0.1", {"X-Forwarded-For", "127.0.0.1, 203.0.113.7"}, false},
         {"127.0.0.1", {"X-Forwarded-For", "203.0.113.7, 127.0.0.1"}, false},
         {"127.0.0.1", {"X-Forwarded-For", "127.0.0.1", "X-Forwarded-For", "203.0.113.7"}, false}, /* sent twice */
@@ -3282,7 +3282,7 @@ static void test_local_visitor(LynApp *app) {
         {"127.0.0.1", {"Forwarded", "proto=http;for=203.0.113.7"}, false},
         {"127.0.0.1", {"Forwarded", ",for=203.0.113.7"}, false},
         {"127.0.0.1", {"Forwarded", "xfor=203.0.113.7"}, true},
-        {"127.0.0.1", {"Forwarded", "for=;by=1.2.3.4"}, true},
+        {"127.0.0.1", {"Forwarded", "for=;by=1.2.3.4"}, false}, /* nobody knows for whom */
         /* X-Forwarded-Host: the name the visitor used */
         {"127.0.0.1", {"X-Forwarded-Host", "localhost:8080"}, true},
         {"127.0.0.1", {"X-Forwarded-Host", "127.0.0.1:8080"}, true},
@@ -3295,7 +3295,7 @@ static void test_local_visitor(LynApp *app) {
         {"127.0.0.1", {"Host", "[::1]:8080", "X-Forwarded-Host", "[::1]"}, true},
         /* what names no address doesn't count */
         {"127.0.0.1", {"X-Forwarded-Proto", "https"}, true},
-        {"127.0.0.1", {"Via", "1.1 proxy"}, true},
+        {"127.0.0.1", {"Via", "1.1 proxy"}, false}, /* but this one is a proxy that doesn't say for whom */
     };
     for (size_t i = 0; i < sizeof(V) / sizeof(V[0]); i++) {
         char what[300] = "";

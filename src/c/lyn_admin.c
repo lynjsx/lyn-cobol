@@ -337,7 +337,7 @@ static void page(LynHttpResponse *resp, int status, const char *file, const LynA
  * nothing else decides who gets in, and for a request made here to a name of this computer. A name in LYN_ADMIN_HOSTS
  * doesn't count: it may be a tunnel's. */
 static bool dev_login_allowed(const LynApp *app, LynReqCtx *rc) {
-    return loopback_dev(app) && lyn_local_visitor(rc->req) && lyn_asks_for_this_computer(rc->req);
+    return loopback_dev(app) && lyn_quick_possible(app) && lyn_local_visitor(rc->req) && lyn_asks_for_this_computer(rc->req);
 }
 
 /* Nothing but being at this computer lets this request in: refused (403, with why) when it isn't */
@@ -382,7 +382,7 @@ static void login_page(const LynApp *app, LynReqCtx *rc, LynHttpResponse *resp, 
     lyn_obj_set(login, "devAccounts", list);
     /* the developer, at a name such as myapp.test: the page says where the quick sign-in works */
     char table[97];
-    if (loopback_dev(app) && lyn_local_visitor(rc->req) && !lyn_asks_for_this_computer(rc->req) && lyn_accounts_table(app, table))
+    if (loopback_dev(app) && lyn_quick_possible(app) && lyn_local_visitor(rc->req) && !lyn_asks_for_this_computer(rc->req) && lyn_accounts_table(app, table))
         lyn_obj_set_bool(login, "openAtLocalhost", true);
     char *js = lyn_script_json(login);
     lyn_free(login);
@@ -668,7 +668,7 @@ static void api_dev_login(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
     }
     free(id);
     if (!picked) { lyn_free(accounts); fail(resp, 403, "Admin account not found or does not have an admin role"); return; }
-    if (!lyn_req_login(rc, picked)) lyn_session_regenerate(&rc->session);
+    if (!lyn_req_login_quick(rc, picked)) lyn_session_regenerate(&rc->session);
     LynVal *user = summary(picked);
     lyn_session_set(&rc->session, SESSION_KEY, lyn_clone(user));
     char *own = current_mark(app, user, NULL), quick[120];

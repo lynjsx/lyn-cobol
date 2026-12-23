@@ -3,9 +3,10 @@
 
 /* What Lyn Studio and the Admin Console share: the pages every Lyn port serves (runtime/ui/, copied from lyn-php,
  * never edited here), what differs in this port (name, version, texts and samples in COBOL), and the checks of
- * Host, Origin and peer. docs/studio-api.md in lyn-php is the contract. */
+ * Host and Origin (who is at this computer: lyn_visitor.h). docs/studio-api.md in lyn-php is the contract. */
 
 #include "lyn_http.h"
+#include "lyn_visitor.h"
 #include <stdbool.h>
 #include <stddef.h>
 
@@ -30,30 +31,12 @@ char *lyn_ui_page(const char *file, const char *const *keys, const char *const *
 /* JSON that is safe inside <script>: < > & ' " as \u003C \u003E \u0026 \u0027 \u0022 */
 char *lyn_script_json(const LynVal *v);
 
-/* The Host's name: lowercased, without the port and IPv6 brackets ("" when there is no Host) */
-void lyn_host_name(const char *host, char *out, size_t cap);
 /* localhost, *.localhost or an IP address */
 bool lyn_host_is_local_name(const char *name);
 /* Is name in the comma-separated list of env_key (.env or the process environment)? */
 bool lyn_host_in_env_list(const LynApp *app, const char *env_key, const char *name);
 /* An Origin (other than "null") whose host:port isn't the Host's */
 bool lyn_origin_mismatch(const LynVal *req);
-/* Whether the request is the developer's, at this computer: the address that connected ("peer") is loopback, and so
- * is every address in X-Forwarded-For, X-Real-IP, CF-Connecting-IP, True-Client-IP, X-Client-IP, X-Cluster-Client-IP,
- * Fly-Client-IP and Forwarded's for= (also under other spellings: X_Forwarded.For); X-Forwarded-Host, if sent, is a
- * name of this computer or the Host. For Studio, the Admin Console without a sign-in, its quick sign-in and reloading. */
-bool lyn_local_visitor(const LynVal *req);
-/* The first header that says the request was made for someone elsewhere, as "Name: value" in why */
-bool lyn_remote_header(const LynVal *req, char *why, size_t cap);
-/* For a refusal: ". This request is from another computer ... (Name: value) ...", or "" */
-void lyn_local_reason(const LynVal *req, char *out, size_t cap);
-/* 127.0.0.0/8, ::1, ::ffff:127.x.y.z or localhost, as a whole address */
-bool lyn_is_loopback(const char *address);
-/* A Host that names this computer: localhost, *.localhost, 127.x.y.z or [::1], with any port */
-bool lyn_is_local_host(const char *host);
-/* No Host (a program here), or one that names this computer: not merely an allowed name, which may be a tunnel's */
-bool lyn_asks_for_this_computer(const LynVal *req);
-
 /* Annotations as the source writes them: ["@Auth(\"admin\")", "@RateLimit(10, 60)"] */
 LynVal *lyn_describe_annotations(const LynVal *anns);
 

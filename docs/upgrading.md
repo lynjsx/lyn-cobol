@@ -18,6 +18,8 @@
   delete `data/`, and the notices go away. See [Project structure](project-structure.md#upgrading-an-existing-project).
 - **Admin Console:** new pages, the same in every Lyn port: a tab for each group, Access Control and Docs. With a
   users table it asks for a sign-in, of administrators only. `api/call` and `api/rbac/mutate` are gone: the page calls
-  `api/invoke` and the new Access Control actions. `api/export.csv?table=` still gives a table as CSV, for scripts. `lyncb admin:hash` prints `LYN_ADMIN_PASSWORD_HASH`. `@Admin`'s `label` and
-  `renderer` still work; the new names are `title` and `type`.
+  `api/invoke` and the new Access Control actions. `api/export.csv?table=` still gives a table as CSV, for scripts, without password and
+  token columns. `lyncb admin:hash` prints `LYN_ADMIN_PASSWORD_HASH`. `@Admin`'s `label` and `renderer` still work; the new names are `title` and `type`.
 - **Studio** has the page every Lyn port shares, with the database, the queue, the cache, migrations and the UI kit.
+- **Development tools:** Studio, reloading and the Admin Console without signing in are closed to visitors who come
+  [through a tunnel or proxy](security.md#in-development). Sessions of the console's quick sign-in ended.

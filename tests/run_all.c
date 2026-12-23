@@ -1,3 +1,5 @@
+#define _DARWIN_C_SOURCE
+#define _DEFAULT_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #include "lyn_val.h"
 #include "lyn_cobol_abi.h"
@@ -11,8 +13,10 @@
 #include "lyn_http.h"
 #include "lyn_lsp.h"
 #include "lyn_project.h"
+#include "lyn_visitor.h"
 #include "lyn_worker.h"
 
+#include <arpa/inet.h>
 #include <libcob.h>
 #include <math.h>
 #include <stdio.h>
@@ -46,7 +50,7 @@ static LynVal *mk_req(const char *method, const char *path, const char *qs, cons
     lyn_obj_set(req, "cookies", lyn_parse_cookies(cookie_hdr ? cookie_hdr : ""));
     lyn_obj_set_str(req, "raw_body", body ? body : "");
     lyn_obj_set_str(req, "ip", ip ? ip : "127.0.0.1");
-    lyn_obj_set_str(req, "peer", ip ? ip : "127.0.0.1"); /* the address that connected: the server sets both */
+    lyn_obj_set_str(req, "peer", ip ? ip : "127.0.0.1");
     if (ctype && strstr(ctype, "application/json") && body && *body) {
         LynVal *jb = lyn_json_parse(body, NULL, 0);
         lyn_obj_set(req, "body", jb ? jb : lyn_obj());
@@ -762,6 +766,226 @@ static void test_demo_site(void) {
     lyn_app_free(app);
 }
 
+/* A request with these headers ("Name", "value", ...). A Host of the list replaces 127.0.0.1:8080 */
+static LynVal *visit(const char *method, const char *path, const char *cookie, const char *peer, const char *const *h) {
+    LynVal *q = mk_req(method, path, NULL, NULL, NULL, cookie, peer);
+    for (; h && *h; h += 2) lyn_obj_set_str(lyn_obj_get(q, "headers"), h[0], h[1]);
+    if (!peer) { lyn_obj_del(q, "peer"); } /* (the "ip" says 127.0.0.1) */
+    return q;
+}
+
+/* Who the developer is: a tunnel or proxy on this computer connects from 127.0.0.1 for anyone */
+static void test_local_visitor(void) {
+    printf("[6b] The developer at this computer: tunnels, proxies, odd spellings...\n");
+    static const struct { const char *peer, *h[5]; bool local; } V[] = {
+        {"127.0.0.1", {NULL}, true}, {"::1", {NULL}, true}, {"::ffff:127.0.0.1", {NULL}, true}, {"127.8.9.10", {NULL}, true},
+        {"10.0.0.5", {NULL}, false}, {"", {NULL}, false}, {NULL, {NULL}, false}, {"127.1", {NULL}, false}, {"127.evil.example", {NULL}, false},
+        {"::ffff:10.0.0.1", {NULL}, false}, {"::127.0.0.1", {NULL}, false}, {"::1%lo0", {NULL}, false}, {"128.0.0.1", {NULL}, false},
+        /* headers only make a visitor less local */
+        {"10.0.0.5", {"X-Forwarded-For", "127.0.0.1"}, false}, {NULL, {"X-Forwarded-For", "127.0.0.1"}, false},
+        /* a proxy here that serves this computer's own browser */
+        {"127.0.0.1", {"X-Forwarded-For", "127.0.0.1"}, true}, {"127.0.0.1", {"X-Forwarded-For", "127.0.0.1, ::1, [::1]:4711, 127.0.0.1:80"}, true},
+        {"127.0.0.1", {"X-Forwarded-For", ""}, true}, {"127.0.0.1", {"X-Forwarded-For", " , \"127.0.0.1\""}, true},
+        {"127.0.0.1", {"X-Forwarded-For", "127.0.0.1", "X-Forwarded-Host", "localhost:8080"}, true},
+        /* every header that names the visitor's address */
+        {"127.0.0.1", {"X-Forwarded-For", "203.0.113.7"}, false}, {"127.0.0.1", {"X-Real-IP", "203.0.113.7"}, false},
+        {"127.0.0.1", {"CF-Connecting-IP", "203.0.113.7"}, false}, {"127.0.0.1", {"True-Client-IP", "203.0.113.7"}, false},
+        {"127.0.0.1", {"X-Client-IP", "203.0.113.7"}, false}, {"127.0.0.1", {"X-Cluster-Client-IP", "203.0.113.7"}, false},
+        {"127.0.0.1", {"Fly-Client-IP", "2001:db8::7"}, false}, {"127.0.0.1", {"X-Original-Forwarded-For", "203.0.113.7"}, false},
+        {"127.0.0.1", {"X-Forwarded-For", "127.0.0.1", "X-Real-IP", "203.0.113.7"}, false},
+        {"127.0.0.1", {"X-Real-IP", "127.0.0.1", "CF-Connecting-IP", "::1"}, true},
+        /* as servers that fold names spell them */
+        {"127.0.0.1", {"X_Forwarded_For", "203.0.113.7"}, false}, {"127.0.0.1", {"CF.Connecting.IP", "203.0.113.7"}, false},
+        {"127.0.0.1", {"X-Forwarded-For", "127.0.0.1", "x_FORWARDED_for", "203.0.113.7"}, false},
+        /* one place in the list */
+        {"127.0.0.1", {"X-Forwarded-For", "127.0.0.1, 203.0.113.7"}, false}, {"127.0.0.1", {"X-Forwarded-For", "203.0.113.7, 127.0.0.1"}, false},
+        {"127.0.0.1", {"X-Forwarded-For", "unknown"}, false}, {"127.0.0.1", {"X-Forwarded-For", "_hidden"}, false}, {"127.0.0.1", {"X-Forwarded-For", "127.1"}, false},
+        {"127.0.0.1", {"X-Forwarded-For", "2130706433"}, false}, {"127.0.0.1", {"X-Forwarded-For", "127.0.0.1:x"}, false}, {"127.0.0.1", {"X-Forwarded-For", "[::1]:"}, false},
+        {"127.0.0.1", {"X-Forwarded-For", "[::1"}, false}, {"127.0.0.1", {"X-Forwarded-For", "[::1]x"}, false}, {"127.0.0.1", {"X-Forwarded-For", "127.0.0.1 203.0.113.7"}, false},
+        {"127.0.0.1", {"X-Forwarded-For", "127.0.0.1:80 203.0.113.7"}, false}, {"127.0.0.1", {"X-Forwarded-For", "\"127.0.0.1"}, false}, {"127.0.0.1", {"X-Forwarded-For", "\xff\xfe"}, false},
+        {"127.0.0.1", {"X-Forwarded-For", "127.0.0.1.evil.example"}, false}, {"127.0.0.1", {"X-Forwarded-For", "0000000000000000000000000000000000000000000000000000000000000000001"}, false},
+        /* Forwarded (RFC 7239) */
+        {"127.0.0.1", {"Forwarded", "for=203.0.113.7"}, false}, {"127.0.0.1", {"Forwarded", "For = 203.0.113.7"}, false}, {"127.0.0.1", {"Forwarded", "proto=http;for=203.0.113.7"}, false},
+        {"127.0.0.1", {"Forwarded", "for=127.0.0.1, for=\"[2001:db8::7]:4711\";proto=https"}, false}, {"127.0.0.1", {"Forwarded", "for=_hidden"}, false},
+        {"127.0.0.1", {"Forwarded", "for=\"127.0.0.1:, for=\"203.0.113.9:4711\";host=\"localhost\""}, false}, {"127.0.0.1", {"Forwarded", "for=\"127.0.0.1:, for=203.0.113.9"}, false},
+        {"127.0.0.1", {"Forwarded", "for=\"127.0.0.1\"203.0.113.9"}, false}, {"127.0.0.1", {"Forwarded", "for=127.0.0.1 for=203.0.113.9"}, false}, {"127.0.0.1", {"Forwarded", "for=\",\""}, false},
+        {"127.0.0.1", {"Forwarded", "by=\"x, for=203.0.113.9"}, false}, {"127.0.0.1", {"Forwarded", "proto=http;for=\"\" 203.0.113.9"}, false},
+        {"127.0.0.1", {"Forwarded", "for=\"[::1]:4711\";proto=http"}, true}, {"127.0.0.1", {"Forwarded", "for = \"127.0.0.1\" ; proto=http , for=127.0.0.1 ;by=203.0.113.1"}, true},
+        {"127.0.0.1", {"Forwarded", "xfor=203.0.113.7;by=\"203.0.113.1\";for=\"127.0.0.\\1\""}, true},
+        /* read from its first letter to its last: a visitor's part could hide what the proxy added behind it */
+        {"127.0.0.1", {"Forwarded", "for="}, false}, {"127.0.0.1", {"Forwarded", "for=127.0.0.1;by"}, false}, {"127.0.0.1", {"Forwarded", "for=127.0.0.1 x"}, false},
+        {"127.0.0.1", {"Forwarded", "proto=https for=203.0.113.7"}, false}, {"127.0.0.1", {"Forwarded", "for=\"127.0.0.1\\"}, false}, {"127.0.0.1", {"Forwarded", "=127.0.0.1"}, false},
+        {"127.0.0.1", {"Forwarded", "for=127.0.0.1;;, ,proto=http"}, true}, {"127.0.0.1", {"Forwarded", "for=127.0.0.1;host=abc.example-tunnel.dev"}, false},
+        {"127.0.0.1", {"Forwarded", "for=127.0.0.1;host=\"localhost:8080\""}, true}, {"127.0.0.1", {"Host", "dev.test", "Forwarded", "for=127.0.0.1;Host=DEV.test:443"}, true},
+        {"127.0.0.1", {"X-Forwarded-For", "127.0.0.010"}, false}, {"127.0.0.1", {"X-Forwarded-For", "::ffff:127.0.0.01"}, false},
+        /* two lines that a server made one of */
+        {"127.0.0.1", {"note X-Note", "x"}, false}, {"127.0.0.1", {"note X-Forwarded-For", "127.0.0.1"}, false}, {"127.0.0.1", {"note X-Note", " "}, true},
+        /* the name the visitor used */
+        {"127.0.0.1", {"X-Forwarded-Host", "abc.example-tunnel.dev"}, false}, {"127.0.0.1", {"X-Forwarded-Host", "localhost, abc.example-tunnel.dev"}, false},
+        {"127.0.0.1", {"X-Forwarded-Host", "\"abc.example-tunnel.dev\""}, false}, {"127.0.0.1", {"X-Forwarded-Host", " , app.localhost, [::1]:80"}, true},
+        {"127.0.0.1", {"Host", "dev.test", "X-Forwarded-Host", "DEV.test:443"}, true}, {"127.0.0.1", {"Host", "dev.test", "X-Forwarded-Host", "other.test"}, false},
+        /* a proxy that doesn't say for whom, and headers that name nobody */
+        {"127.0.0.1", {"Via", "1.1 proxy"}, false}, {"127.0.0.1", {"Via", " "}, true}, {"127.0.0.1", {"X-Forwarded-Proto", "https", "Referer", "203.0.113.7"}, true},
+    };
+    for (size_t i = 0; i < sizeof(V) / sizeof(V[0]); i++) {
+        LynVal *q = visit("GET", "/", NULL, V[i].peer, V[i].h);
+        char what[400];
+        snprintf(what, sizeof(what), "peer %s, %s: %s, %s: %s is %s", V[i].peer ? V[i].peer : "unknown", V[i].h[0] ? V[i].h[0] : "no header", V[i].h[0] ? V[i].h[1] : "",
+                 V[i].h[0] && V[i].h[2] ? V[i].h[2] : "", V[i].h[0] && V[i].h[2] ? V[i].h[3] : "", V[i].local ? "local" : "not local");
+        CHECK(lyn_local_visitor(q) == V[i].local, what);
+        lyn_free(q);
+    }
+    static const char *const HERE[] = {"localhost", "LOCALHOST:8080", "app.localhost", "127.0.0.1", "127.8.9.10:80", "[::1]", "[::1]:80", "::1", NULL};
+    static const char *const NOT[] = {"", ":80", "[]", "[::1", "evil.example", "localhost.evil.example", "evillocalhost", ".localhost", "127.evil.example", "127.0.0.1.evil.example", "192.168.1.5", "0.0.0.0", "localhost:80x", "localhost:80@evil.example", "[::1].evil.example", "[localhost]", "evil@x.localhost", "a b.localhost", "127.0.0.010", NULL};
+    for (int i = 0; HERE[i]; i++) CHECK(lyn_is_local_host(HERE[i]), HERE[i]);
+    for (int i = 0; NOT[i]; i++) CHECK(!lyn_is_local_host(NOT[i]), NOT[i]);
+    /* The name that LYN_STUDIO_HOSTS and LYN_ADMIN_HOSTS are compared with */
+    static const char *const NAMES[][2] = {{"Dev.TEST:80", "dev.test"}, {" dev.test. ", "dev.test"}, {"[::1]:80", "::1"}, {"::1", "::1"}, {"localhost:80@evil.example", "localhost:80@evil.example"},
+                                           {"[::1].evil.example", "[::1].evil.example"}, {"", ""}, {NULL, ""}};
+    for (size_t i = 0; i < sizeof(NAMES) / sizeof(NAMES[0]); i++) {
+        char name[64];
+        lyn_host_name(NAMES[i][0], name, sizeof(name));
+        CHECK(strcmp(name, NAMES[i][1]) == 0, name);
+        lyn_host_name(NAMES[i][0], name, 5);
+        CHECK(strcmp(name, strlen(NAMES[i][1]) < 5 ? NAMES[i][1] : "") == 0, "a name with no room for it is none");
+    }
+    CHECK(!lyn_is_local_host(NULL) && !lyn_is_loopback(NULL) && lyn_is_loopback(" 127.0.0.1\t"), "no name, no address, and spaces around one");
+
+    /* The refusal names the first header in a fixed order, 100 characters of it, printable ASCII */
+    char why[200] = "", long_one[300], tiny[10];
+    LynVal *q = visit("GET", "/", NULL, "127.0.0.1", (const char *const[]){"Forwarded", "for=198.51.100.1", "X-Real-IP", "198.51.100.2", "x_forwarded_for", "198.51.100.3", NULL});
+    CHECK(lyn_remote_header(q, why, sizeof(why)) && strcmp(why, "X-Forwarded-For: 198.51.100.3") == 0, why);
+    CHECK(lyn_remote_header(q, tiny, sizeof(tiny)) && strcmp(tiny, "X-Forwar") != 0 && strlen(tiny) == 9, "no more than there is room for");
+    lyn_free(q);
+    memset(long_one, '9', 299); long_one[299] = '\0'; long_one[0] = '\xff';
+    q = visit("GET", "/", NULL, "127.0.0.1", (const char *const[]){"X-Real-IP", long_one, NULL});
+    CHECK(lyn_remote_header(q, why, sizeof(why)) && strlen(why) == 111 && strncmp(why, "X-Real-Ip: ?999", 15) == 0, why);
+    lyn_free(q);
+
+    struct sockaddr_in sa;
+    char ip[INET_ADDRSTRLEN] = "";
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    CHECK(lyn_server_peer(&sa, sizeof(sa), ip, sizeof(ip)) && strcmp(ip, "127.0.0.1") == 0, "the address that connected");
+    CHECK(!lyn_server_peer(&sa, 0, ip, sizeof(ip)), "a connection that is over gives none: what is left in memory doesn't count");
+    sa.sin_family = 0;
+    CHECK(!lyn_server_peer(&sa, sizeof(sa), ip, sizeof(ip)), "nor another kind of address");
+}
+
+static int answer_to(LynApp *app, LynVal *q, char **cookie, char *body, size_t cap) {
+    LynHttpResponse r;
+    lyn_http_handle(app, q, &r);
+    int status = r.status;
+    if (cookie) *cookie = extract_session_cookie(&r);
+    if (body) snprintf(body, cap, "%s", r.body ? r.body : "");
+    lyn_http_resp_free(&r);
+    lyn_free(q);
+    return status;
+}
+
+/* Who the session's user is for a request; "" for nobody */
+static const char *user_of(LynApp *app, const char *cookie, const char *peer, const char *const *h) {
+    static char name[64];
+    LynVal *q = visit("GET", "/", cookie, peer, h);
+    LynReqCtx rc;
+    lyn_cobol_lock();
+    lyn_req_init(&rc, app, q);
+    snprintf(name, sizeof(name), "%s", rc.user ? lyn_obj_get_str(rc.user, "name", "?") : "");
+    lyn_req_free(&rc);
+    lyn_cobol_unlock();
+    lyn_free(q);
+    return name;
+}
+
+/* A click on the account "admin" */
+static LynVal *dev_login(const char *const *h) {
+    LynVal *q = mk_req("POST", "/_lyn/admin/api/dev-login", NULL, "{\"id\":\"admin\"}", "application/json", NULL, "127.0.0.1");
+    for (; h && *h; h += 2) lyn_obj_set_str(lyn_obj_get(q, "headers"), h[0], h[1]);
+    return q;
+}
+
+/* A session as another version or the app itself would make it; quick: with the mark of 0.2.1 */
+static char *session_with(LynApp *app, const char *user_json, bool login, bool quick) {
+    LynVal *q = visit("GET", "/", NULL, "127.0.0.1", NULL), *u = lyn_json_parse(user_json, NULL, 0);
+    LynReqCtx rc;
+    lyn_req_init(&rc, app, q);
+    if (login) lyn_req_login(&rc, u); else lyn_session_set(&rc.session, "_user", lyn_clone(u));
+    if (quick) lyn_session_set(&rc.session, "_quick", lyn_bool(true));
+    char *set = lyn_session_cookie_header(&rc.session), *semi = strchr(set, ';');
+    if (semi) *semi = '\0';
+    lyn_req_free(&rc);
+    lyn_free(u); lyn_free(q);
+    return set;
+}
+
+static void test_quick_sign_in(void) {
+    printf("[6c] The console's quick sign-in, and its sessions...\n");
+    LynApp *app = lyn_app_load(DEMOS "/kanban", NULL);
+    CHECK(app != NULL, "examples/kanban loads");
+    if (!app) return;
+    lyn_db_exec(app->db, "CREATE TABLE people (id TEXT PRIMARY KEY, name TEXT, role TEXT)", NULL);
+    lyn_db_exec(app->db, "INSERT INTO people VALUES ('admin', 'Root', 'admin'), ('7', 'Ann', 'member')", NULL);
+    if (!lyn_obj_get(app->config, "auth")) lyn_obj_set(app->config, "auth", lyn_obj());
+    lyn_obj_set_str(lyn_obj_get(app->config, "auth"), "table", "people");
+    static const char *const X[] = {"X-Lyn-Admin", "1", NULL}, *const TUNNEL[] = {"X-Lyn-Admin", "1", "CF-Connecting-IP", "203.0.113.7", NULL};
+    static const char *const NAME[] = {"Host", "dev.test", NULL}, *const PROXY[] = {"X-Forwarded-For", "127.0.0.1", "Host", "app.localhost:8080", NULL};
+    char *cookie = NULL, *none = NULL, body[1200];
+#define QUICK(headers, out) answer_to(app, dev_login(headers), out, body, sizeof(body))
+#define SIGNED_IN(headers, from) strcmp(user_of(app, cookie, from, headers), "Root") == 0
+    CHECK(QUICK(X, &cookie) == 200 && *cookie, body);
+    CHECK(QUICK(TUNNEL, &none) == 403 && !*none, body);
+    free(none);
+    CHECK(answer_to(app, visit("GET", "/_lyn/admin", NULL, "127.0.0.1", TUNNEL), NULL, body, sizeof(body)) == 403 && strstr(body, "Cf-Connecting-Ip: 203.0.113.7"), body);
+
+    /* Its session works here, and nowhere else */
+    CHECK(SIGNED_IN(NULL, "127.0.0.1") && SIGNED_IN(PROXY, "127.0.0.1"), "the quick session at this computer");
+    CHECK(!*user_of(app, cookie, "10.0.0.5", NULL) && !*user_of(app, cookie, "127.0.0.1", TUNNEL) && !*user_of(app, cookie, "127.0.0.1", NAME), "is nobody's from elsewhere");
+    CHECK(SIGNED_IN(NULL, "127.0.0.1"), "which doesn't end it");
+
+    /* It ends when something else decides who gets in, also when that is too short to sign in with */
+    static const char *const SET[] = {"LYN_ADMIN_PASSWORD", "LYN_ADMIN_PASSWORD_HASH", "LYN_ADMIN_TOKEN", NULL};
+    for (int i = 0; SET[i]; i++) {
+        setenv(SET[i], "x", 1);
+        CHECK(!*user_of(app, cookie, "127.0.0.1", NULL), SET[i]);
+        CHECK(QUICK(X, &none) == 403 && !*none, body);
+        free(none);
+        unsetenv(SET[i]);
+        CHECK(!*user_of(app, cookie, "127.0.0.1", NULL), "the session doesn't come back");
+        free(cookie);
+        QUICK(X, &cookie);
+        CHECK(SIGNED_IN(NULL, "127.0.0.1"), "a new one");
+    }
+    lyn_obj_set(app->config, "admin", lyn_json_parse("{\"ability\":\"admin\"}", NULL, 0));
+    CHECK(!*user_of(app, cookie, "127.0.0.1", NULL) && QUICK(X, NULL) == 403, "an ability decides too");
+    lyn_obj_set(app->config, "admin", lyn_obj());
+    free(cookie);
+    QUICK(X, &cookie);
+    app->env.is_prod = true;
+    CHECK(!*user_of(app, cookie, "127.0.0.1", NULL), "nor does it count in production");
+    app->env.is_prod = false;
+    free(cookie);
+
+    /* Version 0.2.1 marked its quick sessions with true, 0.2.0 not at all, and both made up the account */
+    lyn_obj_set_str(lyn_obj_get(app->config, "auth"), "table", "");
+    const char *MADE_UP = "{\"id\":\"admin\",\"name\":\"Dev Admin\",\"role\":\"admin\"}";
+    for (int marked = 0; marked < 2; marked++) {
+        cookie = session_with(app, MADE_UP, false, marked);
+        CHECK(answer_to(app, visit("GET", "/", cookie, "127.0.0.1", NULL), &none, NULL, 0) == 200 && *none && !*user_of(app, none, "127.0.0.1", NULL), "an older quick session ends, with a new cookie");
+        CHECK(!*user_of(app, cookie, "127.0.0.1", NULL), "the old cookie is worth nothing");
+        free(none); free(cookie);
+    }
+    cookie = session_with(app, "{\"id\":\"7\",\"name\":\"Ann\",\"role\":\"admin\"}", false, false);
+    CHECK(strcmp(user_of(app, cookie, "203.0.113.7", NULL), "Ann") == 0, "an older session of the app stays");
+    free(cookie);
+    cookie = session_with(app, MADE_UP, true, false);
+    CHECK(strcmp(user_of(app, cookie, "203.0.113.7", TUNNEL), "Dev Admin") == 0, "the app's own account of that name signs in from anywhere");
+    free(cookie);
+#undef QUICK
+#undef SIGNED_IN
+    lyn_app_free(app);
+}
+
 static void test_demo_kanban(void) {
     printf("[7] Demo 2: examples/kanban (SprintFlow) 1:1 parity + RPC + RBAC + Admin...\n");
     LynVal *errs = NULL;
@@ -1010,6 +1234,8 @@ int main(void) {
     test_compiler_and_lsp();
     test_component_graph();
     test_demo_site();
+    test_local_visitor();
+    test_quick_sign_in();
     test_demo_kanban();
     test_demo_roster();
     test_demo_coop();

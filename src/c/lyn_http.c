@@ -7,6 +7,7 @@
 
 #include "lyn_crypto.h"
 #include "lyn_runtime_files.h"
+#include "lyn_visitor.h"
 
 #include <ctype.h>
 #include <limits.h>
@@ -106,16 +107,17 @@ bool lyn_http_is_cross_site(const LynVal *req) {
 }
 
 /* Development tools (Studio, reload, the open console): never in production, only for a browser on
- * this computer that asked for this computer by name, and not on another site's behalf. */
-bool lyn_http_dev_allowed(const LynApp *app, const LynVal *req, const char **why) {
-    const char *dummy;
-    if (!why) why = &dummy;
-    LynVal *hdrs = lyn_obj_get(req, "headers");
-    if (!app || lyn_env_is_prod(&app->env)) { *why = "off in production"; return false; }
-    if (!lyn_local_visitor(req)) { *why = "only for this computer, not through a proxy or a tunnel"; return false; }
-    if (!lyn_is_local_host(lyn_http_header(hdrs, "Host"))) { *why = "only as localhost"; return false; }
-    if (lyn_http_is_cross_site(req)) { *why = "not from another site"; return false; }
-    return true;
+ * this computer (lyn_visitor.c) that asked for this computer by name, and not on another site's behalf. */
+bool lyn_http_dev_allowed(const LynApp *app, const LynVal *req, char *why, size_t cap) {
+    char header[200] = "";
+    const char *no = !app || lyn_env_is_prod(&app->env) ? "off in production"
+                   : lyn_remote_header(req, header, sizeof(header)) ? "not through a proxy or tunnel"
+                   : !lyn_local_visitor(req) ? "only for this computer"
+                   : !lyn_is_local_host(lyn_http_header(lyn_obj_get(req, "headers"), "Host")) ? "only as localhost"
+                   : lyn_http_is_cross_site(req) ? "not from another site" : NULL;
+    if (no && why && *header) snprintf(why, cap, "%s (%s): open it at localhost, on the port that lyncb serve shows", no, header);
+    else if (no && why) snprintf(why, cap, "%s", no);
+    return !no;
 }
 
 /* =========================================================================
@@ -915,8 +917,8 @@ void lyn_http_handle(LynApp *app, LynVal *req, LynHttpResponse *resp) {
         goto done;
     }
     if (strcmp(path, "/_lyn/hmr") == 0) {
-        const char *why = "";
-        if (!lyn_http_dev_allowed(app, req, &why)) { json_error(resp, 403, why); goto done; }
+        char why[320];
+        if (!lyn_http_dev_allowed(app, req, why, sizeof(why))) { json_error(resp, 403, why); goto done; }
         lyn_obj_set_str(resp->headers, "Cache-Control", "no-store");
         resp->stream = LYN_STREAM_HMR;
         goto done;
@@ -944,7 +946,7 @@ void lyn_http_handle(LynApp *app, LynVal *req, LynHttpResponse *resp) {
     {
         LynReqCtx rc;
         lyn_req_init(&rc, app, req);
-        rc.dev = reads && lyn_http_dev_allowed(app, req, NULL);
+        rc.dev = reads && lyn_http_dev_allowed(app, req, NULL, 0);
         size_t queries_before = app->db ? app->db->query_count : 0;
         handle_app_request(&rc, resp);
         if (profiled(app, path)) prof = profile_entry(app, &rc, req, queries_before, prof_secrets = lyn_arr());

@@ -147,6 +147,13 @@ bool    lyn_req_can(LynReqCtx *rc, const char *perm);
 bool    lyn_req_login(LynReqCtx *rc, const LynVal *user);
 void    lyn_req_logout(LynReqCtx *rc);
 
+/* The Admin Console's quick sign-in, which asks for no password: is it there at all? In development, while nothing else
+ * decides who gets in (no LYN_ADMIN_PASSWORD or its hash, no LYN_ADMIN_TOKEN, no ability in lyn.json). lyn_req_login_quick
+ * signs in as an account without asking; the session works only for the developer at this computer, and only as long as
+ * this is so. */
+bool    lyn_quick_possible(const LynApp *app);
+bool    lyn_req_login_quick(LynReqCtx *rc, const LynVal *account);
+
 /* Changes when a file of public/ does (free it) */
 char   *lyn_app_css_version(const LynApp *app);
 

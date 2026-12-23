@@ -4,6 +4,8 @@
 #include "lyn_eval.h"
 #include <stdbool.h>
 #include <stddef.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -44,8 +46,8 @@ const char *lyn_http_header(const LynVal *headers, const char *name);
 /* Was this sent on behalf of another site? (Sec-Fetch-Site, Origin against Host) */
 bool lyn_http_is_cross_site(const LynVal *req);
 
-/* May this request use the development tools? *why says why not */
-bool lyn_http_dev_allowed(const LynApp *app, const LynVal *req, const char **why);
+/* May this request use the development tools? why (may be NULL) says why not */
+bool lyn_http_dev_allowed(const LynApp *app, const LynVal *req, char *why, size_t cap);
 
 /* Event streams: what is new since *since, as "data: ..." lines; false ends the stream */
 bool lyn_http_stream_next(LynApp *app, const LynHttpResponse *resp, int64_t *since, LynBuf *out);
@@ -54,6 +56,8 @@ bool lyn_http_stream_allowed(LynApp *app, LynVal *req, const char *channels);
 /* HTTP/1.1 server (lyn_server.c) */
 typedef struct LynServer LynServer;
 
+/* The address that connected; false when the system no longer knows it: the connection is over already */
+bool       lyn_server_peer(const struct sockaddr_in *from, socklen_t len, char *out, size_t cap);
 /* A listening socket, or -1 with the reason in err */
 int        lyn_server_listen(const char *host, int port, int *actual_port_out, char *err, size_t err_cap);
 LynServer *lyn_server_start_fd(LynApp *app, int listen_fd);
