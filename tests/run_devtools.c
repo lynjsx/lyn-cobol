@@ -4954,8 +4954,11 @@ static void test_crud_names(void) {
     lyn_db_exec_script(a->db,
         "CREATE TABLE sums (id INTEGER PRIMARY KEY, total REAL, page INTEGER, last TEXT, [order] TEXT, [group] TEXT, rows TEXT, error TEXT, args TEXT, \"offset\" TEXT, total_field TEXT, tail_ TEXT, value TEXT, id_ TEXT);"
         "CREATE TABLE members (id INTEGER PRIMARY KEY, name TEXT, api_token TEXT, password_hash TEXT, pin_hash TEXT);"
-        "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, password_hash TEXT NOT NULL, session_token TEXT NOT NULL DEFAULT 'none', remember_token TEXT);"
-        "INSERT INTO users (name, password_hash, remember_token) VALUES ('Eve', '$2y$10$Kept0nTheServer', 'r3memb3r');"
+        "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, password_hash TEXT NOT NULL, session_token TEXT NOT NULL DEFAULT 'none', remember_token TEXT, Role TEXT NOT NULL DEFAULT 'r0le-of-all', is_admin INTEGER, admin_note TEXT);"
+        "INSERT INTO users (name, password_hash, session_token, remember_token) VALUES ('Eve', '$2y$10$Kept0nTheServer', 's3ssion', 'r3memb3r');"
+        "CREATE TABLE people (id INTEGER PRIMARY KEY, name TEXT, password_hash TEXT DEFAULT 'Kept0nTheServer', role TEXT DEFAULT 'r0le-of-all', permissions TEXT);"
+        "INSERT INTO people (name) VALUES ('Flo');"
+        "CREATE TABLE logins (id INTEGER PRIMARY KEY, password_hash TEXT, role TEXT);"
         "CREATE TABLE devices (id INTEGER PRIMARY KEY, name TEXT, api_token TEXT NOT NULL);"
         "INSERT INTO members VALUES (5000000001, 'Ann', 'tok-S3cr/et@1', 'h', 'p'), (705032705, 'Bo', 't2', 'h', 'p');"
         "CREATE TABLE lyn_mine (id INTEGER PRIMARY KEY, a TEXT); CREATE TABLE [select] (id INTEGER PRIMARY KEY, a TEXT); CREATE TABLE _under (id INTEGER PRIMARY KEY, a TEXT);");
@@ -4963,6 +4966,9 @@ static void test_crud_names(void) {
         {"{\"model\":\"sums\"}", 200, "Sums"},
         {"{\"model\":\"MEMBERS\"}", 200, "\"table\":\"members\""},
         {"{\"model\":\"User\"}", 200, "\"table\":\"users\""},
+        {"{\"model\":\"people\",\"virtual\":true}", 200, "Scrolling list"},
+        {"{\"model\":\"logins\"}", 422, "taken when you name them"},
+        {"{\"model\":\"logins\",\"fields\":\"role\"}", 200, "Logins"},
         {"{\"model\":\"devices\",\"fields\":\"name, API_TOKEN\"}", 200, "Devices"}, /* the developer names it */
         {"{\"model\":\"members\",\"fields\":\"nope\",\"force\":true}", 422, "has no column nope to edit"},
         {"{\"model\":\"lyn_mine\"}", 422, "belong to Lyn"},
@@ -4985,8 +4991,9 @@ static void test_crud_names(void) {
     CHECK(page && strstr(page, "SELECT id, name FROM members") && !strstr(page, "token") && !strstr(page, "pin_hash"), "the page neither shows nor reads the secret columns: %.900s", page ? page : "");
     free(page);
     page = slurp(TMP "/crudapp/ui/pages/Users.lyncb");
-    CHECK(page && strstr(page, "SELECT id, name FROM users") && strstr(page, "INSERT INTO users (name) VALUES") && !strstr(page, "remember_token"), "a table of accounts: neither the list nor the form has a secret: %.1500s", page ? page : "");
-    CHECK(page && strstr(page, "*> Not on this page: password_hash, a secret that every row must have (NOT NULL): adding a row fails until") && strstr(page, "*> Not on this page: session_token, a secret (NOT NULL): a new row gets the default"),
+    CHECK(page && strstr(page, "SELECT id, name, admin_note FROM users") && strstr(page, "INSERT INTO users (name, admin_note) VALUES") && !strstr(page, "is_admin") && !strstr(page, "remember_token"), "a table of accounts: neither the list nor the form has a secret: %.1500s", page ? page : "");
+    CHECK(page && strstr(page, "*> Not on this page: password_hash, a secret. Every row must have it (NOT NULL): adding one fails until") && strstr(page, "*> Not on this page: session_token, a secret (NOT NULL): a new row gets the default") &&
+          strstr(page, "*> Not on this page: Role, which says who may do what (NOT NULL): a new row gets the default"),
           "and a comment names those that can't be empty: %.900s", page ? page : "");
     free(page);
     page = slurp(TMP "/crudapp/ui/pages/Devices.lyncb");
@@ -5014,9 +5021,22 @@ static void test_crud_names(void) {
     r = go(a, "GET", "/members", NULL, NULL, NULL);
     CHECK(r.status == 200 && strstr(r.body, "Ann") && !strstr(r.body, "S3cr"), "nor does the page's source have them");
     done(&r);
-    r = go(a, "GET", "/users", NULL, NULL, NULL);
-    CHECK(r.status == 200 && strstr(r.body, "Eve") && !strstr(r.body, "Kept0n") && !strstr(r.body, "r3memb3r") && !strstr(r.body, "password"), "the page of the accounts: the name, and no hash: %s", strstr(r.body, "<section") ? strstr(r.body, "<section") : r.body);
-    done(&r);
+    lyn_db_exec_script(a->db, "CREATE TABLE posts (user_id INTEGER REFERENCES users (id)); INSERT INTO posts VALUES (1);");
+    /* the whole answers of the pages and of their functions, not only what is to be seen */
+    static const struct { const char *fn, *args; int status; const char *has; } ASKED[] = {
+        {NULL, "/users", 200, "Eve"}, {NULL, "/people", 200, "Flo"}, {"PEOPLE-CREATE", "[\"Gus\"]", 200, "Added"}, {NULL, "/people", 200, "Gus"},
+        {"USERS-CREATE", "[\"Hal\",\"n\"]", 400, "The row wasn't added"}, {"PEOPLE-CREATE", "[\"\"]", 400, "name is required"}, {"PEOPLE-CREATE", "[\"Ida\",\"admin\",\"*\"]", 0, ""},
+        {"PEOPLE-DELETE", "[1]", 200, "Deleted"}, {"USERS-DELETE", "[1]", 400, "The row wasn't deleted"},
+    };
+    for (size_t i = 0; i < sizeof(ASKED) / sizeof(ASKED[0]); i++) {
+        r = ASKED[i].fn ? call_fn(a, ASKED[i].fn, ASKED[i].args) : go(a, "GET", ASKED[i].args, NULL, NULL, NULL);
+        CHECK((!ASKED[i].status || r.status == ASKED[i].status) && strstr(r.body, ASKED[i].has) && !strstr(r.body, "Kept0n") && !strstr(r.body, "r3memb3r") && !strstr(r.body, "s3ssion") && !strstr(r.body, "r0le") &&
+              !strstr(r.body, "password") && !strstr(r.body, "is_admin"), "%s %s: its answer has no secret and no role: %d %s", ASKED[i].fn ? ASKED[i].fn : "GET", ASKED[i].args, r.status, r.body);
+        done(&r);
+    }
+    row = lyn_db_query_one(a->db, "SELECT COUNT(*) AS n FROM people WHERE role <> 'r0le-of-all' OR permissions IS NOT NULL", NULL);
+    CHECK(lyn_obj_get_int(row, "n", -1) == 0, "nobody gets a role by asking for one");
+    lyn_free(row);
     /* an id of more than 32 bits is that row, not the one its lower half names */
     r = call_fn(a, "MEMBERS-DELETE", "[5000000001]");
     row = lyn_db_query_one(a->db, "SELECT group_concat(name) AS names FROM members", NULL);
@@ -5289,6 +5309,14 @@ static void test_beneath(void) {
         lyn_free(notif);
         lyn_free(m);
     }
+    /* a task whose time can't be read stops no app: the editor shows a warning, not an error */
+    LynVal *m = lyn_json_parse("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///Tasks.lyncb\",\"text\":\""
+                               "*> @Scheduled(\\\"61 * * * *\\\")\\n       IDENTIFICATION DIVISION.\\n       PROGRAM-ID. TASK.\\n       PROCEDURE DIVISION.\\n           GOBACK.\\n       END PROGRAM TASK.\\n\"}}}", NULL, 0), *notif = NULL;
+    lyn_free(lyn_lsp_handle_message(m, &notif));
+    const LynVal *said = lyn_obj_get(lyn_obj_get(notif, "params"), "diagnostics");
+    CHECK(lyn_arr_len(said) == 1 && lyn_obj_get_int(lyn_arr_get(said, 0), "severity", 0) == 2 && strstr(lyn_obj_get_str(lyn_arr_get(said, 0), "message", ""), "61"), "LSP: @Scheduled(\"61 * * * *\"): a warning: %s", lyn_json_stringify(said));
+    lyn_free(notif);
+    lyn_free(m);
     rm_rf(TMP "/lspapp");
     rm_rf(TMP "/args");
 }

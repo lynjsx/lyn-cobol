@@ -13,7 +13,7 @@ const returns = `           CALL "LYN-RPC-RETURN-TEXT" USING "ok"\n           GO
 const call = (name, sql, script) => program(name, none, `           CALL "LYN-DB-EXEC${script ? '-SCRIPT' : ''}" USING "${sql}"${script ? '' : ' "[]"'}\n${returns}`, '*> @Public\n');
 const FILES = {
   '.env': `APP_KEY=${KEY}\n`,
-  'ui/pages/Index.lyncb': program('Index', none, `           RETURN ( <div><button onClick={CALL "add-note"}>needs none</button>${['sign-in', 'or-ignore', 'with-schema', 'in-capitals', 'two-at-once', 'nothing-of-it'].map(f => `\n             <i onClick={CALL "${f}"}>.</i>`).join('')}</div> ).`),
+  'ui/pages/Index.lyncb': program('Index', none, `           RETURN ( <div><button onClick={CALL "add-note"}>needs none</button>${['sign-in', 'give-back', 'in-a-script', 'or-ignore', 'with-schema', 'in-capitals', 'two-at-once', 'nothing-of-it'].map(f => `\n             <i onClick={CALL "${f}"}>.</i>`).join('')}</div> ).`),
   'ui/pages/Notes.lyncb': program('Notes', '       01 WS-ROWS            PIC X(2000) VALUE SPACES.', `           CALL "LYN-DB-QUERY" USING "SELECT body FROM notes ORDER BY id" "[]" WS-ROWS\n           RETURN ( <p>{WS-ROWS}</p> ).`),
   'ui/pages/Mine.lyncb': program('Mine', none, '           RETURN ( <p>only for Ann</p> ).', '*> @Auth\n'),
   'ui/api.lyncb': [
@@ -23,6 +23,8 @@ const FILES = {
            GOBACK.`, '*> @Init\n'),
     program('sign-in', none, `           CALL "LYN-AUTH-LOGIN" USING '{"id":1,"name":"Ann","role":"admin"}'\n${returns}`, '*> @Public\n'),
     call('add-note', "INSERT INTO notes (body) VALUES ('from the app ' || (SELECT COUNT(*) FROM notes))"),
+    program('give-back', '       01 WS-ROWS            PIC X(200) VALUE SPACES.', `           CALL "LYN-DB-QUERY" USING "INSERT INTO notes (body) VALUES ('from the app ' || (SELECT COUNT(*) FROM notes)) RETURNING id" "[]" WS-ROWS\n${returns}`, '*> @Public\n'),
+    call('in-a-script', "INSERT INTO notes (body) VALUES ('from the app ' || (SELECT COUNT(*) FROM notes));", true),
     call('or-ignore', "UPDATE OR IGNORE notes SET body = body || '.'"),
     call('with-schema', "UPDATE main.notes SET body = body || '.'"),
     call('in-capitals', "UPDATE NOTES SET body = body || '.'"),
@@ -82,20 +84,32 @@ try {
   same(await sql(db, 'PRAGMA integrity_check'), 'ok', 'which is sound');
   same(await sql(db, "SELECT COUNT(*) FROM users"), '1', '@Init has made there what the app needs');
 
+  // The accounts can't be read, though the sessions can: nobody is signed out for it
+  await sql(db, "INSERT OR IGNORE INTO users VALUES (1, 'Ann', 'ann@example.com', 'admin')");
+  const again = (await rpc(s, 'sign-in', [])).cookie, asAnn = () => ask(s, '/mine', { headers: { Cookie: again } });
+  same((await asAnn()).status, 200, 'signed in there');
+  await sql(db, 'ALTER TABLE users RENAME TO users_away');
+  const unsure = await asAnn();
+  same([unsure.status === 200, unsure.headers['set-cookie']], [false, undefined], 'while the accounts can\'t be read nobody is let in, and nobody is signed out');
+  await sql(db, 'ALTER TABLE users_away RENAME TO users');
+  same((await asAnn()).status, 200, 'afterwards the session is as it was');
+
   // While a write waits for another program's lock, the file is replaced: the write goes to the new one
-  await other('second.sqlite', 'of the second');
-  await sql(at('second.sqlite'), "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, email TEXT, role TEXT)");
-  const holds = spawn('sqlite3', ['-batch', db], { stdio: ['pipe', 'pipe', 'inherit'] });
-  const locked = new Promise(r => holds.stdout.once('data', r));
-  holds.stdin.write("BEGIN IMMEDIATE; INSERT INTO notes (body) VALUES ('of the other program'); SELECT 'locked';\n");
-  await locked;
-  const waits = rpc(s, 'add-note', []);
-  await sleep(700);
-  fs.renameSync(at('second.sqlite'), db);
-  const late = await waits;
-  holds.stdin.end('ROLLBACK;\n');
-  await new Promise(r => holds.on('close', r));
-  same([late.status, await sql(db, 'SELECT body FROM notes ORDER BY id')], [200, 'of the second\nfrom the app 1'], 'a write that waited while the file was replaced');
+  for (const [fn, what] of [['add-note', 'a write'], ['give-back', 'a write that gives rows back'], ['in-a-script', 'a script']]) {
+    await other('second.sqlite', 'of the second');
+    await sql(at('second.sqlite'), 'CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, email TEXT, role TEXT)');
+    const holds = spawn('sqlite3', ['-batch', db], { stdio: ['pipe', 'pipe', 'inherit'] });
+    const locked = new Promise(r => holds.stdout.once('data', r));
+    holds.stdin.write("BEGIN IMMEDIATE; INSERT INTO notes (body) VALUES ('of the other program'); SELECT 'locked';\n");
+    await locked;
+    const waits = rpc(s, fn, []);
+    await sleep(700);
+    fs.renameSync(at('second.sqlite'), db);
+    const late = await waits;
+    holds.stdin.end('ROLLBACK;\n');
+    await new Promise(r => holds.on('close', r));
+    same([late.status, await sql(db, 'SELECT body FROM notes ORDER BY id')], [200, 'of the second\nfrom the app 1'], `${what} that waited while the file was replaced`);
+  }
 
   // No file: nobody makes an empty one in its place
   await sql(db, 'PRAGMA wal_checkpoint(TRUNCATE)');

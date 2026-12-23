@@ -666,7 +666,12 @@ static char *crud_source(const char *comp, const char *table, const CrudField *f
     lynbuf_puts(&b, ") VALUES (");
     if (id->new_id[0]) { lynbuf_appendf(&b, id->new_id, table); lynbuf_puts(&b, ", "); } /* the id: a new one */
     for (int i = 0; i < nf; i++) lynbuf_puts(&b, i ? ", ?" : "?");
-    lynbuf_appendf(&b, ")\" WS-VALUES\n           CALL \"LYN-RPC-RETURN-TEXT\" USING \"Added\"\n           GOBACK.\n       END PROGRAM %s-CREATE.\n\n", up);
+    lynbuf_appendf(&b, ")\" WS-VALUES\n"
+                       "           IF RETURN-CODE < 0\n"
+                       "               CALL \"LYN-RPC-THROW\" USING \"The row wasn't added. The server's terminal says why.\"\n"
+                       "               GOBACK\n"
+                       "           END-IF\n"
+                       "           CALL \"LYN-RPC-RETURN-TEXT\" USING \"Added\"\n           GOBACK.\n       END PROGRAM %s-CREATE.\n\n", up);
 
     /* delete */
     lynbuf_appendf(&b, "*> Deletes a row of %s by its id.\n", table);
@@ -679,20 +684,31 @@ static char *crud_source(const char *comp, const char *table, const CrudField *f
                        "           CALL \"LYN-RPC-ARG-STR\" USING 1 WS-ID\n"
                        "           CALL \"LYN-JSON-ADD\" USING WS-VALUES WS-ID\n"
                        "           CALL \"LYN-DB-EXEC\" USING \"DELETE FROM %s WHERE id = ?\" WS-VALUES\n"
+                       "           IF RETURN-CODE < 0\n"
+                       "               CALL \"LYN-RPC-THROW\" USING \"The row wasn't deleted. The server's terminal says why.\"\n"
+                       "               GOBACK\n"
+                       "           END-IF\n"
                        "           CALL \"LYN-RPC-RETURN-TEXT\" USING \"Deleted\"\n"
                        "           GOBACK.\n       END PROGRAM %s-DELETE.\n", id->text ? "string" : "int", up, table, up);
     return lynbuf_steal(&b);
 }
 
-/* The columns a page of the table edits: not its id, nor when a row was made; passwords, tokens and other secrets only when
- * the developer names the fields (all) */
+/* A column that says who may do what: whoever adds a row could make an administrator of it */
+static bool gives_rights(const char *name) {
+    static const char *const THESE[] = {"role", "roles", "is_admin", "is_staff", "is_superuser", "admin", "permissions", NULL};
+    for (int i = 0; THESE[i]; i++) if (lyn_strcasecmp(name, THESE[i]) == 0) return true;
+    return false;
+}
+
+/* The columns a page of the table edits: not its id, nor when a row was made; secrets (passwords, tokens) and what gives
+ * rights only when the developer names the fields (all). The page's queries ask for these columns and no others */
 static int table_fields(LynDb *db, const char *table, CrudField *out, int max, bool all) {
     LynVal *cols = lyn_db_table_info(db, table);
     int n = 0;
     for (size_t i = 0; i < lyn_arr_len(cols) && n < max; i++) {
         const LynVal *c = lyn_arr_get(cols, i);
         const char *name = lyn_obj_get_str(c, "name", ""), *t = lyn_obj_get_str(c, "type", "");
-        if (strcmp(name, "id") == 0 || !ident(name) || lyn_obj_get_int(c, "pk", 0) || (!all && lyn_db_is_secret_column(name)) ||
+        if (strcmp(name, "id") == 0 || !ident(name) || lyn_obj_get_int(c, "pk", 0) || (!all && (lyn_db_is_secret_column(name) || gives_rights(name))) ||
             strcmp(name, "created_at") == 0 || strcmp(name, "updated_at") == 0) continue;
         snprintf(out[n].name, sizeof(out[n].name), "%s", name);
         snprintf(out[n].type, sizeof(out[n].type), "%s", lyn_strncasecmp(t, "INT", 3) == 0 ? "int"
@@ -703,19 +719,20 @@ static int table_fields(LynDb *db, const char *table, CrudField *out, int max, b
     return n;
 }
 
-/* A comment that names the secret columns which can't be NULL and aren't among the page's fields */
-static void secrets_left_out(LynDb *db, const char *table, const CrudField *f, int nf, LynBuf *out) {
+/* A comment that names the columns with secrets or rights which can't be NULL and aren't among the page's fields */
+static void columns_left_out(LynDb *db, const char *table, const CrudField *f, int nf, LynBuf *out) {
     LynVal *cols = lyn_db_table_info(db, table);
     for (size_t i = 0; i < lyn_arr_len(cols); i++) {
         const LynVal *c = lyn_arr_get(cols, i), *preset = lyn_obj_get(c, "dflt_value");
         const char *name = lyn_obj_get_str(c, "name", "");
-        bool here = !lyn_db_is_secret_column(name) || !lyn_obj_get_int(c, "notnull", 0);
+        bool secret = lyn_db_is_secret_column(name), here = (!secret && !gives_rights(name)) || !lyn_obj_get_int(c, "notnull", 0);
         for (int k = 0; k < nf && !here; k++) here = lyn_strcasecmp(f[k].name, name) == 0;
         if (here) continue;
         lynbuf_puts(out, "*> Not on this page: ");
         for (const char *p = name; *p; p++) lynbuf_putc(out, (unsigned char)*p < ' ' || *p == 127 ? '?' : *p); /* (a name may have a line break) */
-        lynbuf_puts(out, !preset || preset->type == LYN_NULL ? ", a secret that every row must have (NOT NULL): adding a row fails until the program below makes its value.\n"
-                                                             : ", a secret (NOT NULL): a new row gets the default of its column.\n");
+        lynbuf_puts(out, secret ? ", a secret" : ", which says who may do what");
+        lynbuf_puts(out, !preset || preset->type == LYN_NULL ? ". Every row must have it (NOT NULL): adding one fails until the program below makes its value.\n"
+                                                             : " (NOT NULL): a new row gets the default of its column.\n");
     }
     lyn_free(cols);
 }
@@ -823,7 +840,7 @@ static void crud(LynApp *app, const LynVal *b, const char *model, const char *sp
         memcpy(fields, given, sizeof(fields));
         nf = ng;
     }
-    if (nf == 0) { fail(app, resp, 422, exists ? "The table has no columns to edit" : "There is no such table: give its fields, e.g. name:string, price:float"); return; }
+    if (nf == 0) { fail(app, resp, 422, exists ? "The table has no columns to edit. Those with secrets, and those that say who may do what, are taken when you name them in the fields" : "There is no such table: give its fields, e.g. name:string, price:float"); return; }
     char mig[PATH_MAX] = "", comp[96], path[PATH_MAX], up[80], route[100], prog[100];
     if (!exists && waiting_migration(app, table, mig, sizeof(mig))) {
         snprintf(err, sizeof(err), "The migration %.300s makes the table %s and hasn't run yet: run it in Database & Migrations first, or delete the file", mig, table);
@@ -855,7 +872,7 @@ static void crud(LynApp *app, const LynVal *b, const char *model, const char *sp
     }
     LynBuf left;
     lynbuf_init(&left);
-    if (exists) secrets_left_out(app->db, table, fields, nf, &left);
+    if (exists) columns_left_out(app->db, table, fields, nf, &left);
     char *src = crud_source(comp, table, fields, nf, virt, auth, &id, left.data ? left.data : "");
     lynbuf_free(&left);
     LynVal *names = components_of(src, "crud" LYN_EXT, err, sizeof(err));

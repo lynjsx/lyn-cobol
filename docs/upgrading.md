@@ -80,8 +80,6 @@
 - **Cache in Redis:** keys start with `lyn:cache:`, and emptying the cache deletes only those. What was cached before
   isn't found any more, and stays in Redis until it expires or you delete it.
 - **Schedules:** a program that ended the server's process isn't started again in the same minute.
-- **CRUD pages** that Studio writes leave out columns with passwords, tokens and other secrets. Pages it wrote before
-  are your files: look whether one shows such a column.
 - **Two pages for the same addresses** (`ui/pages/x/[id].lyncb` and `ui/pages/x/[slug].lyncb`) are an error that names
   both. Only one of them ever answered: delete the other.
 - **Studio's demos** of other repositories run only where the system can confine them: [what they may
