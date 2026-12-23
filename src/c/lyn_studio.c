@@ -267,6 +267,14 @@ static const char *call_name(const LynApp *app, const char *name, const LynVal *
     return name;
 }
 
+static LynVal *endpoint_param(const char *name, size_t len, const char *type) {
+    LynVal *o = lyn_obj();
+    lyn_obj_set(o, "name", lyn_strn(name, len));
+    lyn_obj_set_str(o, "type", type);
+    lyn_obj_set_bool(o, "optional", false);
+    return o;
+}
+
 static void api_routes(LynApp *app, LynHttpResponse *resp) {
     LynVal *pages = lyn_arr(), *eps = lyn_arr(), *fns = lyn_arr(), *cache = lyn_obj();
     for (size_t i = 0; i < lyn_arr_len(app->routes); i++) {
@@ -291,14 +299,14 @@ static void api_routes(LynApp *app, LynHttpResponse *resp) {
             const char *end = strchr(b, '}');
             if (!end) break;
             size_t n = strcspn(b + 1, ":}");
-            if (n) lyn_arr_push(params, lyn_strn(b + 1, n));
+            if (n) lyn_arr_push(params, endpoint_param(b + 1, n, "string"));
         }
         const LynVal *ps = lyn_obj_get(lyn_obj_get(ast, "annotations"), "Params");
         for (size_t j = 0; ps && ps->type == LYN_OBJ && j < ps->u.o.len; j++) {
             const char *k = ps->u.o.entries[j].key;
             bool seen = k[0] == '_';
-            for (size_t m = 0; m < lyn_arr_len(params) && !seen; m++) seen = strcmp(lyn_as_str(lyn_arr_get(params, m), ""), k) == 0;
-            if (!seen) lyn_arr_push(params, lyn_str(k));
+            for (size_t m = 0; m < lyn_arr_len(params) && !seen; m++) seen = strcmp(lyn_obj_get_str(lyn_arr_get(params, m), "name", ""), k) == 0;
+            if (!seen) lyn_arr_push(params, endpoint_param(k, strlen(k), lyn_as_str(ps->u.o.entries[j].val, "mixed")));
         }
         lyn_obj_set_str(o, "method", lyn_obj_get_str(e, "method", "GET"));
         lyn_obj_set_str(o, "path", lyn_obj_get_str(e, "path", "/"));

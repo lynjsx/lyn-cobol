@@ -68,6 +68,22 @@ export async function serve(dir, port, options = {}) {
   throw new Error(`the server of ${dir} doesn't answer:\n${s.log}`);
 }
 
+/** GitHub as a test says it: a program named curl, in front of the real one, gives the answers of tell({ url: [status, text] });
+ *  every other URL is a 404, and status 0 is no answer. env is for the server */
+export function hub(name) {
+  const bin = path.join(ROOT, 'build/tmp', `${name}-bin`), answers = `${bin}.json`;
+  const tell = world => fs.writeFileSync(answers, JSON.stringify(world));
+  fs.mkdirSync(bin, { recursive: true });
+  tell({});
+  fs.writeFileSync(path.join(bin, 'curl'), `#!${process.execPath}
+const url = process.argv[process.argv.length - 1], world = JSON.parse(require('fs').readFileSync(${JSON.stringify(answers)}));
+const [status, text, ms = 0] = world[url] ?? [404, '{"message":"Not Found"}'];
+if (status === 0) process.exit(7);
+setTimeout(() => process.stdout.write(text + '\\n' + status), ms);
+`, { mode: 0o755 });
+  return { tell, env: { PATH: `${bin}:${process.env.PATH}` } };
+}
+
 /** A request with any header, also Host, which fetch() doesn't let through; from: the address of this computer that it comes from */
 export function ask(s, url, { method = 'GET', headers = {}, body, from = '127.0.0.1', timeout = 30000 } = {}) {
   return new Promise((done, fail) => {

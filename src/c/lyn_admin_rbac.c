@@ -350,9 +350,7 @@ LynVal *lyn_rbac_permissions(LynApp *app) {
     }
     LynVal *list = lyn_arr();
     for (size_t i = 0; i < catalog->u.o.len; i++) {
-        LynVal *e = lyn_clone(catalog->u.o.entries[i].val);
-        lyn_obj_set_bool(e, "custom", lyn_obj_get_bool(e, "isCustom", false)); /* the contract's name for it */
-        lyn_arr_push(list, e);
+        lyn_arr_push(list, lyn_clone(catalog->u.o.entries[i].val));
     }
     lyn_free(catalog);
     if (lyn_arr_len(list) > 1) qsort(list->u.a.items, lyn_arr_len(list), sizeof(LynVal *), cmp_perm);
@@ -386,7 +384,6 @@ LynVal *lyn_rbac_save_permission(LynDb *db, const LynVal *body, char *err, size_
     lyn_obj_set_str(o, "category", cat);
     lyn_obj_set_str(o, "description", desc);
     lyn_obj_set_bool(o, "isCustom", true);
-    lyn_obj_set_bool(o, "custom", true);
     free(key); free(label); free(cat); free(desc);
     return o;
 }
@@ -961,8 +958,7 @@ LynVal *lyn_rbac_inspect(LynApp *app, const char *uid, const char *check) {
     lyn_obj_set(o, "user", user);
     lyn_obj_set(o, "groups", groups);
     lyn_obj_set(o, "roles", roles);
-    lyn_obj_set(o, "permissions", lyn_clone(eff));
-    lyn_obj_set(o, "effectivePermissions", eff);
+    lyn_obj_set(o, "permissions", eff);
     if (check && *check) {
         LynVal *c = lyn_obj();
         char *k = norm_key(check);

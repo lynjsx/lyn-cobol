@@ -330,13 +330,13 @@ static LynApp *load_fixture(const char *dir) {
  * The shared pages: lyn-php's files byte for byte, served with only their placeholders filled
  * ========================================================================= */
 
-/* lyn-php shared-ui (7adb0c0): src/Dev/ui/<file> */
+/* lyn-php studio-pages (049105a): src/Dev/ui/<file> */
 static const char *const SHARED[][2] = {
-    {"studio.html", "3776d6deeff10f5fd40b8dc81bd443c0c27f824defcc4ae16db61a1179f2940d"},
-    {"studio-graph.js", "69291bbca5b3c031b65b1c10d7aaad0e07db6b8586d3515fb286b7e72dd87d3c"},
-    {"admin.html", "e927c948e6e49327b034ca443c6d42137931a48a15de495912d6897e5975b58a"},
-    {"admin-login.html", "6bf88d207a20a44813e0b7640e2326c5bbe7a8d5819b4a17a820387a6501e530"},
-    {"admin-forbidden.html", "c0b658c5f8856905640bf945a088e5dd4a6d3075995d7f436e794ab0940e8bcc"},
+    {"studio.html", "1af507295f019ce5d2013dccbcea52c4df0565350ab44c1b7bfd67b395355c7c"},
+    {"studio-graph.js", "7fa92d536a4584e9d39c6a51505d993c2cf44e47338fc7f1133c532c4e035125"},
+    {"admin.html", "f9b534977f4673dbffa9e72bfd425f4fba7b3fb0e84acf7d586c30bf368269ec"},
+    {"admin-login.html", "5220f7b6c6574481085bf999c6433bf12d7172de22af5c00d9eecd8f4c4ddc14"},
+    {"admin-forbidden.html", "0bed1b8ecdfe8ff33415ce8d042afc007ca486075eadeed1a5bd02b8ab32e16a"},
 };
 
 static char *shared_file(const char *name) {
@@ -876,8 +876,8 @@ static void test_studio_overview(LynApp *app) {
     CHECK(r.status == 200 && lyn_arr_len(pages) == 1 && strcmp(lyn_obj_get_str(lyn_arr_get(pages, 0), "path", ""), "/") == 0, "routes: the page");
     const LynVal *rep = find_by(eps, "path", "/api/report");
     const LynVal *st = find_by(eps, "path", "/api/admin/stats/{id}");
-    CHECK(st && lyn_arr_len(lyn_obj_get(st, "params")) == 1 && strcmp(lyn_as_str(lyn_arr_get(lyn_obj_get(st, "params"), 0), ""), "id") == 0, "an endpoint's {id}");
-    CHECK(lyn_arr_len(eps) == 5 && rep && strcmp(lyn_as_str(lyn_arr_get(lyn_obj_get(rep, "params"), 0), ""), "q") == 0, "routes: the endpoints: %s", rep ? lyn_json_stringify(rep) : "");
+    CHECK(st && lyn_arr_len(lyn_obj_get(st, "params")) == 1 && strcmp(lyn_obj_get_str(lyn_arr_get(lyn_obj_get(st, "params"), 0), "name", ""), "id") == 0, "an endpoint's {id}");
+    CHECK(lyn_arr_len(eps) == 5 && rep && strcmp(lyn_obj_get_str(lyn_arr_get(lyn_obj_get(rep, "params"), 0), "name", ""), "q") == 0, "routes: the endpoints: %s", rep ? lyn_json_stringify(rep) : "");
     const LynVal *ping = find_by(fns, "function", "ADMIN-PING"), *greet = find_by(fns, "function", "ADMIN-GREET");
     CHECK(ping && greet && strstr(lyn_obj_get_str(greet, "signature", ""), "USING name: string, age: int") &&
           strcmp(lyn_obj_get_str(greet, "path", ""), "ui/Admin.lyncb") == 0 && lyn_obj_get_int(greet, "line", 0) > 1,

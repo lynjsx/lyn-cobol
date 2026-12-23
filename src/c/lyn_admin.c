@@ -964,7 +964,7 @@ static LynVal *build_item(const LynApp *app, const char *id, const char *kind, c
     lyn_obj_set_str(it, "type", type);
     lyn_obj_set_str(it, "title", *title ? title : short_title);
     lyn_obj_set_str(it, "description", lyn_obj_get_str(ad, "description", ""));
-    lyn_obj_set(it, "icon", *lyn_obj_get_str(ad, "icon", "") ? lyn_str(lyn_obj_get_str(ad, "icon", "")) : lyn_null());
+    lyn_obj_set_str(it, "icon", lyn_obj_get_str(ad, "icon", ""));
     lyn_obj_set_int(it, "order", ad && lyn_obj_has(ad, "order") ? lyn_obj_get_int(ad, "order", 100) : 100);
     const char *ability = ability_in(anns);
     lyn_obj_set(it, "ability", ability ? lyn_str(ability) : lyn_null());
