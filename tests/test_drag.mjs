@@ -6,14 +6,15 @@ import { fileURLToPath } from 'node:url';
 import { check, same, done, serve, chrome } from './lib.mjs';
 
 const PORT = 18640;
-const dir = mkdtempSync(join(tmpdir(), 'lyncb-drag-'));
-cpSync(fileURLToPath(new URL('../examples/kanban', import.meta.url)), dir, { recursive: true, filter: f => !/[/\\](data|storage|\.lyn-cache)([/\\]|$)|\.sqlite(-wal|-shm)?$/.test(f) });
 
 const browser = await chrome(PORT + 5);
 if (!browser) console.log('  no Chrome on this computer: skipped');
 else {
-  const s = await serve(dir, PORT, { env: { LYN_JOBS: 'off' } });
+  const dir = mkdtempSync(join(tmpdir(), 'lyncb-drag-'));
+  let s;
   try {
+    cpSync(fileURLToPath(new URL('../examples/kanban', import.meta.url)), dir, { recursive: true, filter: f => !/[/\\](data|storage|\.lyn-cache)([/\\]|$)|\.sqlite(-wal|-shm)?$/.test(f) });
+    s = await serve(dir, PORT, { env: { LYN_JOBS: 'off' } });
     const page = await browser.page();
     const counts = `[...document.querySelectorAll('.kanban-col')].map(c => c.querySelectorAll('.task-card').length).join()`;
     const before = async () => { await page.go(`http://127.0.0.1:${PORT}/`); await page.until(`document.querySelectorAll('.task-card').length === 16`, 'the board'); return page.js(counts); };
@@ -37,6 +38,6 @@ else {
     await page.until(`${counts} === '2,4,4,3,3'`, 'the button moves a card back');
     same(await before(), '2,4,4,3,3', 'the moves are kept');
     same(page.errors, [], 'no errors in the browser');
-  } finally { await browser.close(); await s.stop(); rmSync(dir, { recursive: true, force: true }); }
+  } finally { await browser.close(); await s?.stop(); rmSync(dir, { recursive: true, force: true }); }
 }
 done('Drag and drop');
