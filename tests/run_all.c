@@ -17,12 +17,15 @@
 #include "lyn_worker.h"
 
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <libcob.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 /* The demos run in a copy, so a server that uses examples/ meanwhile keeps its database */
@@ -319,6 +322,39 @@ static void test_db_auth_rbac(void) {
     LynVal *good = lyn_token_verify("secret-key-at-least-32-bytes-long!!", tok, "access", "api.lyn", rev_file, terr, sizeof(terr));
     CHECK(good != NULL, "without a list nothing is revoked");
     lyn_free(good);
+    /* Processes that revoke at the same time: every token is in the list */
+    pid_t revokers[4];
+    for (int p = 0; p < 4; p++) {
+        if ((revokers[p] = fork()) == 0) {
+            bool all = true;
+            for (int i = 0; i < 50; i++) { char jti[32]; snprintf(jti, sizeof(jti), "p%d-%d", p, i); all = lyn_token_revoke(rev_file, jti, 0) && all; }
+            _exit(all ? 0 : 1);
+        }
+    }
+    int told = 0, listed = 0;
+    for (int p = 0; p < 4; p++) { int st = 1; waitpid(revokers[p], &st, 0); if (st == 0) told++; }
+    for (int p = 0; p < 4; p++) for (int i = 0; i < 50; i++) { char jti[32]; snprintf(jti, sizeof(jti), "p%d-%d", p, i); if (lyn_token_is_revoked(rev_file, jti)) listed++; }
+    CHECK(told == 4, "four processes that revoke at once say that it was written");
+    CHECK(listed == 200, "all 200 tokens that four processes revoked at once are in the list");
+    CHECK(!lyn_token_is_revoked(rev_file, "p4-0"), "and no other");
+    /* One that waits for the lock goes on when it is free; one that ended has given it back */
+    char lock_file[64]; snprintf(lock_file, sizeof(lock_file), "%s.lock", rev_file);
+    int ready[2]; char c = 0;
+    if (pipe(ready) == 0 && (revokers[0] = fork()) == 0) {
+        int fd = open(lock_file, O_RDWR);
+        if (fd < 0 || flock(fd, LOCK_EX) != 0 || write(ready[1], "1", 1) != 1) _exit(1);
+        usleep(200000);
+        _exit(0); /* (without giving it back itself) */
+    }
+    close(ready[1]);
+    CHECK(read(ready[0], &c, 1) == 1 && lyn_token_revoke(rev_file, "waited", 0) && lyn_token_is_revoked(rev_file, "waited") && lyn_token_is_revoked(rev_file, "p3-49"), "a list that another process has locked is waited for");
+    waitpid(revokers[0], NULL, 0); close(ready[0]);
+    unlink(rev_file); unlink(lock_file);
+    /* Where no lock can be made, nothing is said to be written */
+    if (mkdir(lock_file, 0700) == 0) {
+        CHECK(!lyn_token_revoke(rev_file, "x", 0) && access(rev_file, F_OK) != 0, "no lock, no change");
+        rmdir(lock_file);
+    }
     lyn_free(okc); lyn_free(cl); free(tok);
 
     /* H-18 OAuth 2.0 PKCE S256 */

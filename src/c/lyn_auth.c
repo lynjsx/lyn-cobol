@@ -1,3 +1,5 @@
+#define _GNU_SOURCE
+#define _DARWIN_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #include "lyn_auth.h"
 #include "lyn_crypto.h"
@@ -5,10 +7,12 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -501,12 +505,38 @@ static LynVal *revocations(const char *file) {
     return NULL;
 }
 
+/* The lock of the list, which a process has while it reads and rewrites it: of two that revoke at once, the second would
+   otherwise write the list without the first one's token. A file of its own, since the list is replaced at each change.
+   -1 when it can't be made, or another process keeps it for five seconds */
+static int revocations_lock(const char *file) {
+    size_t cap = strlen(file) + 6;
+    char *path = (char *)malloc(cap), *slash;
+    snprintf(path, cap, "%s", file);
+    if ((slash = strrchr(path, '/')) && slash > path) { *slash = '\0'; lyn_mkdir_p(path); }
+    snprintf(path, cap, "%s.lock", file);
+    int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    free(path);
+    struct timespec begun, now, t = {0, 2000000L};
+    clock_gettime(CLOCK_MONOTONIC, &begun);
+    while (fd >= 0 && flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        if ((errno != EWOULDBLOCK && errno != EINTR) || now.tv_sec - begun.tv_sec >= 5) { close(fd); return -1; }
+        nanosleep(&t, NULL);
+    }
+    return fd;
+}
+
 /* False when it couldn't be written down. A list that can't be read stays as it is: with a new one the tokens that were
    revoked before would be good again */
 bool lyn_token_revoke(const char *revocation_file, const char *jti, int64_t exp_ts) {
     if (!revocation_file || !jti || !*jti) return false;
-    LynVal *map = revocations(revocation_file);
-    if (!map) return false;
+    int lock = revocations_lock(revocation_file);
+    LynVal *map = lock >= 0 ? revocations(revocation_file) : NULL;
+    if (!map) {
+        if (lock >= 0) close(lock);
+        else fprintf(stderr, "[lyn] A token wasn't revoked, because %s.lock can't be locked\n", revocation_file);
+        return false;
+    }
     int64_t now = (int64_t)time(NULL);
     /* Prune expired revocations */
     LynVal *clean = lyn_obj();
@@ -517,6 +547,7 @@ bool lyn_token_revoke(const char *revocation_file, const char *jti, int64_t exp_
     lyn_obj_set_int(clean, jti, exp_ts > 0 ? exp_ts : now + 86400);
     char *js = lyn_json_stringify(clean);
     bool ok = lyn_write_file_atomic(revocation_file, js, strlen(js), 0600);
+    close(lock);
     free(js); lyn_free(map); lyn_free(clean);
     return ok;
 }
