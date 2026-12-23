@@ -28,6 +28,10 @@ An answer from the database, or a piece of JSON, that is longer than its field l
 [lyn] LYN-DB-QUERY: the answer is 9120 characters and the field has room for 8000; it is left empty.
 ```
 
+A list or object that grows past its field with [`LYN-JSON-ADD` or `LYN-JSON-SET`](json-dates-money.md#build-json) isn't
+JSON any more: what you add after that is left out, and a statement or a job with these values doesn't run
+(`RETURN-CODE` is -1, or the job's number).
+
 Text from a visitor is cut at the end of the field, never in the middle of a character.
 
 `WORKING-STORAGE` has its `VALUE`s again for every request. Nothing stays in a field between two visitors.

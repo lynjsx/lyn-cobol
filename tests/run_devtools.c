@@ -5550,6 +5550,51 @@ static void test_many_accounts(void) {
     rm_rf(TMP "/many");
 }
 
+/* Values that don't fit in the field for them: neither a row nor a job is made of the last ones, in the wrong places */
+static void test_json_past_field(void) {
+    printf("[36] A list of values that grows past its field\n");
+    rm_rf(TMP "/past");
+    put(TMP "/past/lyn.json", "{\"name\": \"Past\", \"database\": \"p.sqlite\"}");
+    put(TMP "/past/.env", "APP_KEY=0123456789abcdef0123456789abcdef0123456789abcdef\n");
+    put(TMP "/past/ui/pages/Index.lyncb", PROG("Index", "", NOFIELDS, "           RETURN ( <button onClick={CALL \"ADD-ROW\" USING \"x\"}>add</button> ).\n"));
+    put(TMP "/past/ui/Server.lyncb",
+        PROG("ADD-ROW", "*> @Public\n*> @Params(text: string)\n",
+             "       01 WS-TEXT            PIC X(60)   VALUE SPACES.\n"
+             "       01 WS-ARGS            PIC X(40)   VALUE \"[]\".\n"
+             "       01 WS-DOC             PIC X(40)   VALUE \"{}\".\n"
+             "       01 WS-ID              BINARY-DOUBLE VALUE 0.\n"
+             "       01 WS-SAID            PIC X(80)   VALUE \"stored\".\n",
+             "           CALL \"LYN-RPC-ARG-STR\" USING 1 WS-TEXT\n"
+             "           CALL \"LYN-JSON-ADD\" USING WS-ARGS WS-TEXT\n"
+             "           CALL \"LYN-JSON-ADD\" USING WS-ARGS \"role\"\n"
+             "           CALL \"LYN-JSON-SET-TEXT\" USING WS-DOC \"text\" WS-TEXT\n"
+             "           CALL \"LYN-JSON-SET-TEXT\" USING WS-DOC \"b\" \"c\"\n"
+             "           CALL \"LYN-QUEUE-PUSH\" USING \"later\" WS-DOC WS-ID\n"
+             "           CALL \"LYN-DB-EXEC\" USING \"INSERT INTO two (a, b) VALUES (?, ?)\" WS-ARGS\n"
+             "           IF RETURN-CODE < 0\n               MOVE \"refused\" TO WS-SAID\n           END-IF\n"
+             "           CALL \"LYN-RPC-RETURN-TEXT\" USING WS-SAID\n           GOBACK.\n"));
+    LynVal *errs = NULL;
+    LynApp *a = lyn_app_load(TMP "/past", &errs);
+    char *said = errs ? lyn_json_stringify(errs) : NULL;
+    CHECK(a != NULL, "the app loads: %.900s", said ? said : "");
+    free(said);
+    lyn_free(errs);
+    if (!a) return;
+    lyn_db_exec_script(a->db, "CREATE TABLE two (id INTEGER PRIMARY KEY, a TEXT, b TEXT)");
+    R r = call_fn(a, "ADD-ROW", "[\"a short one\"]");
+    CHECK(strstr(r.body, "stored") != NULL, "values that fit: %s", r.body);
+    done(&r);
+    r = call_fn(a, "ADD-ROW", "[\"a text of more than forty characters, so the list is full\"]");
+    CHECK(strstr(r.body, "refused") != NULL, "values that don't: the statement doesn't run, and its result says so: %s", r.body);
+    done(&r);
+    LynVal *row = lyn_db_query_one(a->db, "SELECT (SELECT group_concat(a || '/' || b) FROM two) AS two, (SELECT group_concat(payload) FROM lyn_jobs) AS jobs", NULL);
+    CHECK(strcmp(lyn_obj_get_str(row, "two", ""), "a short one/role") == 0, "one row, whole: %s", lyn_obj_get_str(row, "two", ""));
+    CHECK(strcmp(lyn_obj_get_str(row, "jobs", ""), "{\"text\":\"a short one\",\"b\":\"c\"}") == 0, "one job, whole: %s", lyn_obj_get_str(row, "jobs", ""));
+    lyn_free(row);
+    lyn_app_free(a);
+    rm_rf(TMP "/past");
+}
+
 int main(int argc, char **argv) {
     cob_init(0, NULL);
     if (argc == 3 && strcmp(argv[1], "studio:demo") == 0) return lyn_studio_print_demo(argv[2]); /* Studio runs a demo apart */
@@ -5583,6 +5628,7 @@ int main(int argc, char **argv) {
     test_held_runs();
     test_failed_task_again();
     test_many_accounts();
+    test_json_past_field();
     LynApp *app = load_fixture(TMP "/app");
     test_shared_pages(app);
     test_studio_guards(app);

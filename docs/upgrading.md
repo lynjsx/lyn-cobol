@@ -32,7 +32,8 @@
   console answers a name it doesn't know with 403, which says what to write.
 - **Values longer than their field:** a list of SQL values that its field cut is no JSON any more. Such a statement
   doesn't run (`RETURN-CODE` is -1, a query gives no rows) and the log says so; it used to run with NULL for each value.
-  `LYN-QUEUE-PUSH` gives -1 for such values.
+  `LYN-QUEUE-PUSH` gives -1 for such values. A list that grew past its field with `LYN-JSON-ADD` became an empty one, so
+  the values added after it stood in the wrong places; now it isn't JSON any more either, with the same results.
 - **`LYN-DB-EXEC` with more than one statement** runs none of them: `RETURN-CODE` is -1, and the log says why. It used
   to run the first and leave out the others without a word. `LYN-DB-EXEC-SCRIPT` runs several.
 - **Numbers** that a `BINARY-LONG` can't hold: `LYN-RPC-ARG-INT` makes the call fail with 422 and "The number ... is too
@@ -82,5 +83,8 @@
 - **Schedules:** a program that ended the server's process isn't started again in the same minute.
 - **Two pages for the same addresses** (`ui/pages/x/[id].lyncb` and `ui/pages/x/[slug].lyncb`) are an error that names
   both. Only one of them ever answered: delete the other.
+- **A page that Studio made for a table** is yours and stays as it is. Make it again (**CRUD**, with "Overwrite") for what
+  is new: whole numbers past 9,007,199,254,740,992 were shown, and deleted, as the one beside them; a row that a trigger
+  left out counted as added; an empty number was stored as an empty text. The delete function takes the id as text.
 - **Studio's demos** of other repositories run only where the system can confine them: [what they may
   do](studio.md#demos-of-others).

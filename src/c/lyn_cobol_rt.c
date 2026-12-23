@@ -941,10 +941,19 @@ static int json_put(char *doc, int32_t dlen, const char *key, LynVal *val, const
     }
     if (key) lyn_obj_set(o, key, val); else lyn_arr_push(o, val);
     char *js = lyn_json_stringify(o);
-    cob_out(doc, dlen, js, who);
+    size_t n = strlen(js);
+    bool fits = n <= (size_t)dlen;
+    if (fits) cob_str_write(doc, dlen, js);
+    else {
+        /* Not an empty document: what is added next would stand in it alone, and an INSERT would put each value into the wrong
+         * column. No JSON at all: the next pieces leave it, and a statement or a job doesn't go out with it */
+        fprintf(stderr, "[lyn] %s%s: with this value the document is %zu characters and the field has room for %d: it isn't whole any more, "
+                        "and nothing takes it. Make the field longer.\n", lyn_cobrt_place(), who, n, (int)dlen);
+        cob_str_write(doc, dlen, key ? "{" : "[");
+    }
     free(js);
     lyn_free(o);
-    return 0;
+    return fits ? 0 : 1;
 }
 
 /* A value that is itself JSON with { or [ goes in as that: a list in a list, an object in an object */
