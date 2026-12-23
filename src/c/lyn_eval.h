@@ -89,6 +89,7 @@ typedef struct {
     char           *layout_comp;  /* e.g. "Layout" if present */
     char           *notfound_comp;/* e.g. "NotFound" if present */
     char           *error_page;   /* development: the app doesn't compile, every page says why */
+    LynVal         *build_errors; /* the same for Studio's Diagnostics, else NULL */
     char            code_version[17]; /* hash of the sources: tells the browser to fetch the page again */
     LynVal         *profiler_reqs;/* recent request timings for Studio */
     pthread_mutex_t mu;

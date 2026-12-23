@@ -192,8 +192,14 @@ typedef struct {
     int64_t last_run_ts;
 } LynCronTask;
 
+/* When a task last began, in memory that `serve` shares with the workers it starts one after another: a task that ended
+ * its worker, or one that ran just before a file changed, isn't due again in the same minute */
+enum { LYN_BEGUN = 256 };
+typedef struct { uint64_t task; int64_t at; } LynBegun;
+
 typedef struct {
     LynCronTask    *tasks;
+    LynBegun       *begun; /* LYN_BEGUN of them, or NULL */
     size_t          count;
     size_t          cap;
     pthread_mutex_t mu;

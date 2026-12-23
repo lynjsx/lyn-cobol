@@ -23,6 +23,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -31,6 +32,7 @@
 enum { EXIT_RELOAD = 90, EXIT_NO_START = 92 };
 
 static volatile sig_atomic_t g_stop;
+static LynBegun *g_begun; /* shared with every worker */
 static void on_stop(int sig) { (void)sig; g_stop = 1; }
 static void on_child(int sig) { (void)sig; }
 
@@ -110,6 +112,7 @@ static int worker(const char *dir, int listen_fd, int ready, int alive, bool aga
     } else lyn_free(errors);
     bool dev = !lyn_env_is_prod(&app->env);
     lyn_activity_keep(app);
+    app->schedule.begun = g_begun;
     if (dev) { lyn_activity_renew(app); lyn_activity_prune(app); }
     LynServer *srv = lyn_server_start_fd(app, listen_fd);
     if (!srv) return EXIT_NO_START;
@@ -172,6 +175,8 @@ int lyn_serve(const char *root_dir, const char *host, int port) {
     free(pp);
     bool dev = !lyn_env_is_prod(&env);
     lyn_env_free(&env);
+    g_begun = mmap(NULL, LYN_BEGUN * sizeof(LynBegun), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
+    if (g_begun == MAP_FAILED) g_begun = NULL;
     bool first = true;
     int wait_s = 0;
     while (!g_stop) {
@@ -270,6 +275,7 @@ int lyn_schedule_run(const char *dir, const char *id, int out) {
         int lock = -2;
         if (!lyn_activity_find_task(app, id, &index, &name)) snprintf(err, sizeof(err), "No task has this id");
         else if ((lock = lyn_activity_run_lock(app, index)) == -1) { status = "skipped"; snprintf(err, sizeof(err), "Not run: it is still running"); }
+        else if (lock == -3) snprintf(err, sizeof(err), "Not run: its lock can't be opened, so it isn't known whether it is still running");
         else if (lyn_run_task(app, index, name, &ms, err, sizeof(err))) status = "ran";
         if (lock >= 0) close(lock);
         lyn_app_free(app);

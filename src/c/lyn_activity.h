@@ -43,8 +43,8 @@ typedef struct LynRunMark LynRunMark;
 LynRunMark *lyn_activity_run_start(LynApp *app, size_t task);
 void        lyn_activity_run_end(LynApp *app, LynRunMark *mark, double ms, const char *error);
 
-/* One "Run now" of a task at a time: a descriptor to close when it is over, -1 when another one goes on, -2 when that
- * can't be known here */
+/* One "Run now" of a task at a time: a descriptor to close when it is over, -1 when another one goes on, -2 when this
+ * app has no folder for it, -3 when it can't be opened */
 int lyn_activity_run_lock(const LynApp *app, size_t task);
 
 /* What schedules/run takes: "0:app.nightly", the position and the name, so that the id of a task that moved finds nothing

@@ -22,11 +22,14 @@ export function app(name, files, config = {}) {
 
 export function run(args, options = {}) {
   return new Promise(done => {
-    const p = spawn(options.bin || LYNCB, args, { cwd: options.cwd || ROOT, env: { ...process.env, ...options.env } });
+    const p = spawn(options.bin || LYNCB, args, { cwd: options.cwd || ROOT, env: { ...process.env, ...options.env }, stdio: ['ignore', 'pipe', 'pipe'] });
     let out = '';
+    running.add(p);
+    const late = setTimeout(() => { out += '\n(stopped: it took too long)'; p.kill(); }, options.timeout || 180000);
     p.stdout.on('data', d => out += d);
     p.stderr.on('data', d => out += d);
-    p.on('close', code => done({ code, out }));
+    p.on('error', e => out += e.message);
+    p.on('close', code => { clearTimeout(late); running.delete(p); done({ code, out }); });
   });
 }
 
@@ -44,6 +47,7 @@ ${body}
 // A test that stops half-way leaves no server and no Chrome on their ports for the next one
 const running = new Set();
 process.on('exit', () => running.forEach(p => p.kill()));
+for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(sig, () => process.exit(1));
 
 export async function serve(dir, port, options = {}) {
   const p = spawn(options.bin || LYNCB, ['serve', dir, '--port', String(port), ...(options.args || [])], { cwd: options.cwd || ROOT, env: { ...process.env, ...options.env } });
@@ -53,7 +57,8 @@ export async function serve(dir, port, options = {}) {
   p.stderr.on('data', d => s.log += d);
   const closed = new Promise(r => p.on('close', code => { s.ended = code; running.delete(p); r(); }));
   s.stop = async () => { if (s.ended === null) p.kill('SIGTERM'); await closed; };
-  for (let i = 0; i < 400; i++) {
+  const deadline = Date.now() + 180000; // the first start compiles the app
+  while (Date.now() < deadline) {
     if (s.ended !== null) throw new Error(`the server of ${dir} ended with ${s.ended}:\n${s.log}`);
     // "Listening" too: the answer could come from another server on that port
     if (s.log.includes('Listening on')) try { await ask(s, '/_lyn/health'); return s; } catch { /* not yet */ }
@@ -63,10 +68,11 @@ export async function serve(dir, port, options = {}) {
   throw new Error(`the server of ${dir} doesn't answer:\n${s.log}`);
 }
 
-/** A request with any header, also Host, which fetch() doesn't let through */
-export function ask(s, url, { method = 'GET', headers = {}, body } = {}) {
+/** A request with any header, also Host, which fetch() doesn't let through; from: the address of this computer that it comes from */
+export function ask(s, url, { method = 'GET', headers = {}, body, from = '127.0.0.1', timeout = 30000 } = {}) {
   return new Promise((done, fail) => {
-    const r = http.request({ host: '127.0.0.1', port: s.port, path: url, method, headers, agent: false, timeout: 30000 }, res => {
+    if (body !== undefined && !Object.keys(headers).some(k => /^(content-length|transfer-encoding)$/i.test(k))) headers = { ...headers, 'Content-Length': Buffer.byteLength(body) };
+    const r = http.request({ host: from, port: s.port, path: url, method, headers, agent: false, timeout }, res => {
       if (/event-stream/.test(res.headers['content-type'])) { done({ status: res.statusCode, headers: res.headers, text: '', cookie: '' }); r.destroy(); return; } // it wouldn't end
       const parts = [];
       res.on('data', d => parts.push(d));
@@ -77,7 +83,7 @@ export function ask(s, url, { method = 'GET', headers = {}, body } = {}) {
       });
     });
     r.on('error', fail);
-    r.on('timeout', () => r.destroy(new Error('no answer within 30 s')));
+    r.on('timeout', () => r.destroy(new Error(`no answer within ${timeout / 1000} s`)));
     r.end(body);
   });
 }

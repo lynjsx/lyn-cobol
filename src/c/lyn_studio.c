@@ -1031,7 +1031,7 @@ bool lyn_studio_handle(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
     else if (IS("live") || IS("schedules")) lyn_studio_activity(app, rc, a, resp);
     else if (IS("mail") || IS("mail/message")) { if (studio_call(rc, resp)) lyn_studio_activity(app, rc, a, resp); }
     else if (IS("live/send") || IS("schedules/run") || IS("mail/clear")) { if (mutation(rc, resp)) lyn_studio_activity(app, rc, a, resp); }
-    else if (IS("diagnostics")) reply(resp, 200, lyn_project_check(app->root_dir ? app->root_dir : "."));
+    else if (IS("diagnostics")) reply(resp, 200, lyn_project_check(app->root_dir ? app->root_dir : ".", app->build_errors));
     else if (IS("ui/catalog")) lyn_studio_ui(app, rc, a, resp);
     else if (IS("ui/remote") || IS("ui/remote/preview")) { if (studio_call(rc, resp)) lyn_studio_ui(app, rc, a, resp); }
     else if (IS("ui/remote/demo")) { if (frame(rc, resp)) lyn_studio_ui(app, rc, a, resp); }

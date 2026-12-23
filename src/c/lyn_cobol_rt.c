@@ -384,13 +384,23 @@ int LYN__DB__EXEC__SCRIPT(const char *sql, int32_t slen) {
     return ok ? 0 : -1;
 }
 
+/* The values of a statement. A list that its field cut isn't JSON any more: the statement doesn't run then, it would
+ * write NULL for each value */
+static LynVal *sql_values(const char *json, const char *sql, bool *whole) {
+    LynVal *v = *json == '[' || *json == '{' ? lyn_json_parse(json, NULL, 0) : NULL;
+    *whole = v || (*json != '[' && *json != '{');
+    if (!*whole) fprintf(stderr, "[lyn] The values of \"%.80s\" aren't whole JSON, so it didn't run. Is their field too short?\n", sql);
+    return v;
+}
+
 int LYN__DB__EXEC(const char *sql, int32_t slen, const char *pjson, int32_t plen) {
     LynCobolExecCtx *ctx = tls_cob_ctx;
     if (!ctx || !ctx->rc || !ctx->rc->app || !ctx->rc->app->db) return -1;
     char *s = cob_str_dup(sql, slen);
     char *pj = cob_str_dup(pjson, plen);
-    LynVal *params = (pj[0] == '[' || pj[0] == '{') ? lyn_json_parse(pj, NULL, 0) : NULL;
-    int64_t ch = lyn_db_exec(ctx->rc->app->db, s, params);
+    bool whole;
+    LynVal *params = sql_values(pj, s, &whole);
+    int64_t ch = whole ? lyn_db_exec(ctx->rc->app->db, s, params) : -1;
     lyn_free(params); free(s); free(pj);
     return (int)ch;
 }
@@ -401,8 +411,9 @@ int LYN__DB__QUERY(const char *sql, int32_t slen, const char *pjson, int32_t ple
     if (!ctx || !ctx->rc || !ctx->rc->app || !ctx->rc->app->db) { cob_str_write(out, olen, "[]"); return 0; }
     char *s = cob_str_dup(sql, slen);
     char *pj = cob_str_dup(pjson, plen);
-    LynVal *params = (pj[0] == '[' || pj[0] == '{') ? lyn_json_parse(pj, NULL, 0) : NULL;
-    LynVal *rows = lyn_db_query(ctx->rc->app->db, s, params);
+    bool whole;
+    LynVal *params = sql_values(pj, s, &whole);
+    LynVal *rows = whole ? lyn_db_query(ctx->rc->app->db, s, params) : lyn_arr();
     char *js = lyn_json_stringify(rows);
     cob_out(out, olen, js, "LYN-DB-QUERY");
     free(js); lyn_free(rows); lyn_free(params); free(s); free(pj);
@@ -415,8 +426,9 @@ int LYN__DB__ONE(const char *sql, int32_t slen, const char *pjson, int32_t plen,
     if (!ctx || !ctx->rc || !ctx->rc->app || !ctx->rc->app->db) { cob_str_write(out, olen, ""); return 0; }
     char *s = cob_str_dup(sql, slen);
     char *pj = cob_str_dup(pjson, plen);
-    LynVal *params = (pj[0] == '[' || pj[0] == '{') ? lyn_json_parse(pj, NULL, 0) : NULL;
-    LynVal *row = lyn_db_query_one(ctx->rc->app->db, s, params);
+    bool whole;
+    LynVal *params = sql_values(pj, s, &whole);
+    LynVal *row = whole ? lyn_db_query_one(ctx->rc->app->db, s, params) : NULL;
     if (row) {
         char *js = lyn_json_stringify(row);
         cob_out(out, olen, js, "LYN-DB-ONE");
@@ -434,8 +446,9 @@ int LYN__DB__SCALAR__INT(const char *sql, int32_t slen, const char *pjson, int32
     if (!ctx || !ctx->rc || !ctx->rc->app || !ctx->rc->app->db) return 0;
     char *s = cob_str_dup(sql, slen);
     char *pj = cob_str_dup(pjson, plen);
-    LynVal *params = (pj[0] == '[' || pj[0] == '{') ? lyn_json_parse(pj, NULL, 0) : NULL;
-    LynVal *row = lyn_db_query_one(ctx->rc->app->db, s, params);
+    bool whole;
+    LynVal *params = sql_values(pj, s, &whole);
+    LynVal *row = whole ? lyn_db_query_one(ctx->rc->app->db, s, params) : NULL;
     if (row && row->type == LYN_OBJ && row->u.o.len > 0) *out = lyn_to_int(row->u.o.entries[0].val);
     lyn_free(row); lyn_free(params); free(s); free(pj);
     return 0;
@@ -737,8 +750,9 @@ int LYN__CSV__FROM__QUERY(const char *sql, int32_t slen, const char *pjson, int3
     LynCobolExecCtx *ctx = tls_cob_ctx;
     if (!ctx || !ctx->rc || !ctx->rc->app || !ctx->rc->app->db) { cob_str_write(out, olen, ""); return 0; }
     char *s = cob_str_dup(sql, slen), *pj = cob_str_dup(pjson, plen);
-    LynVal *params = (pj[0] == '[' || pj[0] == '{') ? lyn_json_parse(pj, NULL, 0) : NULL;
-    LynVal *rows = lyn_db_query(ctx->rc->app->db, s, params);
+    bool whole;
+    LynVal *params = sql_values(pj, s, &whole);
+    LynVal *rows = whole ? lyn_db_query(ctx->rc->app->db, s, params) : lyn_arr();
     char *csv = lyn_csv_from_rows(rows);
     cob_out(out, olen, csv, "LYN-CSV-FROM-QUERY");
     free(csv); lyn_free(rows); lyn_free(params); free(s); free(pj);

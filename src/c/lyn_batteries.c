@@ -1010,11 +1010,19 @@ char *lyn_smtp_format_message(const char *from, const char *to, const char *subj
     return lynbuf_steal(&b);
 }
 
-/* "Ann <ann@example.com>" -> "ann@example.com"; "" when it can't stand in an SMTP command */
+/* "Ann <ann@example.com>" -> "ann@example.com"; "" when it can't stand in an SMTP command. A name in quotes may have
+ * anything in it: "Lee, \"A\" <x>" <a@example.com> */
 static void mail_address(const char *s, char *out, size_t cap) {
-    const char *lt = strchr(s, '<'), *from = lt ? lt + 1 : s, *end = lt ? strchr(from, '>') : s + strlen(s);
+    const char *lt = NULL;
+    bool quoted = false;
+    for (const char *p = s; *p && !lt; p++) {
+        if (quoted && *p == '\\' && p[1]) p++;
+        else if (*p == '"') quoted = !quoted;
+        else if (*p == '<' && !quoted) lt = p;
+    }
+    const char *from = lt ? lt + 1 : s, *end = lt ? strchr(from, '>') : s + strlen(s);
     out[0] = '\0';
-    if (!end || end == from || (size_t)(end - from) >= cap) return;
+    if (!end || end == from || (size_t)(end - from) >= cap || (lt && end[1 + strspn(end + 1, " ")])) return;
     for (const char *p = from; p < end; p++) if ((unsigned char)*p <= ' ' || *p == '<' || *p == '>') return;
     memcpy(out, from, (size_t)(end - from));
     out[end - from] = '\0';

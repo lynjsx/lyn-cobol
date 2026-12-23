@@ -662,7 +662,21 @@ static int most_errors_first(const void *a, const void *b) {
     return n ? (n > 0 ? 1 : -1) : strcmp(lyn_obj_get_str(x, "file", ""), lyn_obj_get_str(y, "file", ""));
 }
 
-LynVal *lyn_project_check(const char *root_dir) {
+static void add_problem(LynVal *problems, const LynVal *err, const char *root_dir, const char *path) {
+    const char *file = shown_path(root_dir, lyn_obj_get_str(err, "file", path)), *message = lyn_obj_get_str(err, "message", "");
+    for (size_t i = 0; i < lyn_arr_len(problems); i++) {
+        const LynVal *o = lyn_arr_get(problems, i);
+        if (!strcmp(lyn_obj_get_str(o, "file", ""), file) && !strcmp(lyn_obj_get_str(o, "message", ""), message) && lyn_obj_get_int(o, "line", 0) == lyn_obj_get_int(err, "line", 0)) return;
+    }
+    LynVal *pr = lyn_obj();
+    lyn_obj_set_str(pr, "message", message);
+    lyn_obj_set_str(pr, "file", file);
+    lyn_obj_set_int(pr, "line", lyn_obj_get_int(err, "line", 0));
+    lyn_obj_set_int(pr, "column", lyn_obj_get_int(err, "col", 0));
+    lyn_arr_push(problems, pr);
+}
+
+LynVal *lyn_project_check(const char *root_dir, const LynVal *build_errors) {
     LynVal *files = project_files(root_dir), *problems = lyn_arr();
     char jp[PATH_MAX];
     snprintf(jp, sizeof(jp), "%s/lyn.json", root_dir);
@@ -684,18 +698,14 @@ LynVal *lyn_project_check(const char *root_dir) {
     for (size_t i = 0; i < n; i++) paths[i] = lyn_as_str(lyn_arr_get(files, i), "");
     LynCompileResult **res = n ? lyn_compile_files(paths, NULL, n) : NULL;
     for (size_t i = 0; i < n; i++) {
-        for (size_t e = 0; res[i] && e < lyn_arr_len(res[i]->errors); e++) {
-            const LynVal *err = lyn_arr_get(res[i]->errors, e);
-            LynVal *pr = lyn_obj();
-            lyn_obj_set_str(pr, "message", lyn_obj_get_str(err, "message", ""));
-            lyn_obj_set_str(pr, "file", shown_path(root_dir, lyn_obj_get_str(err, "file", paths[i])));
-            lyn_obj_set_int(pr, "line", lyn_obj_get_int(err, "line", 0));
-            lyn_obj_set_int(pr, "column", lyn_obj_get_int(err, "col", 0));
-            lyn_arr_push(problems, pr);
-        }
+        for (size_t e = 0; res[i] && e < lyn_arr_len(res[i]->errors); e++) add_problem(problems, lyn_arr_get(res[i]->errors, e), root_dir, paths[i]);
         if (res[i]) lyn_compile_free(res[i]);
     }
     free(res);
+    for (size_t i = 0; i < lyn_arr_len(build_errors); i++) { /* what only cobc finds */
+        const LynVal *err = lyn_arr_get(build_errors, i);
+        if (strcmp(lyn_obj_get_str(err, "code", ""), "COBC") == 0) add_problem(problems, err, root_dir, "");
+    }
     LynVal *out = lyn_obj(), *checked = lyn_arr();
     for (size_t i = 0; i < n + lyn_arr_len(problems); i++) { /* and the others that a problem names (lyn.json, a copybook) */
         const char *file = i < n ? shown_path(root_dir, paths[i]) : lyn_obj_get_str(lyn_arr_get(problems, i - n), "file", "");
@@ -1041,6 +1051,7 @@ LynApp *lyn_app_broken(const char *root_dir, const LynVal *errors) {
     lyn_sha256_hex((const uint8_t *)b.data, b.len, hash);
     memcpy(app->code_version, hash, 16);
     app->error_page = lynbuf_steal(&b);
+    app->build_errors = lyn_clone(errors);
     return app;
 }
 
@@ -1101,6 +1112,7 @@ void lyn_app_free(LynApp *app) {
     lyn_free(app->functions);
     lyn_free(app->rpc);
     free(app->error_page);
+    lyn_free(app->build_errors);
     lyn_free(app->routes);
     lyn_free(app->endpoints);
     lyn_free(app->admin_items);

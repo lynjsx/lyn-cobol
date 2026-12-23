@@ -562,7 +562,7 @@ int lyn_activity_run_lock(const LynApp *app, size_t task) {
     lyn_free(tasks);
     snprintf(p, sizeof(p), "%s/%s.lock", dir, key);
     int fd = open(p, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (fd < 0) return -2;
+    if (fd < 0) return -3;
     if (flock(fd, LOCK_EX | LOCK_NB) == 0) return fd;
     close(fd);
     return -1;

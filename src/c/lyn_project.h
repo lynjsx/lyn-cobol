@@ -26,8 +26,8 @@ void    lyn_source_files(const char *dir, LynVal *out_paths); /* every .lyncb fi
  *   contexts: [{ id, key, kind, default, readers, writers }], problems: [{ file, line, message }] } */
 LynVal *lyn_project_graph(const char *root_dir);
 /* `lyncb check` without cobc, for Studio's Diagnostics: {files, problems: [{message, file, line, column}],
- * checked: [{file, errors, warnings}]} */
-LynVal *lyn_project_check(const char *root_dir);
+ * checked: [{file, errors, warnings}]}. build_errors: those of the last start, of which cobc's are added; or NULL */
+LynVal *lyn_project_check(const char *root_dir, const LynVal *build_errors);
 /* Every .lyncb file of the project (absolute paths, sorted) */
 LynVal *lyn_project_files(const char *root_dir);
 bool    lyn_delete_tree(const char *path);            /* a file, or a folder with what is in it; links aren't followed */

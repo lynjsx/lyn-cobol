@@ -458,6 +458,21 @@ void lyn_schedule_add(LynSchedule *s, const char *name, const char *cron_expr) {
     pthread_mutex_unlock(&s->mu);
 }
 
+/* The place where it is written when this task began; NULL when there is none */
+static LynBegun *begun(const LynSchedule *s, const LynCronTask *t) {
+    uint64_t h = 1469598103934665603ULL;
+    for (const char *p = t->name; *p; p++) h = (h ^ (unsigned char)*p) * 1099511628211ULL;
+    h = (h ^ ' ') * 1099511628211ULL;
+    for (const char *p = t->cron_expr; *p; p++) h = (h ^ (unsigned char)*p) * 1099511628211ULL;
+    LynBegun *oldest = s->begun;
+    for (int i = 0; s->begun && i < LYN_BEGUN; i++) {
+        if (s->begun[i].task == h) return &s->begun[i];
+        if (s->begun[i].at < oldest->at) oldest = &s->begun[i];
+    }
+    if (oldest) *oldest = (LynBegun){h, 0};
+    return oldest;
+}
+
 /* The name of a task that is due in this minute and hasn't run in it yet; it counts as running until
  * lyn_schedule_release(s, *index). Free it. */
 char *lyn_schedule_due(LynSchedule *s, int64_t now, size_t *index) {
@@ -469,8 +484,11 @@ char *lyn_schedule_due(LynSchedule *s, int64_t now, size_t *index) {
     for (size_t i = 0; i < s->count && !name; i++) {
         LynCronTask *k = &s->tasks[i];
         if (k->running || k->last_run_ts / 60 == now / 60 || !lyn_cron_matches(k->cron_expr, &t)) continue;
-        k->running = true;
+        LynBegun *b = begun(s, k);
         k->last_run_ts = now;
+        if (b && b->at / 60 == now / 60) continue; /* by the worker before this one */
+        if (b) b->at = now;
+        k->running = true;
         name = lyn_strdup(k->name);
         *index = i;
     }

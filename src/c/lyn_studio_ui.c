@@ -1577,6 +1577,7 @@ int lyn_studio_print_demo(const char *dir) {
     struct rlimit none = {0, 0}, file = {DEMO_MAX_FILE, DEMO_MAX_FILE};
     setrlimit(RLIMIT_CORE, &none);
     setrlimit(RLIMIT_FSIZE, &file); /* it doesn't fill the disk with one file */
+    signal(SIGXFSZ, SIG_IGN); /* what it may not write is an error for it, not its end */
     fflush(stdout);
     int page = dup(STDOUT_FILENO); /* what the demo prints doesn't get into its page */
     dup2(STDERR_FILENO, STDOUT_FILENO);
