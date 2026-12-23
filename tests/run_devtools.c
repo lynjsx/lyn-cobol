@@ -1439,11 +1439,13 @@ static void test_studio_queue(LynApp *app) {
         CHECK(status_of(app, "POST", "/_lyn/studio/api/queue/forget", NOID[i], NULL, STUDIO) == 400, "forget with %s: 400", NOID[i]);
     }
     static const char *const NOTHING[] = {"{\"id\":0}", "{\"id\":\"0\"}", NULL};
+    lyn_db_exec_script(app->db, "INSERT INTO lyn_jobs (type, payload, status, available_at, created_at, updated_at) VALUES ('left-alone', '{}', 'dead', 1, 1, 1);");
     size_t of_dead = rows_in(app->db, "SELECT 1 FROM lyn_jobs WHERE status = 'dead'"), waiting = rows_in(app->db, "SELECT 1 FROM lyn_jobs WHERE status = 'pending'");
     for (int i = 0; NOTHING[i]; i++)
         CHECK(status_of(app, "POST", "/_lyn/studio/api/queue/retry", NOTHING[i], NULL, STUDIO) == 404 && status_of(app, "POST", "/_lyn/studio/api/queue/forget", NOTHING[i], NULL, STUDIO) == 404 &&
-              rows_in(app->db, "SELECT 1 FROM lyn_jobs WHERE status = 'dead'") == of_dead && rows_in(app->db, "SELECT 1 FROM lyn_jobs WHERE status = 'pending'") == waiting,
+              rows_in(app->db, "SELECT 1 FROM lyn_jobs WHERE status = 'dead'") == of_dead && of_dead > 0 && rows_in(app->db, "SELECT 1 FROM lyn_jobs WHERE status = 'pending'") == waiting,
               "%s is a number that no job has: 404, and it isn't taken for all of them", NOTHING[i]);
+    lyn_db_exec_script(app->db, "DELETE FROM lyn_jobs WHERE type = 'left-alone';");
     r = go(app, "POST", "/_lyn/studio/api/queue/forget", "{\"id\":\"999\"}", NULL, STUDIO);
     CHECK(r.status == 404 && strstr(err_of(&r), "failed job 999"), "an id as a string");
     done(&r);
