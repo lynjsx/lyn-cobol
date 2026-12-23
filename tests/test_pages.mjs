@@ -190,7 +190,7 @@ if (fs.existsSync(path.join(ROOT, 'tests/pages/node_modules/jsdom'))) {
 // ---------------------------------------------------------------------------------------------------------------------
 // What a visitor typed, ticked or chose before the page's scripts ran stays, where the server wrote the field for the value
 // the state has; a select shows the state. In a block that keeps the server's fields (keep-), in one that makes them again
-// (copy-), and in rows. (After lyn-php's tests/js/typed-before.js.)
+// (copy-), right behind text and values (text-), and in rows. (After lyn-php's tests/js/typed-before.js.)
 // ---------------------------------------------------------------------------------------------------------------------
 if (fs.existsSync(path.join(ROOT, 'tests/pages/node_modules/jsdom'))) {
   const { JSDOM } = createRequire(path.join(ROOT, 'tests/pages/package.json'))('jsdom');
@@ -214,17 +214,38 @@ if (fs.existsSync(path.join(ROOT, 'tests/pages/node_modules/jsdom'))) {
                    <button type="button" onClick={ADD 1 TO WS-N}>{WS-N}</button><button type="button" id="new" onClick={MOVE "new" TO WS-TEXT; MOVE 6 TO WS-NUM; MOVE "b" TO WS-PICK}>new</button>
                    <div>{WS-N < 99 ? <section>${inputs('keep')}</section> : null}</div>
                    <div>{WS-N < 99 ? <section><i>{WS-N}</i>{WS-N < 98 ? <u>${inputs('copy')}</u> : null}</section> : null}</div>
+                   <div>{WS-N < 99 ? <p>{WS-N} of {WS-NUM} and {WS-NONE}${inputs('text')} {WS-N}</p> : null}</div>
                    <ul>{WS-ROWS.map((r) => (<li key={r.id}><b>{WS-N}</b><input class="row" type="radio" name="row" checked={r.id = 1} /></li>))}</ul>
                </form>
+           ).`),
+    'ui/pages/mixed.lyncb': program('Mixed', `       01 WS-N               PIC 9(3)    VALUE 0 IS STATE.
+       01 WS-NAME            PIC X(20)   VALUE "Ana" IS STATE.
+       01 WS-NONE            PIC X(20)   VALUE SPACES IS STATE.
+       01 WS-ON              PIC 9       VALUE 1 IS STATE.
+       01 WS-ROWS            PIC X(99)   VALUE '[{"id":1,"a":7,"b":"x"},{"id":2,"a":5,"b":"y"},{"id":3,"a":2,"b":""}]' IS JSON IS STATE.`, `           RETURN (
+               <div>
+                   <button type="button" id="add" onClick={ADD 1 TO WS-N}>add</button><button type="button" id="say" onClick={MOVE "e" TO WS-NONE}>say</button>
+                   <button type="button" id="turn" onClick={COMPUTE WS-ON = 1 - WS-ON}>turn</button>
+                   <div id="both">{WS-ON = 1 ? <b>{WS-NAME} {WS-N}</b> : null}</div>
+                   <div id="pair">{WS-ON = 1 ? <b>{WS-N}{WS-N}</b> : null}</div>
+                   <div id="gap">{WS-ON = 1 ? <b>{WS-NONE}[{WS-NONE}]{WS-N}</b> : null}</div>
+                   <div id="none">{WS-ON = 1 ? <b>{WS-NONE}{WS-NONE}<i>i</i></b> : null}</div>
+                   <div id="rows">{WS-ON = 1 ? <ol>{WS-N} rows{WS-ROWS.map((r) => (<li key={r.id}>{r.b}{r.a}{r.b}<input value={r.b} /></li>))}</ol> : null}</div>
+               </div>
            ).`) });
   s = await serve(dir, PORT, { env: { LYN_JOBS: 'off' } });
   try {
-    let html = (await ask(s, '/')).text;
-    for (const [tag, src] of [...html.matchAll(/<script\b[^>]*\bsrc="([^"]*)"[^>]*><\/script>/g)]) { const js = await ask(s, src.replace(/&amp;/g, '&')); check(js.status === 200, `${src} is served`); html = html.replace(tag, () => `<script>${js.text.replace(/<\/script/g, '<\\/script')}</script>`); }
-    const BOTH = ['keep', 'copy'], NAMES = ['text', 'number', 'range', 'zero', 'none', 'free', 'hidden', 'note', 'select'];
+    /** A page with its scripts in it */
+    const whole = async address => {
+      let html = (await ask(s, address)).text;
+      for (const [tag, src] of [...html.matchAll(/<script\b[^>]*\bsrc="([^"]*)"[^>]*><\/script>/g)]) { const js = await ask(s, src.replace(/&amp;/g, '&')); check(js.status === 200, `${src} is served`); html = html.replace(tag, () => `<script>${js.text.replace(/<\/script/g, '<\\/script')}</script>`); }
+      return html;
+    };
+    const typing = await whole('/'), mixed = await whole('/mixed');
+    const BOTH = ['keep', 'copy', 'text'], NAMES = ['text', 'number', 'range', 'zero', 'none', 'free', 'hidden', 'note', 'select'];
     const saved = ['saved', '5', '5', '0', '', '50', 'saved', 'a note', 'a'], typed = ['typed', '7', '7', '12', 'some', '80', 'saved', 'my note', 'a'];
     /** The page after the visitor, who comes before its scripts */
-    const visit = async (before, edit = h => h) => {
+    const visit = async (before, edit = h => h, html = typing) => {
       const code = [], errors = [], page = edit(html).replace(/<script(?![^>]*type="(?!text\/javascript|module))[^>]*>([\s\S]*?)<\/script>/g, (_, js) => { code.push(js); return ''; });
       const { window: w } = new JSDOM(page, { url: `${s.base}/`, runScripts: 'outside-only' }), $ = id => w.document.getElementById(id);
       Object.assign(w, { matchMedia: () => ({ matches: false, addEventListener() {} }), scrollTo() {}, fetch: () => new Promise(() => {}), EventSource: class { addEventListener() {} close() {} } });
@@ -251,7 +272,7 @@ if (fs.existsSync(path.join(ROOT, 'tests/pages/node_modules/jsdom'))) {
       p = await visit(type);
       p.$(event).dispatchEvent(new p.w.Event('input', { bubbles: true }));
       await sleep(30);
-      same(BOTH.map(b => p.$(`${b}-${n}`).value), [want, want], `the first event of ${event} tells the state what was typed`);
+      same(BOTH.map(b => p.$(`${b}-${n}`).value), BOTH.map(() => want), `the first event of ${event} tells the state what was typed`);
     }
     p = await visit(choose);
     for (const b of BOTH) same(p.checked(b), 'off,c', `ticked and chosen before the scripts ran: ${b} keeps it`);
@@ -259,6 +280,28 @@ if (fs.existsSync(path.join(ROOT, 'tests/pages/node_modules/jsdom'))) {
     /* A page that was kept somewhere while the state changed: what the state says counts */
     p = await visit(($, w) => { type($); choose($, w); }, h => { const all = [...h.matchAll(/"WS_TEXT":"saved"/g)]; check(all.length === 1, 'the page carries its state', h.slice(h.indexOf('data-pe-state'), h.indexOf('data-pe-state') + 500)); return h.replace('"WS_TEXT":"saved"', '"WS_TEXT":"newer"').replace('"WS_PICK":"a"', '"WS_PICK":"b"'); });
     for (const b of BOTH) same([p.$(`${b}-text`).value, p.$(`${b}-number`).value, p.checked(b).split(',').pop()], ['newer', '7', 'b'], `markup of another state: ${b} shows the state, and keeps what was typed where the value is the same`);
+    /* Text of several values is one node in the server's page: each value gets its own when the page starts, and what stands behind
+       them stays the server's. (After BlocksMixedText in lyn-php's tests/BlocksTest.php.) */
+    const texts = el => [...el.childNodes].filter(n => n.nodeType === 3).map(n => n.nodeValue), of = (p, ...ids) => ids.map(id => texts(p.$(id).querySelector('b')));
+    const behind = $ => [...$('none').querySelectorAll('i'), ...$('rows').querySelectorAll('li, input')], shown = p => [...p.$('rows').querySelectorAll('ol, li')].map(texts);
+    let served;
+    p = await visit($ => { served = behind($); served.at(-1).value = 'typed'; }, h => h, mixed);
+    same(of(p, 'both', 'pair', 'gap', 'none'), [['Ana', ' ', '0'], ['0', '0'], ['', '[', '', ']', '0'], ['', '']], 'a node for each value and each text between them, also for an empty one');
+    same(shown(p), [['0', ' rows'], ['x', '7', 'x'], ['y', '5', 'y'], ['', '2', '']], 'so in rows');
+    const stay = () => { const now = behind(p.$); return now.length === served.length && now.every((el, i) => el === served[i]); };
+    same([served.length, stay(), served.at(-1).value], [7, true, 'typed'], 'what stands behind them is the server\'s, with what was typed');
+    await p.click('#add'); await p.click('#say');
+    same(of(p, 'both', 'pair', 'gap', 'none'), [['Ana', ' ', '1'], ['1', '1'], ['e', '[', 'e', ']', '1'], ['e', 'e']], 'a change writes the pieces of its value');
+    same([shown(p)[0], stay()], [['1', ' rows'], true], 'and touches nothing else');
+    await p.click('#turn'); same(p.$('both').textContent + p.$('rows').textContent, '', 'they go');
+    await p.click('#turn'); same([of(p, 'both', 'pair'), shown(p).length, p.errors], [[['Ana', ' ', '1'], ['1', '1']], 4, []], 'and come again');
+    /* A page that is out of date: other text, no text where there is some now, an element in the text's place, text where there is none now */
+    const old = (h, from, to) => { check(h.split(from).length === 2, `the page has ${from}`, h); return h.replace(from, () => to); };
+    p = await visit($ => { served = behind($); }, h => [['<b>Ana 0</b>', '<b>Bo 12</b>'], ['<b>00</b>', '<b></b>'], ['<b>[]0</b>', '<b><u>old</u></b>'], ['<b><i>i</i></b>', '<b>old<i>i</i></b>'],
+      ['<ol>0 rows', '<ol><u>old</u>']].reduce((page, [from, to]) => old(page, from, to), h), mixed);
+    same([...of(p, 'both', 'pair', 'gap', 'none'), shown(p)[0]], [['Ana', ' ', '0'], ['0', '0'], ['', '[', '', ']', '0'], ['', ''], ['0', ' rows']], 'a page that is out of date is brought up to date');
+    same([['both', 'pair', 'gap', 'none'].map(id => p.$(id).innerHTML.replace(/<!--.*?-->/g, '')), p.$('rows').querySelectorAll('u').length, stay(), p.errors], [['<b>Ana 0</b>', '<b>00</b>', '<b>[]0</b>', '<b><i>i</i></b>'], 0, true, []],
+      'with nothing left of the old one, and the rest of it stays');
   } finally { await s.stop(); }
 }
 done('The shared pages in use');
