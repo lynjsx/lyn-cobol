@@ -49,7 +49,8 @@
 - **Mistakes while a program runs,** such as a subscript outside its table, are answered with status 500; the connection
   was cut before. The terminal names the line of your `.lyncb` file, also for SQL that fails; it was the line of the
   COBOL made from it. A job that stops this way has failed, and is tried again like any other.
-- **JSON** with half of a surrogate pair (`"\ud800"`) is answered with 400: it is no character.
+- **JSON** with half of a surrogate pair (`"\ud800"`) is answered with 400: it is no character. An endpoint that gets JSON
+  which is cut off or wrong answers with 400, too; it ran with an empty body.
 - **`.env` and `lyn.json`** that are there but can't be read stop the start. Such an `.env` counted as missing, so the
   app ran in development. An empty `LYN_ENV` doesn't hide `APP_ENV` any more.
 - **A comment behind a value in `.env`** (`LYN_ENV=production # live`) isn't part of the value any more, and a byte order

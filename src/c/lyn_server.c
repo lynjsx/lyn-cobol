@@ -370,8 +370,10 @@ static int read_request(Conn *c, LynVal **out) {
         free(ip);
 
         LynVal *fields = NULL, *files = NULL;
+        bool bad_json = false;
         if (body.len > 0 && ctype_is(ct, "application/json")) {
             fields = lyn_json_parse_ex(body.data, body.len, LYN_JSON_MAX_SIZE, LYN_JSON_MAX_DEPTH, NULL, 0);
+            for (size_t i = 0; !fields && i < body.len && !bad_json; i++) bad_json = !isspace((unsigned char)body.data[i]);
         } else if (body.len > 0 && ctype_is(ct, "application/x-www-form-urlencoded")) {
             if (memchr(body.data, '\0', body.len)) status = 400;
             else fields = lyn_parse_query(body.data);
@@ -387,6 +389,7 @@ static int read_request(Conn *c, LynVal **out) {
         lyn_obj_set(req, "headers", headers);
         headers = NULL;
         lyn_obj_set(req, "body", fields ? fields : lyn_obj());
+        if (bad_json) lyn_obj_set_bool(req, "bad_json", true); /* the app's own addresses refuse it; Lyn's say it their own way */
         if (files) lyn_obj_set(req, "files", files);
         if (status) lyn_free(req);
         else *out = req;

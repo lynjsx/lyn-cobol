@@ -40,6 +40,10 @@ const files = {
            GOBACK.`, '*> @Public\n*> @Params(text: string)\n'),
     program('crash', '       01 WS-TABLE.\n          05 WS-CELL         PIC X OCCURS 5.\n       01 WS-I               BINARY-LONG VALUE 99999.', '           MOVE "x" TO WS-CELL(WS-I)\n           GOBACK.', '*> @Endpoint(GET, "/crash")\n'),
     program('open-transaction', none, '           CALL "LYN-DB-EXEC" USING "BEGIN IMMEDIATE" "[]"\n           CALL "LYN-DB-EXEC" USING "INSERT INTO items (name) VALUES (\'half\')" "[]"\n           CALL "LYN-RES-JSON" USING "{}"\n           GOBACK.', '*> @Endpoint(GET, "/half")\n'),
+    program('echo', '       01 WS-A               PIC X(20)   VALUE SPACES.\n       01 WS-J               PIC X(80)   VALUE "{}".', `           CALL "LYN-BODY-GET" USING "amount" WS-A
+           CALL "LYN-JSON-SET" USING WS-J "amount" WS-A
+           CALL "LYN-RES-JSON" USING WS-J
+           GOBACK.`, '*> @Endpoint(POST, "/echo")\n'),
     program('publish', none, '           CALL "LYN-LIVE-EMIT" USING "news" "{""n"":1}"\n           CALL "LYN-LIVE-EMIT" USING "other" "{""n"":2}"\n           CALL "LYN-RES-JSON" USING "{}"\n           GOBACK.', '*> @Endpoint(GET, "/publish")\n'),
     program('add-jobs', '       01 WS-I               BINARY-LONG VALUE 0.\n       01 WS-ID              BINARY-DOUBLE VALUE 0.', `           PERFORM VARYING WS-I FROM 1 BY 1 UNTIL WS-I > 60
                CALL "LYN-QUEUE-PUSH" USING "note" "[""hello""]" WS-ID
@@ -97,6 +101,29 @@ try {
     ['no Host', 'GET / HTTP/1.1\r\n\r\n', 400], ['two Hosts', get('GET / HTTP/1.1', 'Host: b\r\n'), 400],
     ['HTTP/2.0', get('GET / HTTP/2.0'), 505], ['nonsense', 'hello\r\n\r\n', 400], ['a zero byte', get('GET /\0 HTTP/1.1'), 400], ['only line ends', '\n\n\n\n\r\n\r\n', 400],
   ]) same(status(await raw(s, bytes)), want, `S9: ${what}`);
+  // refused before all of it was read: who goes on sending still gets the answer, and no cut connection
+  for (const [what, type, mb, want] of [['JSON', 'application/json', 3, 413], ['a form', 'application/x-www-form-urlencoded', 24, 413], ['an upload', 'multipart/form-data; boundary=q', 60, 413]]) {
+    const head = `POST /nowhere HTTP/1.1\r\nHost: localhost\r\nContent-Type: ${type}\r\nContent-Length: ${mb * 1048576}\r\n\r\n`, t = Date.now();
+    const told = await raw(s, Buffer.concat([Buffer.from(head), Buffer.alloc(mb * 1048576, 'a=1&')]));
+    check(status(told) === want && told.endsWith('413 Payload Too Large\n') && Date.now() - t < 5000, `${what} of ${mb} MB to an address that isn't there: the answer arrives whole`, `${Date.now() - t} ms ${told.slice(0, 200)}`);
+  }
+  same(status(await raw(s, get('GET / HTTP/1.1', `X-A: ${'a'.repeat(2000000)}\r\n`))), 431, 'headers of 2 MB: the answer arrives too');
+  // a form of the greatest size, each name a new one
+  let names = '';
+  for (let i = 0; names.length < 1040000; i++) names += `${i.toString(36)}=&`;
+  const t2 = Date.now(), wide = await ask(s, '/nowhere', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: names });
+  check(wide.status < 500 && Date.now() - t2 < 3000, 'a form with 200,000 names holds nobody up', `${wide.status} after ${Date.now() - t2} ms`);
+  // a body that ends before its length: the program never sees half of it
+  const echo = (more, text) => `POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\n${more}\r\n${text}`;
+  same(/"amount":"100"/.test(await raw(s, echo('Content-Length: 10\r\n', 'amount=100'))), true, 'a whole form');
+  for (const [what, bytes] of [['a form', echo('Content-Length: 10\r\n', 'amount=1')], ['chunks', echo('Transfer-Encoding: chunked\r\n', '8\r\namount=1\r\n')], ['a chunk', echo('Transfer-Encoding: chunked\r\n', 'a\r\namount=1')]]) {
+    const r = await raw(s, bytes, { half: true });
+    same([[0, 400].includes(status(r)), r.includes('amount')], [true, false], `${what} that is cut off is refused`);
+  }
+  // JSON that is none: an endpoint isn't run with an empty body
+  const json = text => ask(s, '/echo', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: text });
+  for (const text of ['{"amount":"100"', '{"amount":"\\ud800"}', 'amount=100', '{"amount":1} x']) { const r = await json(text); same([r.status, r.json?.error], [400, "The body isn't JSON"], `${text} to an endpoint`); }
+  same([(await json('{"amount":"100"}')).text, (await json(' \n')).status, (await json('[1]')).status], ['{"amount":"100"}', 200, 200], 'JSON, nothing, and a list, which has no fields');
   const t0 = Date.now(); // goes on beside the checks below
   const half = raw(s, 'GET / HTTP/1.1\r\nHost: lo').then(r => [status(r), Date.now() - t0]);
 

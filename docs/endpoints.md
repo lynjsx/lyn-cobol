@@ -34,7 +34,8 @@ The method is `GET`, `POST`, `PUT`, `PATCH` or `DELETE`. Another method on the s
 
 ## What was sent
 
-`LYN-BODY-GET` reads a field of a JSON body, a form, or the text fields of a multipart form:
+`LYN-BODY-GET` reads a field of a JSON body, a form, or the text fields of a multipart form. A body that says it is JSON
+and isn't is answered with 400, and your program doesn't run:
 
 ```cobol
 *> @Endpoint(POST, "/api/teas")

@@ -646,6 +646,8 @@ static void handle_endpoint(LynReqCtx *rc, LynHttpResponse *resp, const LynVal *
         json_error(resp, st, err);
         return;
     }
+    /* cut off, or no JSON at all: the program would take it for a form without fields */
+    if (lyn_obj_get_bool(rc->req, "bad_json", false)) { json_error(resp, 400, "The body isn't JSON"); return; }
     int status = 200;
     LynVal *rv = lyn_eval_endpoint(rc, ast, &status, err, sizeof(err));
     if (!rv) json_error(resp, status >= 400 ? status : 500, err[0] ? err : "The endpoint failed");
