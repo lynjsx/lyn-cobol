@@ -61,6 +61,13 @@
   `development`, `dev`, `local`, `test`, `testing`, or nothing set.
 - **`@Scheduled`** with a time that can't be read doesn't stop the app any more: that program never runs, the start and
   Studio say so, and `lyncb check` fails on it as before.
+- **An app starts without its database** when the file can't be read; it used to stop. Pages that need it answer 500, and
+  the app goes on when [the file is there again](database.md). A database that disappears while the app runs isn't made
+  anew any more. Watch `/_lyn/health` and a page that reads something.
+- **The Admin Console without its database** answers 503, and its page 403, for accounts of the app.
+- **Migrations** are one transaction: a file with `BEGIN`, `COMMIT` or `ROLLBACK` is refused. Take these lines out.
+- **Live events of tables:** `UPDATE OR IGNORE t`, `UPDATE main.t` and the statements of a script tell pages with
+  `table:t` too.
 - **A page reads why a job failed** (`last_error` of `LYN-QUEUE-LIST`) only when the job said it with `LYN-RPC-THROW`;
   for anything else it is `The job failed`. The reason is in the terminal and in Studio.
 - **Live values:** a page that missed more events than are kept gets the last value of each channel; it went on with an old

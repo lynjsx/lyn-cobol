@@ -96,7 +96,7 @@ computer. It ends when one of these is set, or when the account's password or ro
 subscript outside its table), and what the database said when the Admin Console can't read it, are shown to a browser
 on this computer, by the same rule, and always stand in the terminal of `lyncb serve`. Everybody else gets what
 production gives: status 500 without details. The page says where you find the reason. Passwords and keys in such a
-text are hidden, for you too. What a program says with `LYN-RPC-THROW` is for its visitors, wherever they are.
+text are hidden, for you too, also in the terminal. What a program says with `LYN-RPC-THROW` is for its visitors, wherever they are.
 
 ## In production
 

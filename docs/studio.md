@@ -32,7 +32,7 @@ sites and to visitors who come [through a tunnel or proxy](security.md#in-develo
 - **Rows**: 25 a page, without the columns of passwords, tokens and other secrets. `lyn_sessions` isn't shown.
   For scripts, `/_lyn/studio/api/db?table=users` still gives the tables and the first 100 rows of one, the same way.
 - **SQL**: one statement that only reads runs read-only, for 10 seconds at most, and shows its first 200 rows.
-  Anything else runs only with **Allow write queries** ticked.
+  Anything else runs only with **Allow write queries** ticked, and is stopped after 10 seconds too.
 - **Profiler**: what is secret shows as `••••••••`: values under names such as `password`, `token`, `api_key`,
   `secret`, `ssn` or `pin`; the arguments of a function whose `@Params` name is one of those (the browser sends them
   by position), and every text argument of a function that isn't there; these values again wherever they come back
@@ -42,7 +42,8 @@ sites and to visitors who come [through a tunnel or proxy](security.md#in-develo
   values of those names taken out. A statement is kept up to 100,000 characters.
 - **Migrations**: the `.sql` files of `database/migrations` (lyn.json's `migrations`), in file-name order. **Run** does
   those not done yet, as one batch; **Rollback** undoes the last batch with the part of each file after a line
-  `-- down`. When one of them fails, nothing of the click stays, and the message says so.
+  `-- down`. When one of them fails, nothing of the click stays, and the message says so. A file with a `BEGIN`,
+  `COMMIT` or `ROLLBACK` of its own is refused.
 
 ```sql
 -- database/migrations/2026_12_22_090000_create_suppliers.sql

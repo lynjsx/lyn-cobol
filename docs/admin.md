@@ -202,8 +202,9 @@ a spreadsheet would read as a formula (`=`, `+`, `-`, `@`) starts with `'`.
 - In development the console only answers to `localhost`, `*.localhost` and IP addresses, also when a password is set.
   `LYN_ADMIN_HOSTS` adds names, separated by commas. With an ability, for a script with the token, and in production,
   `LYN_ADMIN_HOSTS`, when it is set, is the list, and otherwise any name will do.
-- While the database can't be read nobody gets in but a script with the token, also not at this computer in
-  development: calls answer 500, in development with the reason.
+- While the database can't be read, nobody gets in by an account of the app, also not at this computer in development:
+  the page (403) and its calls (503) say that Lyn can't tell who may come in. `LYN_ADMIN_PASSWORD` and the token still
+  work; what needs the database then answers 503. The reason stands in the terminal of `lyncb serve` and in Studio.
 - Without a password, a token or an ability, it also answers only to this computer, not through a tunnel, and the
   quick sign-in works only at `localhost`: see [In development](security.md#in-development).
 - Every call of the page carries `X-Lyn-Admin: 1` and is refused from other sites. No answer of the console may be

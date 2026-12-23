@@ -8,6 +8,12 @@ SQLite. `lyn.json` names the file:
 
 `":memory:"` keeps everything in memory until the server stops.
 
+An app starts without its database too, when the file is damaged or can't be opened: the terminal and Studio say why,
+pages that need none work, and a page or function that asks for it answers 500. Lyn looks again before each request, so
+the app goes on without a restart when the file is mended or [another is put in its place](deploying.md#copies); `@Init`
+programs run then, as at a start. A file that was there and is gone counts as an error: no empty one is made while the
+app runs.
+
 ## Tables
 
 Programs with `@Init` run at every start, before the first visitor:
@@ -180,7 +186,8 @@ COBOL can't take a row out of a list. Let SQL do the sums, or walk through the t
 
 Put a `.sql` file in `database/migrations`, named so that file-name order is the order to run them in; the part
 after a line `-- down` undoes it. `lyncb migrate` runs the new ones (also in production, before the server starts),
-`lyncb migrate --rollback` undoes the last run, and [Studio](studio.md#what-the-tabs-do)'s Migrations tab does the
+`lyncb migrate --rollback` undoes the last run (both are one transaction: `BEGIN`, `COMMIT` and `ROLLBACK` can't stand in
+such a file), and [Studio](studio.md#what-the-tabs-do)'s Migrations tab does the
 same in development. An `@Init` program works too: add a column after looking whether it is there:
 
 ```cobol

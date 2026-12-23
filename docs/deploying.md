@@ -89,6 +89,14 @@ sqlite3 /srv/shop/database/app.sqlite ".backup /srv/backup/shop.sqlite"
 
 Copy `storage/` too.
 
+To go back to a copy, put it beside the database and rename it: the running app sees the new file at its next request.
+Don't copy it over the old one, which can leave the app with half of each:
+
+```bash
+cp /srv/backup/shop.sqlite /srv/shop/database/new.sqlite
+mv /srv/shop/database/new.sqlite /srv/shop/database/app.sqlite
+```
+
 ## Is it up?
 
 `/_lyn/health` answers `{"ok":true}`.
