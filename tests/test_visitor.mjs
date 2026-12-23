@@ -3,9 +3,9 @@
 // passes them on for a visitor anywhere, and from this computer's address in the network.   node tests/test_visitor.mjs
 import net from 'node:net';
 import os from 'node:os';
-import { app, check, done, program, same, serve } from './lib.mjs';
+import { app, check, done, program, same, serve, ports } from './lib.mjs';
 
-const PORT = Number(process.env.LYN_TEST_PORT || 4990);
+const PORT = await ports();
 const PASSWORD = 'a-password-from-the-settings', KEY = 'k'.repeat(48);
 const none = '       01 WS-N               PIC 9(6)    VALUE 0.';
 const answer = text => `           CALL "LYN-RPC-RETURN-TEXT" USING "${text}"\n           GOBACK.`;

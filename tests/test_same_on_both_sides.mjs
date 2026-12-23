@@ -1,9 +1,9 @@
 // What the server draws and what the browser draws must be the same HTML. The browser only touches what changed, so
 // comparing after a click says nothing about the rest. Here the whole part goes away and comes back: two clicks on
 // a toggle, and then every expression in it was worked out by the browser.
-import { app, serve, chrome, check, same, done, program } from './lib.mjs';
+import { app, serve, chrome, check, same, done, program, ports } from './lib.mjs';
 
-const PORT = Number(process.env.LYN_TEST_PORT || 4990);
+const PORT = await ports();
 
 // [expression, in markup]. Fields: below.
 const EXPRESSIONS = [

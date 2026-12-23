@@ -7,9 +7,9 @@ import net from 'node:net';
 import { networkInterfaces } from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
-import { LYNCB, ROOT, app, ask, check, done, hub, program, rpc, run, same, serve, sleep } from './lib.mjs';
+import { LYNCB, ROOT, app, ask, check, done, hub, program, rpc, run, same, serve, sleep, ports } from './lib.mjs';
 
-const PORT = Number(process.env.LYN_TEST_PORT || 5250), TMP = path.join(ROOT, 'build/tmp');
+const PORT = await ports(), TMP = path.join(ROOT, 'build/tmp');
 const none = '       01 WS-N               PIC 9(6)    VALUE 0.', back = '\n           GOBACK.';
 const INDEX = program('Index', none, '           RETURN ( <main><h1>Home</h1></main> ).');
 const S = '/_lyn/studio/api/', A = '/_lyn/admin/api/';

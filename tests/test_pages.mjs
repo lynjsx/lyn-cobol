@@ -6,9 +6,9 @@ import fs from 'node:fs';
 import http from 'node:http';
 import { createRequire } from 'node:module';
 import path from 'node:path';
-import { ROOT, app, ask, check, done, hub, program, rpc, run, same, serve, sleep } from './lib.mjs';
+import { ROOT, app, ask, check, done, hub, program, rpc, run, same, serve, sleep, ports } from './lib.mjs';
 
-const PORT = Number(process.env.LYN_TEST_PORT || 5230), TMP = path.join(ROOT, 'build/tmp');
+const PORT = await ports(), TMP = path.join(ROOT, 'build/tmp');
 const COMMIT = 'a1b2c3d4'.repeat(5), LIBRARY = 'components/Feedback/StatusBadge/', REPO = 'lynjsx/cobol-components';
 const RAW = `https://raw.githubusercontent.com/${REPO}/${COMMIT}/`;
 const none = '       01 WS-N               PIC 9(6)    VALUE 0.', back = '\n           GOBACK.', USE = '*> @Use("Shop.Components.Card")\n';

@@ -5,9 +5,9 @@ import http from 'node:http';
 import net from 'node:net';
 import { hostname } from 'node:os';
 import path from 'node:path';
-import { LYNCB, app, ask, check, done, program, run, same, serve, sleep } from './lib.mjs';
+import { LYNCB, app, ask, check, done, program, run, same, serve, sleep, ports } from './lib.mjs';
 
-const PORT = Number(process.env.LYN_TEST_PORT || 5190);
+const PORT = await ports();
 const S = '/_lyn/studio/api/', X = { 'X-Lyn-Studio': '1', 'Content-Type': 'application/json' };
 const ADDRESS = 'redis://ada:S3cr/et@1@10.0.0.9:6379', HIDDEN = '••••••••', TOKEN = 'tok-12345678/x';
 let s;

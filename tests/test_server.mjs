@@ -4,9 +4,9 @@ import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
-import { app, ask, check, done, program, rpc, run, same, serve, sleep } from './lib.mjs';
+import { app, ask, check, done, program, rpc, run, same, serve, sleep, ports } from './lib.mjs';
 
-const PORT = Number(process.env.LYN_TEST_PORT || 4990);
+const PORT = await ports();
 const none = '       01 WS-N               PIC 9(6)    VALUE 0.';
 
 /** Sends bytes as they are and gives everything that comes back */

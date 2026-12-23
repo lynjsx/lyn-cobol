@@ -1007,12 +1007,12 @@ static void run_inits(LynApp *app) {
 
 /* What an app has beside its database and its programs. An app that doesn't compile has it too, for Studio */
 static void open_parts(LynApp *app, bool check) {
+    lyn_live_init(&app->live); /* first: what the others write into their tables is told as live events */
     app->perms = lyn_perms_create(app->db);
     lyn_rl_init(&app->rl);
     open_cache(app);
     if (!check) lyn_disk_init(&app->disk, app->paths->storage, lyn_env_app_key(&app->env));
     open_mailer(app);
-    lyn_live_init(&app->live);
     lyn_queue_init(&app->queue, app->db, &app->live);
     lyn_schedule_init(&app->schedule);
     lyn_replay_init(&app->replay);

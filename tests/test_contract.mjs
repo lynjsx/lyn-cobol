@@ -2,9 +2,9 @@
 // blocks of studio-api.md, which is lyn-php's docs/studio-api.md as it is (never edited here).   node tests/test_contract.mjs
 import fs from 'node:fs';
 import path from 'node:path';
-import { ROOT, app, ask, check, done, hub, program, rpc, run, same, serve, sleep } from './lib.mjs';
+import { ROOT, app, ask, check, done, hub, program, rpc, run, same, serve, sleep, ports } from './lib.mjs';
 
-const PORT = Number(process.env.LYN_TEST_PORT || 5210);
+const PORT = await ports();
 
 const DOC = fs.readFileSync(path.join(ROOT, 'tests/studio-api.md'), 'utf8');
 

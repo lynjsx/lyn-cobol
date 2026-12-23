@@ -2,12 +2,27 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const LYNCB = process.env.LYNCB || path.join(ROOT, 'bin/lyncb');
 export const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+/** The first of n ports in a row that are free, on every address of this computer: another checkout, or anything else that runs
+ *  here, may use any fixed one. LYN_TEST_PORT names the first one instead. */
+export async function ports(n = 10) {
+  if (process.env.LYN_TEST_PORT) return Number(process.env.LYN_TEST_PORT);
+  const free = (port, host) => new Promise(r => { const l = net.createServer().once('error', () => r(false)).listen({ port, host, exclusive: true }, () => l.close(() => r(true))); });
+  for (let i = 0; i < 200; i++) {
+    const first = 20000 + Math.floor(Math.random() * 25000); // below the ones that systems hand out
+    let all = true;
+    for (let k = 0; k < n && all; k++) all = await free(first + k, '127.0.0.1') && await free(first + k, '0.0.0.0');
+    if (all) return first;
+  }
+  throw new Error('no free ports');
+}
 
 /** Writes an app into build/tmp/<name>: { 'src/pages/Index.lyncb': '...' } */
 export function app(name, files, config = {}) {

@@ -2,9 +2,9 @@
 // node tests/test_guides.mjs
 import fs from 'node:fs';
 import path from 'node:path';
-import { ROOT, app, ask, check, chrome, done, rpc, run, same, serve, sleep } from './lib.mjs';
+import { ROOT, app, ask, check, chrome, done, rpc, run, same, serve, sleep, ports } from './lib.mjs';
 
-const PORT = Number(process.env.LYN_TEST_PORT || 4990);
+const PORT = await ports();
 const read = f => fs.readFileSync(path.join(ROOT, 'docs', f), 'utf8');
 const files = { '.env': 'LYN_JOBS=on\n' };
 let n = 0;

@@ -3,9 +3,9 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { LYNCB, ROOT, app, ask, check, done, program, run, same, serve } from './lib.mjs';
+import { LYNCB, ROOT, app, ask, check, done, program, run, same, serve, ports } from './lib.mjs';
 
-const PORT = Number(process.env.LYN_TEST_PORT || 4990);
+const PORT = await ports();
 const FILES = ['lyn.js', 'cobol.js', 'blocks.js', 'context.js', 'server.js', 'live.js', 'nav.js', 'hmr.js'];
 const tmp = path.join(ROOT, 'build/tmp/anywhere');
 fs.rmSync(tmp, { recursive: true, force: true });

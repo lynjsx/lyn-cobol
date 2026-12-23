@@ -3,9 +3,9 @@ import { cpSync, rmSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { check, same, done, serve, chrome } from './lib.mjs';
+import { check, same, done, serve, chrome, ports } from './lib.mjs';
 
-const PORT = 18640;
+const PORT = await ports();
 
 const browser = await chrome(PORT + 5);
 if (!browser) console.log('  no Chrome on this computer: skipped');

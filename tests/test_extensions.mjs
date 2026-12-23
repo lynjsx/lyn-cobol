@@ -5,9 +5,9 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { LYNCB, app, ask, check, done, hub, program, run, same, serve, sleep } from './lib.mjs';
+import { LYNCB, app, ask, check, done, hub, program, run, same, serve, sleep, ports } from './lib.mjs';
 
-const PORT = Number(process.env.LYN_TEST_PORT || 4994);
+const PORT = await ports();
 const none = '       01 WS-N               PIC 9(6)    VALUE 0.', text = '       01 WS-TEXT            PIC X(40)   VALUE SPACES.';
 const shown = (name, above = '') => program(name, `${text}\n       01 WS-HITS            PIC 9(3)    VALUE 0 IS STATE.`, `           CALL "LYN-PROP-GET" USING "text" WS-TEXT
            RETURN ( <b onClick={ADD 1 TO WS-HITS}>${name}: {WS-TEXT} {WS-HITS}</b> ).`, above);

@@ -4,8 +4,9 @@
 
 import { spawn } from 'node:child_process';
 import assert from 'node:assert/strict';
+import { ports } from './lib.mjs';
 
-const PORT = Number(process.env.LYN_TEST_PORT || 4990);
+const PORT = await ports();
 const BASE = `http://127.0.0.1:${PORT}`;
 
 const srv = spawn('./bin/lyncb', ['serve', 'examples/site', '--port', String(PORT)], {

@@ -5,9 +5,9 @@ import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { LYNCB, app, ask, check, done, program, rpc, run, same, serve } from './lib.mjs';
+import { LYNCB, app, ask, check, done, program, rpc, run, same, serve, ports } from './lib.mjs';
 
-const PORT = Number(process.env.LYN_TEST_PORT || 4990);
+const PORT = await ports();
 const TOKEN = 'a-long-admin-token-of-more-than-32-characters';
 const none = '       01 WS-N               PIC 9(6)    VALUE 0.';
 const answer = text => `           CALL "LYN-RPC-RETURN-TEXT" USING "${text}"\n           GOBACK.`;

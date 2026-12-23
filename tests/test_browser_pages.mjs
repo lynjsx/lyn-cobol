@@ -1,9 +1,9 @@
 // Pages in a real browser: going from page to page while developing, and the Admin Console.
 // node tests/test_browser_pages.mjs
 import net from 'node:net';
-import { app, chrome, check, done, program, same, serve, sleep } from './lib.mjs';
+import { app, chrome, check, done, program, same, serve, sleep, ports } from './lib.mjs';
 
-const PORT = Number(process.env.LYN_TEST_PORT || 4990);
+const PORT = await ports();
 const PAGES = ['One', 'Two', 'Three', 'Four', 'Five', 'Six', 'Seven', 'Eight', 'Nine'];
 const answers = (name, above, json) => program(name, '       01 WS-N               PIC 9.', `           CALL "LYN-RPC-RETURN-JSON" USING "${json.replaceAll('"', '""')}"\n           GOBACK.`, above);
 const dir = app('browser-pages', {
