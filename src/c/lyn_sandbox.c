@@ -81,7 +81,6 @@ static bool confine(const Folders *read, bool compiles, char *err, size_t cap) {
     lynbuf_putc(&b, ')');
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations" /* there is no other way into it from C, and macOS itself uses it */
-    LYN_COUNTED();
     bool ok = sandbox_init(b.data, 0, &why) == 0;
     if (!ok) snprintf(err, cap, "%s", why ? why : "sandbox_init fails");
     if (why) sandbox_free_error(why);
@@ -163,7 +162,6 @@ static bool only_these_files(const Folders *read, bool compiles, char *err, size
 }
 
 static bool confine(const Folders *read, bool compiles, char *err, size_t cap) {
-    LYN_COUNTED();
     if (!only_these_files(read, compiles, err, cap)) return false;
     if (compiles) return true;
     static const int MAY[] = {
@@ -246,10 +244,14 @@ static bool confine_to(const char *dir, const char *cxx, char *err, size_t cap) 
     return ok;
 }
 
-bool lyn_sandbox_compiler(const char *dir, const char *cxx, char *err, size_t cap) { return confine_to(dir, cxx, err, cap); }
+bool lyn_sandbox_compiler(const char *dir, const char *cxx, char *err, size_t cap) {
+    LYN_COUNTED();
+    return confine_to(dir, cxx, err, cap);
+}
 
 bool lyn_sandbox(const char *dir, char *err, size_t cap) {
     struct rlimit none = {0, 0};
+    LYN_COUNTED(); /* (writes files, so before the next line) */
     if (setrlimit(RLIMIT_FSIZE, &none) != 0) { snprintf(err, cap, "setrlimit: %s", strerror(errno)); return false; }
     return confine_to(dir, NULL, err, cap);
 }

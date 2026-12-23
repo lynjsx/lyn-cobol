@@ -332,6 +332,75 @@ try {
   same([(await get('db/tables')).status, (await get('queue')).status, (await get('migrations')).status], [200, 200, 200], 'the lists are there');
 } finally { await s.stop(); }
 
+/* The cache in Redis: a small one of our own, which also holds what other programs keep there */
+const store = new Map([['session:of-another-program', 'x'], ['lyn:cachet', 'x']]), log = [];
+let broken = false;
+const bulk = t => t === null ? '$-1\r\n' : `$${Buffer.byteLength(t)}\r\n${t}\r\n`;
+const redis = net.createServer(c => {
+  let buf = '';
+  if (broken) return void c.resume().end('*2\r\n$1\r\n7'); // stops in the middle of an answer
+  c.on('error', () => {});
+  c.on('data', d => {
+    buf += d.toString('latin1');
+    for (;;) {
+      const m = buf.match(/^\*(\d+)\r\n/);
+      if (!m) return;
+      let at = m[0].length;
+      const args = [];
+      for (let i = 0; i < Number(m[1]); i++) {
+        const l = buf.slice(at).match(/^\$(\d+)\r\n/);
+        if (!l || buf.length < at + l[0].length + Number(l[1]) + 2) return;
+        at += l[0].length;
+        args.push(buf.slice(at, at + Number(l[1])));
+        at += Number(l[1]) + 2;
+      }
+      buf = buf.slice(at);
+      const cmd = args[0].toUpperCase();
+      log.push(args);
+      if (cmd === 'SET' || cmd === 'SETEX') { store.set(args[1], cmd === 'SET' ? args[2] : args[3]); c.write('+OK\r\n'); }
+      else if (cmd === 'GET') c.write(bulk(store.get(args[1]) ?? null));
+      else if (cmd === 'DEL' || cmd === 'UNLINK') c.write(`:${args.slice(1).filter(k => store.delete(k)).length}\r\n`);
+      else if (cmd === 'SCAN') { // in two parts, as a large one answers
+        const like = new RegExp(`^${args[3].replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*')}$`);
+        const keys = [...store.keys()].filter(k => like.test(k)), half = Math.ceil(keys.length / 2);
+        const part = args[1] === '0' ? keys.slice(0, half) : keys.slice(half);
+        c.write(`*2\r\n${bulk(args[1] === '0' ? '7' : '0')}*${part.length}\r\n${part.map(bulk).join('')}`);
+      } else if (cmd === 'TTL' || cmd === 'PTTL') c.write(`:${store.has(args[1]) ? cmd === 'TTL' ? 600 : 600000 : -2}\r\n`);
+      else if (cmd === 'STRLEN') c.write(`:${(store.get(args[1]) ?? '').length}\r\n`);
+      else c.write('-ERR unknown command\r\n');
+    }
+  });
+});
+await new Promise(r => redis.listen(0, '127.0.0.1', r));
+s = await serve(app('edge-redis', {
+  'ui/pages/Index.lyncb': INDEX,
+  'ui/Api.lyncb': program('KEEP', '       01 WS-K               PIC X(40)   VALUE SPACES.\n       01 WS-V               PIC X(40)   VALUE SPACES.', `           CALL "LYN-PARAM-GET" USING "k" WS-K
+           CALL "LYN-CACHE-SET" USING WS-K '"value"' 600
+           CALL "LYN-CACHE-GET" USING WS-K WS-V
+           CALL "LYN-RES-JSON" USING WS-V${back}`, '*> @Endpoint(GET, "/api/keep/{k}")\n'),
+  '.env': `CACHE_DRIVER=redis\nREDIS_HOST=127.0.0.1\nREDIS_PORT=${redis.address().port}\n`,
+}), PORT, { env: OFFLINE });
+try {
+for (const k of ['one', 'two', 'three']) same((await ask(s, `/api/keep/${k}`)).json, 'value', `Redis keeps ${k}`);
+check(['one', 'two', 'three'].every(k => store.has(`lyn:cache:${k}`)) && store.size === 5, 'under names that begin with lyn:cache:', [...store.keys()]);
+let list = (await get('cache')).json;
+same([list.store.toLowerCase().includes('redis'), list.listed, list.entries.map(e => e.key).sort(), list.error], [true, true, ['one', 'three', 'two'], null], "Studio lists Lyn's keys, and nobody else's");
+check(list.entries.every(e => e.expiresAt > list.now && e.bytes > 0) && !JSON.stringify(list).includes('value'), 'with their size and end, never what is in them', list);
+same((await raw('cache/forget', '{"key":"one"}')).json, { ok: true }, 'Studio takes one out');
+check(!store.has('lyn:cache:one') && store.has('lyn:cache:two'), 'and only that one');
+same((await raw('cache/flush', '{}')).json, { ok: true }, 'Studio empties the cache');
+same([...store.keys()].sort(), ['lyn:cachet', 'session:of-another-program'], 'and leaves what others keep in the same Redis');
+check(!log.some(a => /^(FLUSH|KEYS)/i.test(a[0])), 'without FLUSHDB or KEYS', log.map(a => a[0]));
+await ask(s, '/api/keep/four');
+broken = true;
+list = (await get('cache')).json;
+same([list.listed, list.entries, typeof list.error], [false, [], 'string'], 'Redis that stops in the middle of an answer: the list says why it is empty');
+for (const [action, body] of [['forget', { key: 'four' }], ['flush', {}]]) {
+  const r = await post(`cache/${action}`, body);
+  same([r.status, typeof r.json.error, store.has('lyn:cache:four')], [500, 'string', true], `and ${action} isn't answered as if it had been done`);
+}
+} finally { await s.stop(); await new Promise(r => { redis.close(r); redis.closeAllConnections?.(); }); }
+
 /* The same through the network: --host 0.0.0.0 opens the app, not its tools */
 const lan = Object.values(networkInterfaces()).flat().find(i => i.family === 'IPv4' && !i.internal)?.address;
 if (lan) {

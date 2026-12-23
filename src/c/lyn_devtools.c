@@ -280,24 +280,6 @@ size_t lyn_utf8_at(const unsigned char *s, size_t left) {
     return n;
 }
 
-/* v as JSON that is UTF-8 whatever its texts hold: what isn't becomes U+FFFD */
-static char *clean_json(const LynVal *v) {
-    char *js = lyn_json_stringify(v);
-    size_t len = strlen(js), i = 0;
-    while (i < len) { size_t n = lyn_utf8_at((const unsigned char *)js + i, len - i); if (!n) break; i += n; }
-    if (i == len) return js;
-    LynBuf b;
-    lynbuf_init_cap(&b, len + 64);
-    lynbuf_append(&b, js, i);
-    while (i < len) {
-        size_t n = lyn_utf8_at((const unsigned char *)js + i, len - i);
-        if (n) lynbuf_append(&b, js + i, n); else lynbuf_puts(&b, "\xEF\xBF\xBD");
-        i += n ? n : 1;
-    }
-    free(js);
-    return lynbuf_steal(&b);
-}
-
 /* JavaScript has whole numbers up to 2^53 - 1: a larger one, such as an id, goes as text, which nothing rounds */
 static void large_ints_as_text(LynVal *v) {
     if (!v) return;
@@ -314,7 +296,7 @@ static void large_ints_as_text(LynVal *v) {
 
 void lyn_dev_reply(LynHttpResponse *resp, int status, LynVal *v) {
     large_ints_as_text(v);
-    char *js = clean_json(v);
+    char *js = lyn_json_stringify(v);
     lyn_http_resp_set_body(resp, status, "application/json; charset=utf-8", js, strlen(js));
     free(js);
     lyn_free(v);
@@ -348,7 +330,7 @@ void lyn_dev_cells(LynVal *rows) {
 }
 
 char *lyn_script_json(const LynVal *v) {
-    char *js = clean_json(v);
+    char *js = lyn_json_stringify(v);
     LynBuf b;
     lynbuf_init(&b);
     bool in_str = false;
