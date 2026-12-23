@@ -68,6 +68,7 @@ const TASKS = [
   task('FAILS', '0 0 29 2 *', `${note('undone')}\n${SECRETS}\n           CALL "LYN-RPC-THROW" USING WS-WHY`, WHY),
   task('CRASHES', '0 0 1 1 *', ...CRASH),
   NO_FILE,
+  task('KILLED', '0 0 1 1 *', '           CALL "SYSTEM" USING "kill -9 $PPID"'),
   task('SLOW', '0 0 1 1 *', `${note('slow')}\n           CONTINUE AFTER 1.2 SECONDS`),
   task('LONGER', '0 0 1 1 *', `           CONTINUE AFTER 7 SECONDS\n${note('longer')}`),
   task('OPEN-ONE', '0 0 1 1 *', `           CALL "LYN-DB-EXEC" USING "BEGIN" "[]"\n${note('left open')}`),
@@ -264,6 +265,11 @@ try {
     same((await one(name)).lastRun, { startedAt: (await one(name)).lastRun.startedAt, status: 'failed', durationMs: r.durationMs, error: r.error }, `${name} in the list`);
   }
   same([(await go('CRASHES')).status, (await go('CRASHES')).status], ['failed', 'failed'], 'right after it ended it can run again');
+  // ... and what the system ends can't say why
+  r = await go('KILLED');
+  same(r, { ok: false, status: 'failed', durationMs: null, error: 'The task ended its process (signal 9)' }, 'a task whose process is killed');
+  same((await one('KILLED')).lastRun, { startedAt: (await one('KILLED')).lastRun.startedAt, status: 'failed', durationMs: null, error: "The task's process ended before it finished" }, 'and what the list says of it');
+  same([(await go('KILLED')).status, (await one('KILLED')).running], ['failed', false], 'it isn\'t shown as running, and can run again');
   check(!s.log.slice(before).includes('the worker ended') && /\[lyn\] .*\.lyncb:\d+: subscript of/.test(s.log.slice(before)), 'the server went on, and its log says what went wrong', s.log.slice(before));
   same([(await go('OPEN-ONE')).status, await effects('left open')], ['ran', '0'], 'a transaction that it left open is undone');
   same((await go('NIGHTLY')).status, 'ran', 'and the next task writes again');
@@ -401,6 +407,13 @@ try {
     check(where === undefined || new URL(where, 'http://this.example/away').origin === 'http://this.example', `a redirect to ${JSON.stringify(to)} stays here`, where);
   }
   same((await ask(s, '/away?to=/tea%3Fa=1')).headers.location, '/tea?a=1', 'one to a page of this site goes there');
+  // The bytes on the line: ASCII alone, one Location, nothing after it (a low byte of U+012F is a slash, of U+010A a line break)
+  for (const [to, want] of [['/%C4%8D', '/%C4%8D'], ['/%C4%AF/other.example', '/%C4%AF/other.example'], ['/%C4%8D%C4%8A', '/%C4%8D%C4%8A'], ['%C4%8D%C4%8A', undefined], ['%C4%AF%C4%AFother.example', undefined],
+    ['/%F0%9F%8D%B5%3Fq=%C3%A9%26r=%2525', '/%F0%9F%8D%B5?q=%C3%A9&r=%25'], ['/two%20words', '/two%20words'], ['/%FF%C2%85x', '/%FF%C2%85x'], [`/a${'%C4%8D'.repeat(60)}`, `/a${'%C4%8D'.repeat(49)}`]]) {
+    const bytes = await new Promise((r, f) => { const c = net.connect(s.port, '127.0.0.1'); let all = ''; c.on('data', d => all += d.toString('latin1')); c.on('error', f); c.on('close', () => r(all)); c.end(`GET /away?to=${to} HTTP/1.1\r\nHost: 127.0.0.1:${s.port}\r\n\r\n`); });
+    const [head, body] = bytes.split('\r\n\r\n');
+    same([head.split('\r\n').filter(l => /^location:/i.test(l)), /^[\x20-\x7e\r\n]*$/.test(head), want === undefined || body === ''], [want === undefined ? [] : [`Location: ${want}`], true, true], `the address of a redirect to ${to.slice(0, 40)} as it is sent`);
+  }
 
   // -------------------------------------------------------------------------------------------------------------------
   // After a restart, and without a change by all this reading

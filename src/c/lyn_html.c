@@ -168,8 +168,15 @@ bool lyn_page_redirect(LynPage *p, const char *url, int status, bool allow_exter
     if (!lyn_redirect_is_safe(url, strlen(url), allow_external ? 1 : 0)) {
         return false;
     }
+    /* A header has ASCII alone: /č goes out as /%C4%8D, so that nobody on the way reads other characters in it */
+    LynBuf b;
+    lynbuf_init(&b);
+    for (const char *c = url; *c; c++) {
+        if ((unsigned char)*c >= 0x80 || *c == ' ') lynbuf_appendf(&b, "%%%02X", (unsigned char)*c);
+        else lynbuf_putc(&b, *c);
+    }
     free(p->redirect_url);
-    p->redirect_url = lyn_strdup(url);
+    p->redirect_url = lynbuf_steal(&b);
     p->status = (status >= 300 && status < 400) ? status : 302;
     return true;
 }
