@@ -488,15 +488,25 @@ char *lyn_token_sign(const char *secret, const char *typ, const char *aud,
     return lynbuf_steal(&msg);
 }
 
+/* The list of revoked tokens, empty when there is no file. NULL when the file is there and can't be read: whoever asks
+   has to take every token for a revoked one */
+static LynVal *revocations(const char *file) {
+    char *raw = lyn_read_file_alloc(file, NULL);
+    if (!raw && access(file, F_OK) != 0 && errno == ENOENT) return lyn_obj();
+    LynVal *map = raw ? lyn_json_parse(raw, NULL, 0) : NULL;
+    free(raw);
+    if (map && map->type == LYN_OBJ) return map;
+    lyn_free(map);
+    fprintf(stderr, "[lyn] Tokens are refused, because %s says which were revoked and can't be read\n", file);
+    return NULL;
+}
+
+/* False when it couldn't be written down. A list that can't be read stays as it is: with a new one the tokens that were
+   revoked before would be good again */
 bool lyn_token_revoke(const char *revocation_file, const char *jti, int64_t exp_ts) {
     if (!revocation_file || !jti || !*jti) return false;
-    LynVal *map = NULL;
-    char *raw = lyn_read_file_alloc(revocation_file, NULL);
-    if (raw) {
-        map = lyn_json_parse(raw, NULL, 0);
-        free(raw);
-    }
-    if (!map || map->type != LYN_OBJ) { lyn_free(map); map = lyn_obj(); }
+    LynVal *map = revocations(revocation_file);
+    if (!map) return false;
     int64_t now = (int64_t)time(NULL);
     /* Prune expired revocations */
     LynVal *clean = lyn_obj();
@@ -513,11 +523,8 @@ bool lyn_token_revoke(const char *revocation_file, const char *jti, int64_t exp_
 
 bool lyn_token_is_revoked(const char *revocation_file, const char *jti) {
     if (!revocation_file || !jti || !*jti) return false;
-    char *raw = lyn_read_file_alloc(revocation_file, NULL);
-    if (!raw) return false;
-    LynVal *map = lyn_json_parse(raw, NULL, 0);
-    free(raw);
-    bool rev = (map && map->type == LYN_OBJ && lyn_obj_has(map, jti));
+    LynVal *map = revocations(revocation_file);
+    bool rev = !map || lyn_obj_has(map, jti);
     lyn_free(map);
     return rev;
 }

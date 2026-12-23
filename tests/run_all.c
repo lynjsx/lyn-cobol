@@ -307,7 +307,18 @@ static void test_db_auth_rbac(void) {
     unlink(rev_file);
     lyn_token_revoke(rev_file, lyn_obj_get_str(okc, "jti", ""), 0);
     CHECK(lyn_token_verify("secret-key-at-least-32-bytes-long!!", tok, "access", "api.lyn", rev_file, terr, sizeof(terr)) == NULL, "H-17 rejects revoked token");
+    /* A list that is damaged, or that this user may not read, doesn't make it good again; nor is it replaced */
+    static const char *const DAMAGE[] = {"", "{\"", "[]"};
+    for (int i = 0; i < 4; i++) {
+        if (i < 3) lyn_write_file_atomic(rev_file, DAMAGE[i], strlen(DAMAGE[i]), 0600);
+        else if (geteuid() == 0 || chmod(rev_file, 0) != 0) break;
+        CHECK(lyn_token_verify("secret-key-at-least-32-bytes-long!!", tok, "access", "api.lyn", rev_file, terr, sizeof(terr)) == NULL && strcmp(terr, "token revoked") == 0, "a list of revoked tokens that can't be read");
+        CHECK(!lyn_token_revoke(rev_file, "another", 0), "it says that nothing was written");
+    }
     unlink(rev_file);
+    LynVal *good = lyn_token_verify("secret-key-at-least-32-bytes-long!!", tok, "access", "api.lyn", rev_file, terr, sizeof(terr));
+    CHECK(good != NULL, "without a list nothing is revoked");
+    lyn_free(good);
     lyn_free(okc); lyn_free(cl); free(tok);
 
     /* H-18 OAuth 2.0 PKCE S256 */
