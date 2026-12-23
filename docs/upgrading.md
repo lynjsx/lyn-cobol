@@ -11,7 +11,8 @@
 - **Passwords:** `LYN_PBKDF2_ITERS` can't ask for fewer than 600,000 rounds. Old hashes still work;
   `LYN-AUTH-NEEDS-REHASH` says which to make anew.
 - **Endpoints** refuse requests from other sites, except GET and HEAD.
-- **Jobs** need a program with `@Job`. `LYN-QUEUE-COMPLETE` is gone.
+- **Jobs** need a program with `@Job`. `LYN-QUEUE-COMPLETE` is gone. A job that began while a request had a transaction
+  open could run twice, when that transaction was undone; it runs once now.
 - **Requests** over 1 MB (uploads: 50 MB), or with malformed headers, are refused.
 - **Project layout:** nothing has to change; `src/` and `data/` still work, with a one-line notice. To move:
   `git mv src ui`, the database to `database/app.sqlite` (set `"database"` to it), `data/storage` to `storage/`, then

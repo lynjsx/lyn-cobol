@@ -36,7 +36,7 @@ static void job_cut_off(void *ctx, const char *what) {
     lyn_queue_fail(&j->app->queue, j->id, j->lease, what);
 }
 
-bool lyn_work_one_job(LynApp *app) {
+static bool one_job(LynApp *app) {
     LynVal *job = lyn_queue_pop(&app->queue, LYN_QUEUE_LEASE), *req;
     if (!job) return false;
     int64_t id = lyn_obj_get_int(job, "id", 0);
@@ -58,6 +58,15 @@ bool lyn_work_one_job(LynApp *app) {
     lyn_free(result);
     lyn_free(job);
     return true;
+}
+
+/* No request runs from taking the job to noting its end: both use the app's one connection, and what a request left open is undone
+ * at its end, which would undo that the job was taken, or that it is done. It would run twice. */
+bool lyn_work_one_job(LynApp *app) {
+    lyn_cobol_lock();
+    bool did = one_job(app);
+    lyn_cobol_unlock();
+    return did;
 }
 
 typedef struct { LynApp *app; LynRunMark *mark; struct timespec since; double *ms; char *err; size_t cap; } Run;

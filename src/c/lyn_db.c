@@ -472,11 +472,14 @@ LynVal *lyn_db_table_info(LynDb *db, const char *table) {
 
 static bool has_secret_column(LynDb *db, const char *table) {
     sqlite3_stmt *st = NULL;
-    bool yes = false;
-    if (sqlite3_prepare_v2((sqlite3 *)db->sqlite_handle, "SELECT name FROM pragma_table_info(?)", -1, &st, NULL) != SQLITE_OK) return true;
-    sqlite3_bind_text(st, 1, table, -1, SQLITE_TRANSIENT);
-    while (!yes && sqlite3_step(st) == SQLITE_ROW) yes = lyn_db_is_secret_column((const char *)sqlite3_column_text(st, 0));
-    sqlite3_finalize(st);
+    bool yes = true;
+    pthread_mutex_lock(&db->mu);
+    if (sqlite3_prepare_v2((sqlite3 *)db->sqlite_handle, "SELECT name FROM pragma_table_info(?)", -1, &st, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(st, 1, table, -1, SQLITE_TRANSIENT);
+        for (yes = false; !yes && sqlite3_step(st) == SQLITE_ROW;) yes = lyn_db_is_secret_column((const char *)sqlite3_column_text(st, 0));
+        sqlite3_finalize(st);
+    }
+    pthread_mutex_unlock(&db->mu);
     return yes;
 }
 

@@ -47,6 +47,11 @@ const files = {
            CALL "LYN-QUEUE-PUSH" USING "nobody" "{}" WS-ID
            CALL "LYN-RES-JSON" USING "{}"
            GOBACK.`, '*> @Endpoint(GET, "/jobs")\n'),
+    program('hold', '       01 WS-ID              BINARY-DOUBLE VALUE 0.', `           CALL "LYN-QUEUE-PUSH" USING "note" "[""held""]" WS-ID
+           CALL "LYN-DB-EXEC" USING "BEGIN" "[]"
+           CONTINUE AFTER 1 SECONDS
+           CALL "LYN-RES-JSON" USING "{}"
+           GOBACK.`, '*> @Endpoint(GET, "/hold")\n'),
     program('note-job', '       01 WS-TEXT            PIC X(20)   VALUE SPACES.\n       01 WS-ID              BINARY-DOUBLE VALUE 0.\n       01 WS-ARGS            PIC X(80)   VALUE "[]".', `           CALL "LYN-RPC-ARG-STR" USING 1 WS-TEXT
            CALL "LYN-JOB-ID" USING WS-ID
            CALL "LYN-JSON-ADD-INT" USING WS-ARGS WS-ID
@@ -175,6 +180,12 @@ try {
   await ask(s, '/jobs');
   for (let i = 0; i < 200 && await sql("SELECT COUNT(*) FROM lyn_jobs WHERE status='completed'") !== '60'; i++) await sleep(100);
   same(await sql("SELECT COUNT(*), COUNT(DISTINCT n) FROM runs"), '60|60', 'the server does jobs itself too');
+  // A request with an open transaction, which is undone at its end, while a job waits: taking the job isn't undone with it
+  await sql('DELETE FROM runs');
+  for (let i = 0; i < 3; i++) await ask(s, '/hold');
+  for (let i = 0; i < 100 && await sql("SELECT COUNT(*) FROM lyn_jobs WHERE type='note' AND status<>'completed'") !== '0'; i++) await sleep(100);
+  await sleep(600);
+  same([await sql('SELECT COUNT(*), COUNT(DISTINCT n) FROM runs'), s.log.includes('took longer than its lease')], ['3|3', false], 'a job is done once, also when it was taken during a transaction that is undone');
 
   // ---- changes while developing (B5) ----
   const stream = [];
