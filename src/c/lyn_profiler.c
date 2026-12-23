@@ -6,7 +6,10 @@
  * - Those values again wherever they come back: the path, the URL, SQL and its bindings, an error, the response.
  * - In text that isn't parsed (a cut or broken JSON body, a form, a URL, a page, a header): the values of sensitive
  *   names, everything after "args": [ or "token": {, tokens (eyJ...) and password hashes.
- * - SQL bindings that go to a sensitive column (password = ?, an INSERT's column list) or look like a password hash. */
+ * - Every binding of a statement that names a sensitive column, fills a table with one, or is too long to tell; elsewhere
+ *   what looks like a password hash.
+ * - The password in an address (lyn_mask_secrets). */
+#include "lyn_activity.h"
 #include "lyn_devtools.h"
 #include "lyn_html.h"
 #include <ctype.h>
@@ -523,136 +526,70 @@ LynVal *lyn_profile_headers(const LynVal *secrets, const LynVal *headers) {
 
 /* ---------------- SQL ---------------- */
 
-/* Identifier ending at s[e] (exclusive), as `[A-Za-z_][A-Za-z0-9_]*`: its start, or e when there is none */
-static size_t identifier_before(const char *s, size_t from, size_t e) {
-    size_t b = e;
-    while (b > from && word_char(s[b - 1])) b--;
-    while (b < e && isdigit((unsigned char)s[b])) b++;
-    return b;
-}
-
-static bool ends_with_word(const char *s, size_t e, const char *w) {
-    size_t n = strlen(w);
-    return e >= n && lyn_strncasecmp(s + e - n, w, n) == 0 && (e == n || !word_char(s[e - n - 1]));
-}
-
-/* The column a `?` that ends s[0..e) is compared with: `password = ?`, "token" <> ?, `name LIKE ?`, `id IN (?, ?` */
-static char *compared_column(const char *s, size_t e) {
-    size_t from = e > 80 ? e - 80 : 0;
-    while (e > from && isspace((unsigned char)s[e - 1])) e--;
-    if (e > from && s[e - 1] == '=') e -= e - 1 > from && strchr("<>!", s[e - 2]) ? 2 : 1;
-    else if (e > from && s[e - 1] == '>') e -= e - 1 > from && s[e - 2] == '<' ? 2 : 1;
-    else if (e > from && s[e - 1] == '<') e--;
-    else if (ends_with_word(s + from, e - from, "LIKE")) e -= 4;
-    else {
-        while (e > from && s[e - 1] == ',') { /* IN (?, ?, */
-            e--;
-            while (e > from && isspace((unsigned char)s[e - 1])) e--;
-            if (e == from || s[e - 1] != '?') return NULL;
-            e--;
-            while (e > from && isspace((unsigned char)s[e - 1])) e--;
+/* Does the statement name a column or table whose values stay out of the profiler? In any place, also in a comment */
+static bool sql_is_secret(const char *sql) {
+    for (const char *p = sql; *p;) {
+        size_t n = 0;
+        while (word_char(p[n])) n++;
+        if (n) {
+            char word[96];
+            snprintf(word, sizeof(word), "%.*s", (int)(n < 95 ? n : 95), p);
+            if (lyn_sensitive_key(word) || lyn_db_is_secret_column(word) || lyn_strcasecmp(word, "lyn_sessions") == 0) return true;
         }
-        if (e == from || s[e - 1] != '(') return NULL;
-        e--;
-        while (e > from && isspace((unsigned char)s[e - 1])) e--;
-        if (!ends_with_word(s + from, e - from, "IN")) return NULL;
-        e -= 2;
+        p += n ? n : 1;
     }
-    while (e > from && isspace((unsigned char)s[e - 1])) e--;
-    if (e > from && strchr("\"`]", s[e - 1])) e--;
-    size_t b = identifier_before(s, from, e);
-    return b < e ? lyn_strndup(s + b, e - b) : NULL;
-}
-
-/* The column each `?` of sql goes to, in order (NULL when unknown): compared with, or inserted into */
-static LynVal *placeholder_columns(const char *sql) {
-    LynBuf p; lynbuf_init(&p); /* without quoted text, where a ? is no placeholder */
-    for (const char *s = sql; *s; s++) {
-        if (*s != '\'') { lynbuf_putc(&p, *s); continue; }
-        lynbuf_puts(&p, "''");
-        for (s++; *s && !(*s == '\'' && s[1] != '\''); s++) if (*s == '\'') s++;
-        if (!*s) break;
-    }
-    const char *plain = p.data ? p.data : "";
-    LynVal *inserted = lyn_arr(), *columns = lyn_arr();
-    long values_at = -1;
-    size_t at = skip_space(plain, strlen(plain), 0);
-    if (lyn_strncasecmp(plain + at, "INSERT", 6) == 0 && isspace((unsigned char)plain[at + 6])) {
-        at = skip_space(plain, strlen(plain), at + 6);
-        if (lyn_strncasecmp(plain + at, "INTO", 4) == 0 && isspace((unsigned char)plain[at + 4])) {
-            at = skip_space(plain, strlen(plain), at + 4);
-            while (plain[at] && !isspace((unsigned char)plain[at]) && plain[at] != '(') at++;
-            at = skip_space(plain, strlen(plain), at);
-            const char *close = plain[at] == '(' ? strchr(plain + at, ')') : NULL;
-            size_t after = close ? skip_space(plain, strlen(plain), (size_t)(close - plain) + 1) : 0;
-            if (close && lyn_strncasecmp(plain + after, "VALUES", 6) == 0) {
-                for (const char *c = plain + at + 1; c <= close;) {
-                    const char *end = memchr(c, ',', (size_t)(close - c));
-                    if (!end) end = close;
-                    while (c < end && strchr(" \t\r\n\"`[]", *c)) c++;
-                    const char *z = end;
-                    while (z > c && strchr(" \t\r\n\"`[]", z[-1])) z--;
-                    char *name = lyn_strndup(c, (size_t)(z - c));
-                    lyn_arr_push(inserted, lyn_str(name));
-                    free(name);
-                    c = end + 1;
-                }
-                values_at = (long)after;
-            }
-        }
-    }
-    for (const char *q = strchr(plain, '?'); q; q = strchr(q + 1, '?')) {
-        size_t pos = (size_t)(q - plain);
-        char *column = NULL;
-        bool in_values = values_at >= 0 && (long)pos > values_at;
-        if (in_values) { /* not in ON CONFLICT ... or RETURNING */
-            for (size_t k = (size_t)values_at; k < pos && in_values; k++)
-                if (!word_char(plain[k]) && word_char(plain[k + 1]) && (lyn_strncasecmp(plain + k + 1, "ON", 2) == 0 ||
-                    lyn_strncasecmp(plain + k + 1, "RETURNING", 9) == 0)) {
-                    size_t w = k + 1;
-                    while (word_char(plain[w])) w++;
-                    if (w - k - 1 == 9 && lyn_strncasecmp(plain + k + 1, "RETURNING", 9) == 0) in_values = false;
-                    else if (w - k - 1 == 2) {
-                        size_t x = skip_space(plain, pos, w);
-                        if (x > w && (lyn_strncasecmp(plain + x, "CONFLICT", 8) == 0 || lyn_strncasecmp(plain + x, "DUPLICATE", 9) == 0)) in_values = false;
-                    }
-                }
-        }
-        if (in_values) { /* VALUES (?, ?), (?, ?): the n-th placeholder of a row goes to the n-th column */
-            size_t row = pos, count = 0;
-            while (row > 0 && plain[row - 1] != '(') row--;
-            for (size_t k = row; k < pos; k++) count += plain[k] == '?';
-            column = lyn_strdup(lyn_as_str(lyn_arr_get(inserted, count), ""));
-        } else {
-            column = compared_column(plain, pos);
-        }
-        lyn_arr_push(columns, column && *column ? lyn_str(column) : lyn_null());
-        free(column);
-    }
-    lyn_free(inserted);
-    lynbuf_free(&p);
-    return columns;
+    return false;
 }
 
 static bool looks_hashed(const LynVal *v) { /* a password hash or a token */
     return v && v->type == LYN_STR && hash_or_token(v->u.s.ptr, 0) > 0;
 }
 
-LynVal *lyn_profile_query(const LynVal *secrets, const LynVal *q) {
+/* A quote that never closes: where the statement ends isn't known */
+static bool open_quote(const char *sql) {
+    char in = '\0';
+    for (; *sql; sql++) {
+        if (in) { if (*sql == in) in = '\0'; }
+        else if (strchr("'\"`", *sql)) in = *sql;
+    }
+    return in != '\0';
+}
+
+/* Which value goes where isn't worked out: of a statement about a secret, or one that can't be told, no value is shown */
+LynVal *lyn_profile_query(const LynVal *secrets, LynDb *db, const LynVal *q) {
     LynVal *o = lyn_obj();
     const char *sql = lyn_obj_get_str(q, "sql", "");
-    char *forgotten = lyn_secrets_forget(secrets, sql);
-    lyn_obj_set_str(o, "sql", forgotten);
-    free(forgotten);
+    bool cut = lyn_obj_get_bool(q, "cut", false), all = cut || open_quote(sql) || sql_is_secret(sql) || lyn_db_fills_a_secret(db, sql);
+    char *shown = lyn_secrets_forget(secrets, sql); /* before the cut, which could leave half a secret */
+    lyn_obj_set_str(o, "connection", "default");
+    if (cut) {
+        LynBuf b; lynbuf_init(&b);
+        lynbuf_append(&b, shown, lyn_utf8_bytes(shown, strlen(shown), LYN_SQL_SHOWN));
+        lynbuf_puts(&b, "\xE2\x80\xA6 (cut at 100,000 characters)");
+        lyn_obj_set_str(o, "sql", b.data);
+        lynbuf_free(&b);
+    } else lyn_obj_set_str(o, "sql", shown);
+    free(shown);
     const LynVal *in = lyn_obj_get(q, "bindings");
-    LynVal *columns = placeholder_columns(sql), *bindings = lyn_arr();
+    LynVal *bindings = lyn_arr();
     for (size_t i = 0; i < lyn_arr_len(in); i++) {
         const LynVal *v = lyn_arr_get(in, i);
-        const char *column = lyn_as_str(lyn_arr_get(columns, i), NULL);
-        bool hide = (column && lyn_sensitive_key(column)) || is_secret(secrets, v) || looks_hashed(v);
-        lyn_arr_push(bindings, hide ? lyn_str(MASK) : lyn_sanitize(v, 1));
+        lyn_arr_push(bindings, all || is_secret(secrets, v) || looks_hashed(v) ? lyn_str(MASK) : lyn_sanitize(v, 1));
     }
-    lyn_free(columns);
+    forget_values(secrets, bindings);
     lyn_obj_set(o, "bindings", bindings);
     return o;
+}
+
+/* The texts in v without what a message must not say, such as the password of an address. *left: how much of them is looked
+ * at, more than what is shown */
+void lyn_profile_mask(const LynApp *app, LynVal *v, size_t *left) {
+    if (v && v->type == LYN_ARR) for (size_t i = 0; i < v->u.a.len && *left; i++) lyn_profile_mask(app, v->u.a.items[i], left);
+    if (v && v->type == LYN_OBJ) for (size_t i = 0; i < v->u.o.len && *left; i++) lyn_profile_mask(app, v->u.o.entries[i].val, left);
+    if (!v || v->type != LYN_STR) return;
+    char *t = lyn_mask_secrets(&app->env, v->u.s.ptr);
+    *left -= v->u.s.len + 8 < *left ? v->u.s.len + 8 : *left;
+    free(v->u.s.ptr);
+    v->u.s.ptr = t;
+    v->u.s.len = strlen(t);
 }

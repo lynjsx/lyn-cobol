@@ -43,11 +43,13 @@ static void parse_dotenv(LynVal *vars, const char *path) {
     free(txt);
 }
 
-void lyn_env_init(LynEnv *e, const char *project_dir) {
+void lyn_env_init(LynEnv *e, const char *project_dir) { lyn_env_init_in(e, project_dir, NULL); }
+
+void lyn_env_init_in(LynEnv *e, const char *project_dir, const char *cache_dir) {
     memset(e, 0, sizeof(*e));
     e->vars = lyn_obj();
     if (project_dir && *project_dir) {
-        char p[1024];
+        char p[4200];
         snprintf(p, sizeof(p), "%s/.env", project_dir);
         parse_dotenv(e->vars, p);
     }
@@ -59,9 +61,10 @@ void lyn_env_init(LynEnv *e, const char *project_dir) {
     } else if (!e->is_prod) {
         /* Development without a key: a random one, kept in the project's cache folder so that a
          * restart doesn't sign everybody out. Only this account can read it. */
-        char kp[1200] = "";
+        char kp[4200] = "";
         if (project_dir && *project_dir) {
-            snprintf(kp, sizeof(kp), "%s/.lyn-cache/dev-key", project_dir);
+            if (cache_dir) snprintf(kp, sizeof(kp), "%s/dev-key", cache_dir);
+            else snprintf(kp, sizeof(kp), "%s/.lyn-cache/dev-key", project_dir);
             char *k = lyn_read_file_alloc(kp, NULL);
             if (k && strlen(k) == 64) e->app_key = k; else free(k);
         }
@@ -837,6 +840,7 @@ LynVal *lyn_perms_user_roles(LynPermissions *p, const char *user_id) {
         lyn_arr_push(a, lyn_str(user_id));
         LynVal *rows = lyn_db_query(p->db, "SELECT role_name FROM lyn_user_roles WHERE user_id = ? UNION "
                                            "SELECT gr.role_name FROM lyn_user_group_roles gr JOIN lyn_user_group_members gm ON gm.group_id = gr.group_id "
+                                           "JOIN lyn_user_groups g ON g.id = gr.group_id "
                                            "WHERE gm.user_id = ? ORDER BY 1", a);
         lyn_free(a);
         for (size_t i = 0; i < lyn_arr_len(rows); i++) {
@@ -920,7 +924,7 @@ static bool eval_single_perm(LynPermissions *p, const char *user_id, const char 
         const char *rname = lyn_as_str(lyn_arr_get(roles, ri), "");
         if (p->db) {
             LynVal *a = lyn_arr(); lyn_arr_push(a, lyn_str(rname));
-            LynVal *rows = lyn_db_query(p->db, "SELECT permission_name, effect FROM lyn_role_permissions WHERE role_name = ?", a);
+            LynVal *rows = lyn_db_query(p->db, "SELECT permission_name, effect FROM lyn_role_permissions WHERE role_name = ? AND role_name IN (SELECT name FROM lyn_roles)", a);
             lyn_free(a);
             for (size_t i = 0; i < lyn_arr_len(rows); i++) {
                 LynVal *r = lyn_arr_get(rows, i);

@@ -66,6 +66,7 @@ typedef struct {
     LynQueue        queue;
     LynSchedule     schedule;
     LynReplayCache  replay;
+    bool            keeps_activity; /* lyn_activity_keep: this process is one of lyncb's own commands */
 
     /* Compiled native GnuCOBOL shared library bundle */
     void           *cobol_dl;
@@ -113,6 +114,8 @@ typedef struct {
     int         depth;        /* components in components */
     bool        too_deep;
     bool        dev;          /* this page reloads itself when the source changes */
+    bool        inline_js;    /* the runtime's scripts stand in the page itself (Studio's demos: a frame without an address) */
+    bool        threw;        /* a component stopped with CALL "LYN-RPC-THROW": the page is without it */
     int         retry_after;  /* seconds, after lyn_guard said 429 */
     LynVal     *route_info;   /* for Studio's profiler: {kind, pattern, handler, params} of what answered */
 } LynReqCtx;

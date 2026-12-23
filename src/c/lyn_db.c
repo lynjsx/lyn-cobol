@@ -53,7 +53,7 @@ static void detect_tables(LynDb *db, const char *sql) {
                 char tbl[64];
                 memcpy(tbl, sql + st, j - st);
                 tbl[j - st] = '\0';
-                if (lyn_strcasecmp(tbl, "sqlite_master") != 0 && tbl[0] != '_') {
+                if (lyn_strcasecmp(tbl, "sqlite_master") != 0 && lyn_strcasecmp(tbl, "SET") != 0 /* ON CONFLICT DO UPDATE SET */ && tbl[0] != '_') {
                     db->hook(tbl, is_write, db->hook_ud);
                 }
             }
@@ -146,23 +146,56 @@ static void bind_params(sqlite3_stmt *stmt, const LynVal *params) {
     }
 }
 
-/* Studio's profiler: the last 200 statements, with their values and how many rows they gave or changed.
- * query_count counts every statement, so a request finds its own ones at the end of the list. */
+static double now_s(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_REALTIME, &t);
+    return (double)t.tv_sec + (double)(t.tv_nsec / 1000000) / 1000.0;
+}
+
+size_t lyn_utf8_bytes(const char *s, size_t len, size_t characters) {
+    size_t i = 0;
+    while (i < len && (((unsigned char)s[i] & 0xC0) == 0x80 || characters-- > 0)) i++;
+    return i;
+}
+
+/* A text, or the start of one that is too long to be kept */
+static LynVal *start_of(const char *s, size_t len, size_t most) {
+    if (len <= most) return lyn_strn(s, len);
+    while (most > 0 && ((unsigned char)s[most] & 0xC0) == 0x80) most--; /* whole characters */
+    LynBuf b;
+    lynbuf_init(&b);
+    lynbuf_append(&b, s, most);
+    lynbuf_puts(&b, "\xE2\x80\xA6");
+    LynVal *v = lyn_strn(b.data, b.len);
+    lynbuf_free(&b);
+    return v;
+}
+
+/* Studio's profiler: the last statements, with their values and how many rows they gave or changed */
+enum { SQL_KEPT = LYN_SQL_SHOWN + 1000, VALUE_KEPT = 2000 };
 static void record_query(LynDb *db, const char *sql, const LynVal *params, int64_t rows, double elapsed_ms) {
     if (!db->log_queries || !db->query_log) return;
-    if (lyn_arr_len(db->query_log) >= 200) {
-        LynVal *keep = lyn_arr();
-        for (size_t i = 100; i < lyn_arr_len(db->query_log); i++) lyn_arr_push(keep, lyn_clone(lyn_arr_get(db->query_log, i)));
-        lyn_free(db->query_log);
-        db->query_log = keep;
+    LynVal *all = db->query_log;
+    if (lyn_arr_len(all) >= 400) { /* the older half goes */
+        for (size_t i = 0; i < 200; i++) lyn_free(all->u.a.items[i]);
+        all->u.a.len -= 200;
+        memmove(all->u.a.items, all->u.a.items + 200, all->u.a.len * sizeof(LynVal *));
     }
     LynVal *entry = lyn_obj();
-    lyn_obj_set_str(entry, "sql", sql);
-    lyn_obj_set(entry, "bindings", params && params->type == LYN_ARR ? lyn_clone(params) : lyn_arr());
+    LynVal *values = lyn_arr();
+    for (size_t i = 0; params && params->type == LYN_ARR && i < params->u.a.len; i++) {
+        const LynVal *v = params->u.a.items[i];
+        lyn_arr_push(values, v && v->type == LYN_STR ? start_of(v->u.s.ptr, v->u.s.len, VALUE_KEPT) : lyn_clone(v));
+    }
+    size_t len = strlen(sql);
+    lyn_obj_set(entry, "sql", lyn_strn(sql, lyn_utf8_bytes(sql, len, SQL_KEPT)));
+    lyn_obj_set_bool(entry, "cut", lyn_utf8_bytes(sql, len, LYN_SQL_SHOWN) < len); /* what its values are for isn't known then */
+    lyn_obj_set(entry, "bindings", values);
     lyn_obj_set_int(entry, "rows", rows);
     lyn_obj_set_double(entry, "ms", elapsed_ms);
-    lyn_obj_set_int(entry, "seq", (int64_t)++db->query_count);
-    lyn_arr_push(db->query_log, entry);
+    lyn_obj_set_double(entry, "time", now_s());
+    lyn_arr_push(all, entry);
+    db->query_count++;
 }
 
 /* A failed statement is always in the server's log; the visitor never sees its text */
@@ -231,10 +264,18 @@ int64_t lyn_db_exec(LynDb *db, const char *sql, const LynVal *params) {
     sqlite3_stmt *stmt = NULL;
     db->last_err[0] = '\0';
 
-    if (sqlite3_prepare_v2(h, sql, -1, &stmt, NULL) != SQLITE_OK) {
+    const char *rest = NULL;
+    if (sqlite3_prepare_v2(h, sql, -1, &stmt, &rest) != SQLITE_OK) {
         db_failed(db, sqlite3_errmsg(h), sql);
         pthread_mutex_unlock(&db->mu);
         return -1;
+    }
+    while (rest && isspace((unsigned char)*rest)) rest++;
+    if (rest && *rest) {
+        sqlite3_finalize(stmt);
+        if (params) db_failed(db, "only one statement can have parameters", sql);
+        pthread_mutex_unlock(&db->mu);
+        return !params && lyn_db_exec_script(db, sql) ? 0 : -1;
     }
     bind_params(stmt, params);
     int rc = sqlite3_step(stmt);
@@ -338,15 +379,69 @@ LynVal *lyn_db_tables(LynDb *db) {
     return out;
 }
 
+bool lyn_db_unreadable(LynDb *db) {
+    lyn_free(lyn_db_query(db, "SELECT 1 FROM sqlite_master LIMIT 1", NULL));
+    return db && db->last_err[0];
+}
+
 LynVal *lyn_db_table_info(LynDb *db, const char *table) {
     if (!table) return lyn_arr();
-    /* Validate identifier strictly to prevent SQL injection in PRAGMA */
-    for (const char *p = table; *p; p++) {
-        if (!is_ident_char(*p)) return lyn_arr();
+    /* the name as a value, not as a part of the SQL: it may be any text */
+    LynVal *name = lyn_arr();
+    lyn_arr_push(name, lyn_str(table));
+    LynVal *cols = lyn_db_query(db, "SELECT * FROM pragma_table_info(?)", name);
+    lyn_free(name);
+    return cols;
+}
+
+static bool has_secret_column(LynDb *db, const char *table) {
+    sqlite3_stmt *st = NULL;
+    bool yes = false;
+    if (sqlite3_prepare_v2((sqlite3 *)db->sqlite_handle, "SELECT name FROM pragma_table_info(?)", -1, &st, NULL) != SQLITE_OK) return true;
+    sqlite3_bind_text(st, 1, table, -1, SQLITE_TRANSIENT);
+    while (!yes && sqlite3_step(st) == SQLITE_ROW) yes = lyn_db_is_secret_column((const char *)sqlite3_column_text(st, 0));
+    sqlite3_finalize(st);
+    return yes;
+}
+
+bool lyn_db_fills_a_secret(LynDb *db, const char *sql) {
+    if (!db || !db->sqlite_handle) return false;
+    int into = 0;
+    for (const char *p = sql; *p; p++) {
+        if (lyn_strncasecmp(p, "INTO", 4) != 0 || is_ident_char(p[4]) || (p > sql && is_ident_char(p[-1]))) continue;
+        if (++into > 20) return true; /* no statement that somebody wrote: not read any further, so nothing of it is shown */
+        const char *s = p + 4;
+        LynBuf name;
+        lynbuf_init(&name);
+        for (;;) { /* main.accounts, "accounts", [accounts] or `accounts` */
+            while (isspace((unsigned char)*s)) s++;
+            char end = *s == '"' || *s == '`' ? *s : *s == '[' ? ']' : '\0';
+            lynbuf_clear(&name);
+            if (end) for (s++; *s && (*s != end || (end != ']' && s[1] == end)); s++) { if (*s == end) s++; lynbuf_putc(&name, *s); }
+            else while (is_ident_char(*s) || (unsigned char)*s >= 0x80) lynbuf_putc(&name, *s++);
+            if (end && *s) s++;
+            while (isspace((unsigned char)*s)) s++;
+            if (*s != '.') break;
+            s++;
+        }
+        bool secret = *s != '(' && (!name.len || has_secret_column(db, name.data)); /* no name: something in between, such as a comment */
+        lynbuf_free(&name);
+        if (secret) return true;
     }
-    char sql[128];
-    snprintf(sql, sizeof(sql), "PRAGMA table_info(%s)", table);
-    return lyn_db_query(db, sql, NULL);
+    return false;
+}
+
+char *lyn_db_name(const char *name) {
+    if (!name) name = "";
+    size_t n = 0;
+    while (is_ident_char(name[n])) n++;
+    if (n && !name[n] && !isdigit((unsigned char)name[0]) && !sqlite3_keyword_check(name, (int)n)) return lyn_strdup(name);
+    LynBuf b;
+    lynbuf_init(&b);
+    lynbuf_putc(&b, '"');
+    for (const char *p = name; *p; p++) { if (*p == '"') lynbuf_putc(&b, '"'); lynbuf_putc(&b, *p); }
+    lynbuf_putc(&b, '"');
+    return lynbuf_steal(&b);
 }
 
 /* ---------------- Migrations ---------------- */
@@ -392,7 +487,7 @@ bool lyn_migrator_rollback(LynDb *db, const LynMigration *migs, size_t count) {
         const char *mid = lyn_obj_get_str(lyn_arr_get(rows, i), "id", "");
         for (size_t j = 0; j < count; j++) {
             if (strcmp(migs[j].id, mid) == 0 && migs[j].down_sql) {
-                lyn_db_exec_script(db, migs[j].down_sql);
+                if (!lyn_db_exec_script(db, migs[j].down_sql)) { lyn_free(rows); return false; }
                 break;
             }
         }
@@ -402,6 +497,99 @@ bool lyn_migrator_rollback(LynDb *db, const LynMigration *migs, size_t count) {
     }
     lyn_free(rows);
     return true;
+}
+
+static int by_name(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
+
+/* Every .sql file of dir, in the order of their names */
+static char **migration_files(const char *dir, size_t *n_out) {
+    char **names = NULL;
+    size_t n = 0;
+    DIR *d = opendir(dir);
+    for (struct dirent *e; d && (e = readdir(d)) != NULL;) {
+        size_t l = strlen(e->d_name);
+        if (e->d_name[0] == '.' || l < 5 || strcmp(e->d_name + l - 4, ".sql") != 0) continue;
+        names = (char **)realloc(names, (n + 1) * sizeof(*names));
+        names[n++] = lyn_strdup(e->d_name);
+    }
+    if (d) closedir(d);
+    if (n) qsort(names, n, sizeof(*names), by_name);
+    *n_out = n;
+    return names;
+}
+
+LynVal *lyn_migrate_dir(LynDb *db, const char *dir, bool back) {
+    if (!db || !lyn_migrator_init(db)) return NULL;
+    size_t n = 0;
+    char **names = migration_files(dir, &n);
+    LynVal *done = lyn_arr(), *row = lyn_db_query_one(db, "SELECT COALESCE(MAX(batch), 0) AS b FROM _lyn_migrations", NULL);
+    int64_t batch = lyn_obj_get_int(row, "b", 0) + (back ? 0 : 1);
+    lyn_free(row);
+    char why[sizeof(db->last_err)] = "";
+    bool ok = lyn_db_begin(db);
+    for (size_t k = 0; ok && k < n; k++) {
+        const char *name = names[back ? n - 1 - k : k];
+        LynVal *p = lyn_arr(); lyn_arr_push(p, lyn_str(name));
+        row = lyn_db_query_one(db, "SELECT batch FROM _lyn_migrations WHERE id = ?", p);
+        lyn_free(p);
+        bool todo = back ? row && batch > 0 && lyn_obj_get_int(row, "batch", 0) == batch : !row;
+        lyn_free(row);
+        if (!todo) continue;
+        char *path = (char *)malloc(strlen(dir) + strlen(name) + 2);
+        sprintf(path, "%s/%s", dir, name);
+        char *sql = lyn_read_file_alloc(path, NULL), *down = NULL;
+        free(path);
+        for (char *l = sql; l && !down; l = strchr(l, '\n') ? strchr(l, '\n') + 1 : NULL)
+            if (lyn_strncasecmp(l, "-- down", 7) == 0 && (!l[7] || isspace((unsigned char)l[7]))) down = l;
+        if (!sql) { snprintf(why, sizeof(why), "%s can't be read", name); ok = false; }
+        else if (back && !down) { snprintf(why, sizeof(why), "%s has no part \"-- down\"", name); ok = false; }
+        else {
+            if (!back && down) *down = '\0';
+            ok = lyn_db_exec_script(db, back ? down : sql);
+            if (!ok) snprintf(why, sizeof(why), "%s: %.400s", name, db->last_err);
+        }
+        free(sql);
+        if (!ok) break;
+        p = lyn_arr(); lyn_arr_push(p, lyn_str(name));
+        if (!back) lyn_arr_push(p, lyn_int(batch));
+        ok = lyn_db_exec(db, back ? "DELETE FROM _lyn_migrations WHERE id = ?"
+                                  : "INSERT INTO _lyn_migrations (id, batch, applied_at) VALUES (?, ?, datetime('now'))", p) >= 0;
+        lyn_free(p);
+        lyn_arr_push(done, lyn_str(name));
+    }
+    if (ok) ok = lyn_db_commit(db);
+    if (!ok) {
+        if (!why[0]) snprintf(why, sizeof(why), "%.500s", db->last_err);
+        lyn_db_end_request(db); /* rolls back */
+        snprintf(db->last_err, sizeof(db->last_err), "%s", why);
+        lyn_free(done);
+        done = NULL;
+    }
+    for (size_t k = 0; k < n; k++) free(names[k]);
+    free(names);
+    return done;
+}
+
+LynVal *lyn_migrate_dir_status(LynDb *db, const char *dir) {
+    LynVal *out = lyn_arr(), *kept = db ? lyn_db_query_one(db, "SELECT 1 AS n FROM sqlite_master WHERE type = 'table' AND name = '_lyn_migrations'", NULL) : NULL;
+    size_t n = 0; /* (only looking makes no table) */
+    char **names = migration_files(dir, &n);
+    for (size_t k = 0; k < n; k++) {
+        LynVal *p = lyn_arr(); lyn_arr_push(p, lyn_str(names[k]));
+        LynVal *row = kept ? lyn_db_query_one(db, "SELECT batch, applied_at FROM _lyn_migrations WHERE id = ?", p) : NULL;
+        lyn_free(p);
+        LynVal *m = lyn_obj();
+        lyn_obj_set_str(m, "migration", names[k]);
+        lyn_obj_set_str(m, "status", row ? "ran" : "pending");
+        lyn_obj_set(m, "batch", row ? lyn_int(lyn_obj_get_int(row, "batch", 0)) : lyn_null());
+        lyn_obj_set(m, "ran_at", row ? lyn_str(lyn_obj_get_str(row, "applied_at", "")) : lyn_null());
+        lyn_arr_push(out, m);
+        lyn_free(row);
+        free(names[k]);
+    }
+    free(names);
+    lyn_free(kept);
+    return out;
 }
 
 LynVal *lyn_migrator_status(LynDb *db, const LynMigration *migs, size_t count) {
@@ -517,127 +705,67 @@ bool lyn_model_delete(LynDb *db, const LynModelSchema *schema, int64_t id) {
     return rc > 0;
 }
 
-/* ---------------- Migrations of a folder (database/migrations, .sql files) ---------------- */
+/* ---------------- Studio's SQL Runner ---------------- */
 
-static int by_name(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
-
-/* Every .sql file of dir, in name order. The part after a line "-- down" undoes the file. */
-static char **migration_files(const char *dir, size_t *n_out) {
-    char **names = NULL;
-    size_t n = 0;
-    DIR *d = opendir(dir);
-    for (struct dirent *e; d && (e = readdir(d)) != NULL;) {
-        size_t l = strlen(e->d_name);
-        if (e->d_name[0] == '.' || l < 5 || strcmp(e->d_name + l - 4, ".sql") != 0) continue;
-        names = (char **)realloc(names, (n + 1) * sizeof(*names));
-        names[n++] = lyn_strdup(e->d_name);
-    }
-    if (d) closedir(d);
-    if (n) qsort(names, n, sizeof(*names), by_name);
-    *n_out = n;
-    return names;
-}
-
-LynVal *lyn_migrate_dir(LynDb *db, const char *dir, bool back) {
-    if (!db || !lyn_migrator_init(db)) return NULL;
-    size_t n = 0;
-    char **names = migration_files(dir, &n);
-    char why[sizeof(db->last_err)] = "";
-    /* BEGIN IMMEDIATE first: a second migrate at the same time (another process) waits, then finds them done */
-    bool ok = lyn_db_begin(db);
-    LynVal *done = lyn_arr(), *row = ok ? lyn_db_query_one(db, "SELECT COALESCE(MAX(batch), 0) AS b FROM _lyn_migrations", NULL) : NULL;
-    int64_t batch = lyn_obj_get_int(row, "b", 0) + (back ? 0 : 1);
-    lyn_free(row);
-    for (size_t k = 0; ok && k < n; k++) {
-        const char *name = names[back ? n - 1 - k : k];
-        LynVal *p = lyn_arr(); lyn_arr_push(p, lyn_str(name));
-        row = lyn_db_query_one(db, "SELECT batch FROM _lyn_migrations WHERE id = ?", p);
-        lyn_free(p);
-        bool todo = back ? row && batch > 0 && lyn_obj_get_int(row, "batch", 0) == batch : !row;
-        lyn_free(row);
-        if (!todo) continue;
-        char *path = (char *)malloc(strlen(dir) + strlen(name) + 2);
-        sprintf(path, "%s/%s", dir, name);
-        char *sql = lyn_read_file_alloc(path, NULL), *down = NULL;
-        free(path);
-        for (char *l = sql; l && !down; l = strchr(l, '\n') ? strchr(l, '\n') + 1 : NULL)
-            if (lyn_strncasecmp(l, "-- down", 7) == 0 && (!l[7] || isspace((unsigned char)l[7]))) down = l;
-        if (!sql) { snprintf(why, sizeof(why), "%s can't be read", name); ok = false; }
-        else if (back && !down) { snprintf(why, sizeof(why), "%s has no part \"-- down\"", name); ok = false; }
-        else {
-            if (!back && down) *down = '\0';
-            ok = lyn_db_exec_script(db, back ? down : sql);
-            if (!ok) snprintf(why, sizeof(why), "%s: %.400s", name, db->last_err);
-        }
-        free(sql);
-        if (!ok) break;
-        p = lyn_arr(); lyn_arr_push(p, lyn_str(name));
-        if (!back) lyn_arr_push(p, lyn_int(batch));
-        ok = lyn_db_exec(db, back ? "DELETE FROM _lyn_migrations WHERE id = ?"
-                                  : "INSERT INTO _lyn_migrations (id, batch, applied_at) VALUES (?, ?, datetime('now'))", p) >= 0;
-        lyn_free(p);
-        lyn_arr_push(done, lyn_str(name));
-    }
-    if (ok) ok = lyn_db_commit(db);
-    if (!ok) {
-        if (!why[0]) snprintf(why, sizeof(why), "%.500s", db->last_err);
-        lyn_db_end_request(db); /* rolls back */
-        snprintf(db->last_err, sizeof(db->last_err), "%s", why);
-        lyn_free(done);
-        done = NULL;
-    }
-    for (size_t k = 0; k < n; k++) free(names[k]);
-    free(names);
-    return done;
-}
-
-LynVal *lyn_migrate_dir_status(LynDb *db, const char *dir) {
-    LynVal *out = lyn_arr();
-    if (db) lyn_migrator_init(db);
-    size_t n = 0;
-    char **names = migration_files(dir, &n);
-    for (size_t k = 0; k < n; k++) {
-        LynVal *p = lyn_arr(); lyn_arr_push(p, lyn_str(names[k]));
-        LynVal *row = db ? lyn_db_query_one(db, "SELECT batch, applied_at FROM _lyn_migrations WHERE id = ?", p) : NULL;
-        lyn_free(p);
-        LynVal *m = lyn_obj();
-        lyn_obj_set_str(m, "migration", names[k]);
-        lyn_obj_set_str(m, "status", row ? "ran" : "pending");
-        lyn_obj_set(m, "batch", row ? lyn_int(lyn_obj_get_int(row, "batch", 0)) : lyn_null());
-        lyn_obj_set(m, "ran_at", row ? lyn_str(lyn_obj_get_str(row, "applied_at", "")) : lyn_null());
-        lyn_arr_push(out, m);
-        lyn_free(row);
-        free(names[k]);
-    }
-    free(names);
-    return out;
-}
-
-/* The first word of a statement, after blanks and comments, in capitals */
-static void first_word(const char *sql, char *out, size_t cap) {
-    const char *p = sql;
+/* What comes after blanks and comments */
+static const char *skip_blank(const char *p) {
     for (;;) {
         while (*p && isspace((unsigned char)*p)) p++;
         if (p[0] == '-' && p[1] == '-') { while (*p && *p != '\n') p++; continue; }
         if (p[0] == '/' && p[1] == '*') { const char *e = strstr(p + 2, "*/"); p = e ? e + 2 : p + strlen(p); continue; }
-        break;
+        return p;
     }
+}
+
+/* The first word of a statement, after blanks and comments, in capitals */
+static const char *first_word(const char *sql, char *out, size_t cap) {
+    const char *p = skip_blank(sql);
     size_t n = 0;
     while (isalpha((unsigned char)p[n]) && n + 1 < cap) { out[n] = (char)toupper((unsigned char)p[n]); n++; }
     out[n] = '\0';
+    return p + n;
 }
 
 /* A statement that must not change anything: one statement, a SELECT (WITH, VALUES, EXPLAIN, or a PRAGMA that
  * only reads), and sqlite3_stmt_readonly says so before it runs. ATTACH and BEGIN count as read-only for SQLite
  * (they change no table), but ATTACH can make a file: only the statements above are let through. NULL with why;
  * *refused tells "not read-only" (run it with Allow write) from a mistake in the SQL. */
-LynVal *lyn_db_query_readonly(LynDb *db, const char *sql, char *why, size_t cap, bool *refused) {
+/* May this PRAGMA (p: what stands after the word) run as a read? Only those that show something; name(value) sets a
+ * value, except for the ones that are about one table. NULL: yes. */
+static const char *pragma_problem(const char *p, char *buf, size_t cap) {
+    static const char *const SHOW[] = {"database_list", "collation_list", "compile_options", "function_list", "module_list", "pragma_list",
+                                       "table_list", "user_version", "application_id", "encoding", "page_count", "page_size", "freelist_count",
+                                       "schema_version", "data_version", "foreign_keys", "journal_mode", "integrity_check", "quick_check", NULL};
+    static const char *const TABLE[] = {"table_info", "table_xinfo", "table_list", "index_list", "index_info", "index_xinfo", "foreign_key_list",
+                                        "foreign_key_check", "integrity_check", "quick_check", NULL};
+    while (isspace((unsigned char)*p)) p++;
+    const char *dot = p;
+    while (isalnum((unsigned char)*dot) || *dot == '_') dot++;
+    if (*dot == '.') p = dot + 1; /* main.table_info */
+    char name[48];
+    size_t n = 0;
+    while ((isalnum((unsigned char)p[n]) || p[n] == '_') && n + 1 < sizeof(name)) { name[n] = (char)tolower((unsigned char)p[n]); n++; }
+    name[n] = '\0';
+    const char *rest = p + n;
+    while (isspace((unsigned char)*rest) || *rest == ';') rest++;
+    bool shows = false, of_table = false;
+    for (int i = 0; SHOW[i]; i++) shows = shows || strcmp(SHOW[i], name) == 0;
+    for (int i = 0; TABLE[i]; i++) of_table = of_table || strcmp(TABLE[i], name) == 0;
+    if (!shows && !of_table) { snprintf(buf, cap, "PRAGMA %s is not one of those that only read", name); return buf; }
+    if (*rest && !(*rest == '(' && of_table)) { snprintf(buf, cap, "PRAGMA %s would set a value", name); return buf; }
+    return NULL;
+}
+
+static int too_late(void *until) { return time(NULL) > *(time_t *)until; }
+
+LynVal *lyn_db_query_readonly(LynDb *db, const char *sql, size_t keep, int64_t *count, char *why, size_t cap, bool *refused) {
     *refused = false;
+    *count = 0;
     if (!db || !db->sqlite_handle || !sql) { snprintf(why, cap, "no database"); return NULL; }
     char kw[16];
-    first_word(sql, kw, sizeof(kw));
+    const char *after = first_word(sql, kw, sizeof(kw));
     bool reading = strcmp(kw, "SELECT") == 0 || strcmp(kw, "WITH") == 0 || strcmp(kw, "VALUES") == 0 || strcmp(kw, "EXPLAIN") == 0;
-    if (strcmp(kw, "PRAGMA") == 0) reading = !strchr(sql, '='); /* PRAGMA x = y changes a setting */
+    if (strcmp(kw, "PRAGMA") == 0) { if (pragma_problem(after, why, cap)) { *refused = true; return NULL; } reading = true; }
     if (!reading) { *refused = true; snprintf(why, cap, *kw ? "%s isn't a query that only reads" : "it is empty", kw); return NULL; }
     pthread_mutex_lock(&db->mu);
     sqlite3 *h = (sqlite3 *)db->sqlite_handle;
@@ -645,13 +773,17 @@ LynVal *lyn_db_query_readonly(LynDb *db, const char *sql, char *why, size_t cap,
     const char *tail = NULL;
     LynVal *rows = NULL;
     if (sqlite3_prepare_v2(h, sql, -1, &stmt, &tail) != SQLITE_OK) { snprintf(why, cap, "%s", sqlite3_errmsg(h)); goto out; }
-    while (tail && *tail && (isspace((unsigned char)*tail) || *tail == ';')) tail++;
+    while (tail && (tail = skip_blank(tail)) && *tail == ';') tail++; /* (a comment after the ; is no statement) */
     if (tail && *tail) { *refused = true; snprintf(why, cap, "it is more than one statement"); goto out; }
     if (!stmt) { *refused = true; snprintf(why, cap, "it is empty"); goto out; }
     if (!sqlite3_stmt_readonly(stmt)) { *refused = true; snprintf(why, cap, "it isn't read-only"); goto out; }
     rows = lyn_arr();
     int ncols = sqlite3_column_count(stmt), step;
+    time_t until = time(NULL) + 10; /* the app waits for it: a query without an end doesn't stop it for good */
+    sqlite3_progress_handler(h, 100000, too_late, &until);
+    sqlite3_exec(h, "PRAGMA query_only = ON", NULL, NULL, NULL); /* whatever it is, it changes nothing */
     while ((step = sqlite3_step(stmt)) == SQLITE_ROW) {
+        if ((size_t)(*count)++ >= keep) continue;
         LynVal *row = lyn_obj();
         for (int c = 0; c < ncols; c++) {
             const char *name = sqlite3_column_name(stmt, c);
@@ -666,7 +798,14 @@ LynVal *lyn_db_query_readonly(LynDb *db, const char *sql, char *why, size_t cap,
         }
         lyn_arr_push(rows, row);
     }
-    if (step != SQLITE_DONE) { snprintf(why, cap, "%s", sqlite3_errmsg(h)); lyn_free(rows); rows = NULL; }
+    if (step != SQLITE_DONE) {
+        snprintf(why, cap, "%s", step == SQLITE_INTERRUPT ? "Stopped: it took more than 10 seconds" : sqlite3_errmsg(h));
+        lyn_free(rows);
+        rows = NULL;
+    }
+    sqlite3_progress_handler(h, 0, NULL, NULL);
+    sqlite3_reset(stmt);
+    sqlite3_exec(h, "PRAGMA query_only = OFF", NULL, NULL, NULL);
 out:
     if (stmt) sqlite3_finalize(stmt);
     pthread_mutex_unlock(&db->mu);

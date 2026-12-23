@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "lyn_compiler.h"
+#include "lyn_sandbox.h"
 #include "lyn_module.h"
 #include "lyn_cron.h"
 #include "lyn_crypto.h"
@@ -2854,6 +2855,9 @@ LynVal *lyn_component_outline(const LynCompileResult *res) {
 
 /* ================= cobc ================= */
 
+static const char *g_reads_only;
+void lyn_cobc_reads_only(const char *dir) { g_reads_only = dir; }
+
 /* Runs cobc without a shell in between; everything it says goes to out */
 bool lyn_run_cobc(char *const argv[], LynBuf *out) {
     int fd[2];
@@ -2866,6 +2870,11 @@ bool lyn_run_cobc(char *const argv[], LynBuf *out) {
         dup2(fd[1], 2);
         close(fd[0]);
         close(fd[1]);
+        char why[300] = "";
+        if (g_reads_only && !lyn_sandbox_compiler(g_reads_only, argv[0], why, sizeof(why))) {
+            fprintf(stderr, "%s isn't started, because nothing confines it: %s\n", argv[0], why);
+            _exit(127);
+        }
         execvp(argv[0], argv);
         fprintf(stderr, "%s can't be started. Install GnuCOBOL 3.1.2 or later\n", argv[0]);
         _exit(127);

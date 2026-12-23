@@ -1,14 +1,21 @@
+/* What differs between Lyn ports, and what Studio and the Admin Console share. The pages are runtime/ui/. */
 #define _POSIX_C_SOURCE 200809L
 #include "lyn_devtools.h"
 #include "lyn_cobol_abi.h"
+#include "lyn_lang.h"
 #include "lyn_runtime_files.h"
 
 #include <arpa/inet.h>
 #include <ctype.h>
+#include <errno.h>
 #include <libcob.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
 
 /* =========================================================================
  * What differs in this port: docs/studio-api.md, "overview" and "schema"
@@ -54,7 +61,8 @@ LynVal *lyn_port_studio_features(void) {
         "db.tables", "db.sql", "db.migrations", "db.queue",
         "ui.catalog", "ui.remote", "ui.crud", "ui.export", "ui.install",
         "profiler",
-        "diagnostics", NULL};
+        "activity.live", "activity.schedules", "activity.mail",
+        "diagnostics", "diagnostics.files", NULL};
     return str_list(F);
 }
 
@@ -82,6 +90,15 @@ LynVal *lyn_port_studio_text(void) {
                        "and handle it in a program with <code>*&gt; @Job(\"job_name\")</code>."},
         {"queueProgressEmpty", "No tracked progress yet. Call <code>CALL \"LYN-JOB-PROGRESS\" USING WS-PERCENT \"Writing\"</code> "
                                "inside a <code>*&gt; @Job</code> program."},
+        {"liveEmpty", "No channels. Pages may follow one after <code>CALL \"LYN-LIVE-ALLOW\" USING \"orders\" \"auth\"</code> in a "
+                      "program with <code>*&gt; @Init</code>."},
+        {"liveEventsEmpty", "No events yet. The app sends one with <code>CALL \"LYN-LIVE-EMIT\" USING \"orders\" WS-VALUES</code>."},
+        {"schedulesEmpty", "No scheduled tasks. Write <code>*&gt; @Scheduled(\"0 3 * * *\")</code> above a program in a <code>.lyncb</code> file."},
+        {"schedulesNote", "<code>lyncb serve</code> runs due tasks itself, unless <code>LYN_JOBS=off</code> is in .env. Run now runs a "
+                          "task in a process of its own, and is skipped while the task runs in this server. Another server of the same app "
+                          "doesn't know of that."},
+        {"mailEmpty", "No mail yet. Mail sent with <code>CALL \"LYN-MAIL-SEND\" USING \"ann@example.com\" \"Hello\" \"Welcome\" WS-SENT</code> "
+                      "shows here, also when <code>lyncb queue:work</code> sends it."},
         {"crudAuthLabel", "Protect with <code>*&gt; @Auth</code>"},
         {"bundlePlaceholder", "{\"schema\":\"lyn-ui/v1\",\"name\":\"MyCard\",\"source\":\"*> @Namespace(\\\"App.Components\\\") ...\"}"},
         {NULL, NULL}};
@@ -235,8 +252,103 @@ char *lyn_ui_page(const char *file, const char *const *keys, const char *const *
     return b.data ? lynbuf_steal(&b) : lyn_strdup("");
 }
 
-char *lyn_script_json(const LynVal *v) {
+bool lyn_env_key_is_secret(const char *k) {
+    char low[128];
+    size_t i = 0;
+    for (; k[i] && i + 1 < sizeof(low); i++) low[i] = (char)tolower((unsigned char)k[i]);
+    low[i] = '\0';
+    return strstr(low, "secret") || strstr(low, "pass") || strstr(low, "token") || strstr(low, "key") ||
+           strstr(low, "private") || strstr(low, "credential") || strstr(low, "auth") || strstr(low, "dsn");
+}
+
+bool lyn_own_path(char *out, size_t cap) {
+#if defined(__APPLE__)
+    uint32_t room = (uint32_t)cap;
+    return _NSGetExecutablePath(out, &room) == 0;
+#else
+    return snprintf(out, cap, "/proc/self/exe") < (int)cap && access(out, X_OK) == 0;
+#endif
+}
+
+/* The length of the UTF-8 character at s, or 0 when these bytes are none */
+size_t lyn_utf8_at(const unsigned char *s, size_t left) {
+    if (s[0] < 0x80) return 1;
+    size_t n = s[0] >= 0xF0 && s[0] <= 0xF4 ? 4 : s[0] >= 0xE0 && s[0] < 0xF0 ? 3 : s[0] >= 0xC2 && s[0] < 0xE0 ? 2 : 0;
+    if (!n || n > left) return 0;
+    for (size_t i = 1; i < n; i++) if ((s[i] & 0xC0) != 0x80) return 0;
+    if ((s[0] == 0xE0 && s[1] < 0xA0) || (s[0] == 0xED && s[1] > 0x9F) || (s[0] == 0xF0 && s[1] < 0x90) || (s[0] == 0xF4 && s[1] > 0x8F)) return 0;
+    return n;
+}
+
+/* v as JSON that is UTF-8 whatever its texts hold: what isn't becomes U+FFFD */
+static char *clean_json(const LynVal *v) {
     char *js = lyn_json_stringify(v);
+    size_t len = strlen(js), i = 0;
+    while (i < len) { size_t n = lyn_utf8_at((const unsigned char *)js + i, len - i); if (!n) break; i += n; }
+    if (i == len) return js;
+    LynBuf b;
+    lynbuf_init_cap(&b, len + 64);
+    lynbuf_append(&b, js, i);
+    while (i < len) {
+        size_t n = lyn_utf8_at((const unsigned char *)js + i, len - i);
+        if (n) lynbuf_append(&b, js + i, n); else lynbuf_puts(&b, "\xEF\xBF\xBD");
+        i += n ? n : 1;
+    }
+    free(js);
+    return lynbuf_steal(&b);
+}
+
+/* JavaScript has whole numbers up to 2^53 - 1: a larger one, such as an id, goes as text, which nothing rounds */
+static void large_ints_as_text(LynVal *v) {
+    if (!v) return;
+    if (v->type == LYN_ARR) for (size_t i = 0; i < v->u.a.len; i++) large_ints_as_text(v->u.a.items[i]);
+    else if (v->type == LYN_OBJ) for (size_t i = 0; i < v->u.o.len; i++) large_ints_as_text(v->u.o.entries[i].val);
+    else if (v->type == LYN_INT && (v->u.i > 9007199254740991 || v->u.i < -9007199254740991)) {
+        char t[24];
+        snprintf(t, sizeof(t), "%lld", (long long)v->u.i);
+        v->type = LYN_STR; /* (a number holds nothing that has to be freed) */
+        v->u.s.ptr = lyn_strdup(t);
+        v->u.s.len = strlen(t);
+    }
+}
+
+void lyn_dev_reply(LynHttpResponse *resp, int status, LynVal *v) {
+    large_ints_as_text(v);
+    char *js = clean_json(v);
+    lyn_http_resp_set_body(resp, status, "application/json; charset=utf-8", js, strlen(js));
+    free(js);
+    lyn_free(v);
+}
+
+static LynVal *shown_cell(const char *column, const LynVal *v) {
+    if (v->type == LYN_NULL) return NULL;
+    if (lyn_db_is_secret_column(column)) return lyn_str("[hidden]");
+    if (v->type != LYN_STR) return NULL;
+    const unsigned char *s = (const unsigned char *)v->u.s.ptr;
+    size_t len = v->u.s.len, i = 0;
+    while (i < len) { size_t n = lyn_utf8_at(s + i, len - i); if (!n) break; i += n; }
+    if (i == len) return NULL;
+    char digits[24], out[160];
+    int nd = snprintf(digits, sizeof(digits), "%zu", len), w = snprintf(out, sizeof(out), "binary, ");
+    for (int k = 0; k < nd; k++) { if (k && (nd - k) % 3 == 0) out[w++] = ','; out[w++] = digits[k]; }
+    w += snprintf(out + w, sizeof(out) - (size_t)w, " bytes: 0x");
+    for (size_t k = 0; k < len && k < 32; k++) w += snprintf(out + w, sizeof(out) - (size_t)w, "%02x", s[k]);
+    if (len > 32) snprintf(out + w, sizeof(out) - (size_t)w, "...");
+    return lyn_str(out);
+}
+
+void lyn_dev_cells(LynVal *rows) {
+    for (size_t i = 0; rows && rows->type == LYN_ARR && i < rows->u.a.len; i++) {
+        LynVal *row = rows->u.a.items[i];
+        for (size_t c = 0; row->type == LYN_OBJ && c < row->u.o.len; c++) {
+            LynVal *other = shown_cell(row->u.o.entries[c].key, row->u.o.entries[c].val);
+            if (other) lyn_obj_set(row, row->u.o.entries[c].key, other);
+        }
+    }
+}
+
+char *lyn_script_json(const LynVal *v) {
+    char *js = clean_json(v);
     LynBuf b;
     lynbuf_init(&b);
     bool in_str = false;
@@ -330,6 +442,59 @@ bool lyn_origin_mismatch(const LynVal *req) {
 }
 
 /* =========================================================================
+ * What a call sends
+ * ========================================================================= */
+
+bool lyn_body_is_object(LynVal *req) {
+    const LynVal *raw = lyn_obj_get(req, "raw_body");
+    if (!raw || raw->type != LYN_STR) return true; /* (made by a test, not read from a connection) */
+    size_t at = 0;
+    while (at < raw->u.s.len && isspace((unsigned char)raw->u.s.ptr[at])) at++;
+    LynVal *b = at == raw->u.s.len ? lyn_obj() : lyn_json_parse_ex(raw->u.s.ptr, raw->u.s.len, LYN_JSON_MAX_SIZE, LYN_JSON_MAX_DEPTH, NULL, 0);
+    bool ok = b && b->type == LYN_OBJ;
+    if (ok) lyn_obj_set(req, "body", b); else lyn_free(b);
+    return ok;
+}
+
+const LynVal *lyn_body(const LynVal *req) {
+    static LynVal EMPTY = {.type = LYN_OBJ};
+    const LynVal *b = lyn_obj_get(req, "body");
+    return b && b->type == LYN_OBJ ? b : &EMPTY;
+}
+
+char *lyn_body_text(const LynVal *body, const char *key, char *err, size_t cap) {
+    const LynVal *v = lyn_obj_get(body, key);
+    if (!v || v->type == LYN_NULL) return lyn_strdup("");
+    if (v->type == LYN_STR && strlen(v->u.s.ptr) == v->u.s.len) return lyn_trim_alloc(v->u.s.ptr);
+    if (v->type == LYN_INT || v->type == LYN_DOUBLE) return lyn_to_cstr_alloc(v);
+    if (!*err) snprintf(err, cap, v->type == LYN_STR ? "\"%s\" can't hold a NUL character" : "\"%s\" has to be text", key);
+    return lyn_strdup("");
+}
+
+bool lyn_body_flag(const LynVal *body, const char *key, char *err, size_t cap) {
+    const LynVal *v = lyn_obj_get(body, key);
+    if (!v || v->type == LYN_NULL) return false;
+    if (v->type == LYN_BOOL) return v->u.b;
+    if (v->type == LYN_INT && (v->u.i == 0 || v->u.i == 1)) return v->u.i == 1;
+    if (!*err) snprintf(err, cap, "\"%s\" has to be true or false", key);
+    return false;
+}
+
+int64_t lyn_body_int(const LynVal *body, const char *key, int64_t fallback, int64_t min, char *err, size_t cap) {
+    const LynVal *v = lyn_obj_get(body, key);
+    if (!v || v->type == LYN_NULL || (v->type == LYN_STR && !v->u.s.len)) return fallback;
+    if (v->type == LYN_INT && v->u.i >= min) return v->u.i;
+    if (v->type == LYN_STR && strlen(v->u.s.ptr) == v->u.s.len && (isdigit((unsigned char)*v->u.s.ptr) || *v->u.s.ptr == '-')) {
+        char *end = NULL;
+        errno = 0;
+        long long n = strtoll(v->u.s.ptr, &end, 10);
+        if (!errno && !*end && n >= min) return (int64_t)n;
+    }
+    if (!*err) snprintf(err, cap, "\"%s\" has to be a whole number, %lld or more", key, (long long)min);
+    return fallback;
+}
+
+/* =========================================================================
  * The app's accounts
  * ========================================================================= */
 
@@ -364,14 +529,19 @@ LynVal *lyn_accounts_list(const LynApp *app, int limit) {
     snprintf(sql, sizeof(sql), "SELECT * FROM \"%s\" ORDER BY \"%s\" ASC LIMIT %d", tbl, idc, limit > 0 ? limit : 50);
     LynVal *rows = lyn_db_query(app->db, sql, NULL);
     lyn_db_drop_secrets(rows);
+    LynVal *out = lyn_arr();
     for (size_t i = 0; i < lyn_arr_len(rows); i++) {
         LynVal *r = lyn_arr_get(rows, i);
-        if (strcmp(idc, "id") != 0 && !lyn_obj_has(r, "id")) lyn_obj_set(r, "id", lyn_clone(lyn_obj_get(r, idc)));
+        const LynVal *id = lyn_obj_get(r, idc);
+        if (!id || id->type == LYN_NULL) continue; /* nobody could be signed in with it */
+        if (strcmp(idc, "id") != 0) lyn_obj_set(r, "id", lyn_clone(id)); /* also when there is a column "id", which isn't theirs */
         if (!lyn_obj_has(r, "name")) {
             if (lyn_obj_has(r, "full_name")) lyn_obj_set(r, "name", lyn_clone(lyn_obj_get(r, "full_name")));
             else if (lyn_obj_has(r, "username")) lyn_obj_set(r, "name", lyn_clone(lyn_obj_get(r, "username")));
             else if (lyn_obj_has(r, "email")) lyn_obj_set(r, "name", lyn_clone(lyn_obj_get(r, "email")));
         }
+        lyn_arr_push(out, lyn_clone(r));
     }
-    return rows;
+    lyn_free(rows);
+    return out;
 }

@@ -8,6 +8,11 @@
 extern "C" {
 #endif
 
+/* No more lines about old names in this process (a worker that starts again) */
+void    lyn_paths_quiet(void);
+
+/* What happens when an app is compiled and before any of its code runs; false (with why): it isn't loaded */
+extern bool (*lyn_app_before_load)(const char *root_dir, char *why, size_t cap);
 /* Compiles the app in root_dir, opens its database and runs its @Init programs. NULL when something is wrong;
  * *errors_out (free it) says what: array of { code, file, line, message }. */
 LynApp *lyn_app_load(const char *root_dir, LynVal **errors_out);
@@ -20,10 +25,12 @@ void    lyn_source_files(const char *dir, LynVal *out_paths); /* every .lyncb fi
  * { components: [{ id, name, file, line, kind, route, layouts, props, renders, contexts }],
  *   contexts: [{ id, key, kind, default, readers, writers }], problems: [{ file, line, message }] } */
 LynVal *lyn_project_graph(const char *root_dir);
-/* `lyncb check` without cobc, for Studio's Diagnostics: {files, problems: [{message, file, line, column}]} */
+/* `lyncb check` without cobc, for Studio's Diagnostics: {files, problems: [{message, file, line, column}],
+ * checked: [{file, errors, warnings}]} */
 LynVal *lyn_project_check(const char *root_dir);
 /* Every .lyncb file of the project (absolute paths, sorted) */
 LynVal *lyn_project_files(const char *root_dir);
+bool    lyn_delete_tree(const char *path);            /* a file, or a folder with what is in it; links aren't followed */
 bool    lyn_app_scaffold_new(const char *target_dir, char *err, size_t cap);
 
 /* Main CLI bridge invoked directly by GnuCOBOL cobol/lyn-cli.cob */

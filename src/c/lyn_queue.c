@@ -459,8 +459,8 @@ void lyn_schedule_add(LynSchedule *s, const char *name, const char *cron_expr) {
 }
 
 /* The name of a task that is due in this minute and hasn't run in it yet; it counts as running until
- * lyn_schedule_unlock. Free it. */
-char *lyn_schedule_due(LynSchedule *s, int64_t now) {
+ * lyn_schedule_release(s, *index). Free it. */
+char *lyn_schedule_due(LynSchedule *s, int64_t now, size_t *index) {
     time_t tt = (time_t)now;
     struct tm t;
     localtime_r(&tt, &t);
@@ -472,27 +472,23 @@ char *lyn_schedule_due(LynSchedule *s, int64_t now) {
         k->running = true;
         k->last_run_ts = now;
         name = lyn_strdup(k->name);
+        *index = i;
     }
     pthread_mutex_unlock(&s->mu);
     return name;
 }
 
-bool lyn_schedule_try_lock(LynSchedule *s, const char *name) {
-    bool got = false;
+bool lyn_schedule_take(LynSchedule *s, size_t index) {
     pthread_mutex_lock(&s->mu);
-    for (size_t i = 0; i < s->count; i++) {
-        if (strcmp(s->tasks[i].name, name) != 0 || s->tasks[i].running) continue;
-        s->tasks[i].running = got = true;
-        s->tasks[i].last_run_ts = now_s();
-        break;
-    }
+    bool got = index < s->count && !s->tasks[index].running;
+    if (got) s->tasks[index].running = true;
     pthread_mutex_unlock(&s->mu);
     return got;
 }
 
-void lyn_schedule_unlock(LynSchedule *s, const char *name) {
+void lyn_schedule_release(LynSchedule *s, size_t index) {
     pthread_mutex_lock(&s->mu);
-    for (size_t i = 0; i < s->count; i++) if (strcmp(s->tasks[i].name, name) == 0) s->tasks[i].running = false;
+    if (index < s->count) s->tasks[index].running = false;
     pthread_mutex_unlock(&s->mu);
 }
 

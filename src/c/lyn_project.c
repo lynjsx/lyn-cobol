@@ -10,6 +10,7 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -58,10 +59,14 @@ static void project_path(const char *root, const char *v, char *out, size_t cap)
     while (n > 1 && out[n - 1] == '/') out[--n] = '\0';
 }
 
+static bool g_quiet;
+void lyn_paths_quiet(void) { g_quiet = true; }
+
 /* Once per process for each project and message */
 static void notice_once(const char *root, const char *msg) {
     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     static LynVal *seen = NULL;
+    if (g_quiet) return;
     char key[4400];
     snprintf(key, sizeof(key), "%s|%s", root, msg);
     pthread_mutex_lock(&mu);
@@ -483,6 +488,8 @@ static void register_components(LynApp *app, const LynVal *ast, const char *file
     add_route(app, errors, path, page, file);
 }
 
+bool (*lyn_app_before_load)(const char *root_dir, char *why, size_t cap);
+
 /* Reads and compiles every .lyncb file of the app and registers what is in them */
 static bool compile_app(LynApp *app, LynVal *errors) {
     const char *dir = app->root_dir;
@@ -565,6 +572,11 @@ static bool compile_app(LynApp *app, LynVal *errors) {
         memcpy(app->code_version, hash, 16);
         lynbuf_free(&all);
         if (ok) ok = build_library(app, (const char *const *)cob, n, hash, lib, sizeof(lib), errors);
+        char not_now[300] = "";
+        if (ok && lyn_app_before_load && !lyn_app_before_load(app->root_dir, not_now, sizeof(not_now))) {
+            add_error(errors, "LOAD", NULL, 0, not_now);
+            ok = false;
+        }
         if (ok) {
             /* global: cobc's code finds a FUNCTION-ID of the app among the global names */
             app->cobol_dl = dlopen(lib, RTLD_NOW | RTLD_GLOBAL);
@@ -644,6 +656,12 @@ static LynVal *project_files(const char *root_dir) {
 
 LynVal *lyn_project_files(const char *root_dir) { return project_files(root_dir); }
 
+static int most_errors_first(const void *a, const void *b) {
+    const LynVal *x = *(LynVal *const *)a, *y = *(LynVal *const *)b;
+    int64_t n = lyn_obj_get_int(y, "errors", 0) - lyn_obj_get_int(x, "errors", 0);
+    return n ? (n > 0 ? 1 : -1) : strcmp(lyn_obj_get_str(x, "file", ""), lyn_obj_get_str(y, "file", ""));
+}
+
 LynVal *lyn_project_check(const char *root_dir) {
     LynVal *files = project_files(root_dir), *problems = lyn_arr();
     char jp[PATH_MAX];
@@ -678,10 +696,25 @@ LynVal *lyn_project_check(const char *root_dir) {
         if (res[i]) lyn_compile_free(res[i]);
     }
     free(res);
-    free(paths);
-    LynVal *out = lyn_obj();
+    LynVal *out = lyn_obj(), *checked = lyn_arr();
+    for (size_t i = 0; i < n + lyn_arr_len(problems); i++) { /* and the others that a problem names (lyn.json, a copybook) */
+        const char *file = i < n ? shown_path(root_dir, paths[i]) : lyn_obj_get_str(lyn_arr_get(problems, i - n), "file", "");
+        int64_t errs = 0;
+        bool seen = !*file;
+        for (size_t k = 0; k < lyn_arr_len(checked); k++) seen = seen || strcmp(lyn_obj_get_str(lyn_arr_get(checked, k), "file", ""), file) == 0;
+        if (seen) continue;
+        for (size_t k = 0; k < lyn_arr_len(problems); k++) errs += strcmp(lyn_obj_get_str(lyn_arr_get(problems, k), "file", ""), file) == 0;
+        LynVal *o = lyn_obj();
+        lyn_obj_set_str(o, "file", file);
+        lyn_obj_set_int(o, "errors", errs);
+        lyn_obj_set_int(o, "warnings", 0); /* it has none */
+        lyn_arr_push(checked, o);
+    }
+    if (lyn_arr_len(checked) > 1) qsort(checked->u.a.items, checked->u.a.len, sizeof(LynVal *), most_errors_first);
     lyn_obj_set_int(out, "files", (int64_t)n);
     lyn_obj_set(out, "problems", problems);
+    lyn_obj_set(out, "checked", checked);
+    free(paths);
     lyn_free(files);
     return out;
 }
@@ -889,14 +922,9 @@ static LynApp *load(const char *root_dir, bool check, LynVal **errors_out) {
     LynApp *app = (LynApp *)calloc(1, sizeof(LynApp));
     app->root_dir = lyn_strdup(dir);
     pthread_mutex_init(&app->mu, NULL);
-    lyn_env_init(&app->env, dir);
     bool ok = true;
 
     char key_err[256] = "", path[PATH_MAX];
-    if (!check && !lyn_env_validate_app_key(&app->env, key_err, sizeof(key_err))) {
-        add_error(errors, "H-05", NULL, 0, key_err);
-        ok = false;
-    }
     snprintf(path, sizeof(path), "%s/lyn.json", dir);
     char *raw = lyn_read_file_alloc(path, NULL);
     if (raw) {
@@ -926,6 +954,11 @@ static LynApp *load(const char *root_dir, bool check, LynVal **errors_out) {
 
     app->paths = malloc(sizeof(LynPaths));
     lyn_paths_resolve(dir, app->config, app->paths, !check);
+    lyn_env_init_in(&app->env, dir, app->paths->cache);
+    if (!check && !lyn_env_validate_app_key(&app->env, key_err, sizeof(key_err))) {
+        add_error(errors, "H-05", NULL, 0, key_err);
+        ok = false;
+    }
     const char *db = check ? "" : app->paths->database;
     if (!*db) app->db = lyn_db_open(":memory:");
     else {
@@ -981,10 +1014,10 @@ LynApp *lyn_app_broken(const char *root_dir, const LynVal *errors) {
     LynApp *app = (LynApp *)calloc(1, sizeof(LynApp));
     app->root_dir = lyn_strdup(root_dir);
     pthread_mutex_init(&app->mu, NULL);
-    lyn_env_init(&app->env, root_dir);
     app->config = lyn_obj();
     app->paths = malloc(sizeof(LynPaths));
     lyn_paths_resolve(root_dir, NULL, app->paths, false);
+    lyn_env_init_in(&app->env, root_dir, app->paths->cache);
     LynBuf b;
     lynbuf_init(&b);
     lynbuf_puts(&b, "<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\" /><title>This app doesn't compile</title>"
@@ -1078,6 +1111,25 @@ void lyn_app_free(LynApp *app) {
     pthread_mutex_destroy(&app->mu);
     free(app);
 }
+
+static bool delete_tree(const char *path, int depth) {
+    struct stat st;
+    if (lstat(path, &st) != 0) return errno == ENOENT;
+    if (!S_ISDIR(st.st_mode)) return unlink(path) == 0;
+    DIR *dp = depth < 20 ? opendir(path) : NULL;
+    if (!dp) return false;
+    bool ok = true;
+    struct dirent *de;
+    while ((de = readdir(dp))) {
+        char p[PATH_MAX];
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        ok = snprintf(p, sizeof(p), "%s/%s", path, de->d_name) < (int)sizeof(p) && delete_tree(p, depth + 1) && ok;
+    }
+    closedir(dp);
+    return rmdir(path) == 0 && ok;
+}
+
+bool lyn_delete_tree(const char *path) { return delete_tree(path, 0); }
 
 bool lyn_app_build(const char *root_dir, LynVal **errors_out) {
     LynApp *app = load(root_dir, true, errors_out);

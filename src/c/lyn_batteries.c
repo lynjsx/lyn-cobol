@@ -2,6 +2,7 @@
 #define _DEFAULT_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #include "lyn_batteries.h"
+#include "lyn_lang.h"
 #include "lyn_runtime_files.h"
 #include "lyn_crypto.h"
 #include "lyn_cobol_abi.h"
@@ -19,6 +20,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 /* ---------------- CSV ---------------- */
@@ -193,7 +195,7 @@ static void forget_old(LynRateLimiter *rl, int64_t now) {
     for (size_t i = 0; i < n; i++) {
         LynKV *kv = &rl->buckets->u.o.entries[i];
         int64_t last = lyn_to_int(lyn_arr_get(kv->val, lyn_arr_len(kv->val) - 1));
-        if (now - last > 3600 || (n >= 100000 && i < n / 2)) continue;
+        if (now - last > (strncmp(kv->key, "keep|", 5) == 0 ? 30 * 86400 : 3600) || (n >= 100000 && i < n / 2)) continue;
         lyn_obj_set(keep, kv->key, kv->val);
         kv->val = NULL;
     }
@@ -232,6 +234,17 @@ bool lyn_rl_allow(LynRateLimiter *rl, const char *key, int max_hits, int window_
     return allowed;
 }
 
+int lyn_rl_hits(LynRateLimiter *rl, const char *key, int window_sec) {
+    if (!rl || !key) return 0;
+    pthread_mutex_lock(&rl->mu);
+    int64_t cutoff = (int64_t)time(NULL) - window_sec;
+    const LynVal *b = lyn_obj_get(rl->buckets, key);
+    int n = 0;
+    for (size_t i = 0; i < lyn_arr_len(b); i++) n += lyn_to_int(lyn_arr_get(b, i)) > cutoff;
+    pthread_mutex_unlock(&rl->mu);
+    return n;
+}
+
 void lyn_rl_clear(LynRateLimiter *rl, const char *key) {
     if (!rl || !key) return;
     pthread_mutex_lock(&rl->mu);
@@ -257,7 +270,8 @@ static bool ip_in_csv(const char *ip, const char *csv) {
 }
 
 char *lyn_resolve_client_ip(const char *remote_addr, const char *xff_hdr, const char *trusted_proxies_csv) {
-    const char *rem = (remote_addr && *remote_addr) ? remote_addr : "127.0.0.1";
+    const char *rem = remote_addr ? remote_addr : "";
+    if (!*rem) return lyn_strdup(""); /* nobody knows who it is: not this computer, and no proxy that somebody trusts */
     /* H-07: Only honor X-Forwarded-For when direct peer is an explicitly trusted proxy */
     if (!xff_hdr || !*xff_hdr || !ip_in_csv(rem, trusted_proxies_csv)) {
         return lyn_strdup(rem);
@@ -369,37 +383,112 @@ static bool read_line(int fd, char *line, size_t cap) {
     return false;
 }
 
-/* One command to Redis. Gives the text of the answer ("OK", a number, a value), or NULL */
-static char *redis(const LynCache *c, const char *const *args, int n) {
+#define REDIS_PREFIX "lyn:cache:" /* others keep things in the same Redis: Lyn lists and deletes only its own */
+
+static bool read_n(int fd, char *out, size_t n) {
+    for (size_t got = 0; got < n;) {
+        ssize_t r = recv(fd, out + got, n - got, 0);
+        if (r <= 0) return false;
+        got += (size_t)r;
+    }
+    return true;
+}
+
+/* One answer of Redis: a string, null, or a list of them (a number comes as text, too). NULL when it isn't whole. */
+static LynVal *redis_answer(int fd, int depth) {
+    char line[512], crlf[2];
+    if (depth > 4 || !read_line(fd, line, sizeof(line))) return NULL;
+    line[strcspn(line, "\r\n")] = '\0';
+    long len = strtol(line + 1, NULL, 10);
+    if (*line == '+' || *line == ':') return lyn_str(line + 1);
+    if (*line == '-') { fprintf(stderr, "[lyn] Redis: %s\n", line + 1); return lyn_null(); }
+    if (*line == '$') {
+        if (len < 0) return lyn_null();
+        if (len > 16 * 1024 * 1024) return NULL;
+        char *t = (char *)malloc((size_t)len + 1);
+        LynVal *v = read_n(fd, t, (size_t)len) && read_n(fd, crlf, 2) ? lyn_strn(t, (size_t)len) : NULL;
+        free(t);
+        return v;
+    }
+    if (*line != '*') return NULL;
+    LynVal *list = lyn_arr();
+    for (long i = 0; i < len; i++) {
+        LynVal *v = redis_answer(fd, depth + 1);
+        if (!v) { lyn_free(list); return NULL; }
+        lyn_arr_push(list, v);
+    }
+    return list;
+}
+
+/* Commands to Redis on one connection, each a list of strings; the answers, or NULL when Redis doesn't answer */
+static LynVal *redis_all(const LynCache *c, const LynVal *commands) {
     int fd = dial(c->path_or_host, c->port, 2);
     if (fd < 0) return NULL;
-    LynBuf b;
-    lynbuf_init(&b);
-    lynbuf_appendf(&b, "*%d\r\n", n);
-    for (int i = 0; i < n; i++) {
-        lynbuf_appendf(&b, "$%zu\r\n", strlen(args[i]));
-        lynbuf_puts(&b, args[i]);
-        lynbuf_puts(&b, "\r\n");
+    LynVal *out = lyn_arr();
+    for (size_t i = 0; out && i < lyn_arr_len(commands); i++) {
+        const LynVal *args = lyn_arr_get(commands, i);
+        LynBuf b;
+        lynbuf_init(&b);
+        lynbuf_appendf(&b, "*%zu\r\n", lyn_arr_len(args));
+        for (size_t k = 0; k < lyn_arr_len(args); k++) {
+            const char *a = lyn_as_str(lyn_arr_get(args, k), "");
+            lynbuf_appendf(&b, "$%zu\r\n", strlen(a));
+            lynbuf_puts(&b, a);
+            lynbuf_puts(&b, "\r\n");
+        }
+        LynVal *v = send_all(fd, b.data, b.len) ? redis_answer(fd, 0) : NULL;
+        lynbuf_free(&b);
+        if (v) lyn_arr_push(out, v);
+        else { lyn_free(out); out = NULL; }
     }
-    char line[512], *out = NULL;
-    if (send_all(fd, b.data, b.len) && read_line(fd, line, sizeof(line))) {
-        long len = strtol(line + 1, NULL, 10);
-        if (*line == '+' || *line == ':') { line[strcspn(line, "\r\n")] = '\0'; out = lyn_strdup(line + 1); }
-        else if (*line == '$' && len >= 0 && len <= 16 * 1024 * 1024) {
-            size_t got = 0;
-            out = malloc((size_t)len + 1);
-            while (got < (size_t)len) {
-                ssize_t r = recv(fd, out + got, (size_t)len - got, 0);
-                if (r <= 0) break;
-                got += (size_t)r;
-            }
-            out[got] = '\0';
-            if (got < (size_t)len) { free(out); out = NULL; }
-        } else if (*line == '-') fprintf(stderr, "[lyn] Redis: %s", line + 1);
-    }
-    lynbuf_free(&b);
     close(fd);
     return out;
+}
+
+static LynVal *redis_cmd(const char *const *args, int n) {
+    LynVal *c = lyn_arr();
+    for (int i = 0; i < n; i++) lyn_arr_push(c, lyn_str(args[i]));
+    return c;
+}
+
+/* One command. Gives the text of the answer ("OK", a number, a value), or NULL */
+static char *redis(const LynCache *c, const char *const *args, int n) {
+    LynVal *cmds = lyn_arr();
+    lyn_arr_push(cmds, redis_cmd(args, n));
+    LynVal *all = redis_all(c, cmds), *first = lyn_arr_len(all) ? lyn_arr_get(all, 0) : NULL;
+    char *out = first && first->type == LYN_STR ? lyn_strndup(first->u.s.ptr, first->u.s.len) : NULL;
+    lyn_free(all);
+    lyn_free(cmds);
+    return out;
+}
+
+/* The keys of this cache in Redis, without the prefix; NULL when Redis doesn't answer */
+static LynVal *redis_keys(const LynCache *c, size_t limit) {
+    LynVal *keys = lyn_arr();
+    char cursor[32] = "0";
+    do {
+        const char *scan[] = {"SCAN", cursor, "MATCH", REDIS_PREFIX "*", "COUNT", "500"};
+        LynVal *cmds = lyn_arr();
+        lyn_arr_push(cmds, redis_cmd(scan, 6));
+        LynVal *all = redis_all(c, cmds), *a = lyn_arr_len(all) ? lyn_arr_get(all, 0) : NULL;
+        lyn_free(cmds);
+        const LynVal *found = lyn_arr_get(a, 1);
+        if (!a || a->type != LYN_ARR || !found) { lyn_free(all); lyn_free(keys); return NULL; }
+        snprintf(cursor, sizeof(cursor), "%s", lyn_as_str(lyn_arr_get(a, 0), "0"));
+        for (size_t i = 0; i < lyn_arr_len(found) && lyn_arr_len(keys) < limit; i++) {
+            const char *k = lyn_as_str(lyn_arr_get(found, i), "");
+            if (strncmp(k, REDIS_PREFIX, sizeof(REDIS_PREFIX) - 1) == 0) lyn_arr_push(keys, lyn_str(k + sizeof(REDIS_PREFIX) - 1));
+        }
+        lyn_free(all);
+    } while (strcmp(cursor, "0") != 0 && lyn_arr_len(keys) < limit);
+    return keys;
+}
+
+static char *redis_key(const char *key) {
+    size_t n = strlen(key) + sizeof(REDIS_PREFIX);
+    char *k = (char *)malloc(n);
+    snprintf(k, n, REDIS_PREFIX "%s", key);
+    return k;
 }
 
 /* Values that are over go when there are many; what is still too much then goes from the front */
@@ -435,17 +524,19 @@ bool lyn_cache_set(LynCache *c, const char *key, const LynVal *val, int ttl_sec)
         lyn_obj_set(e, "v", lyn_clone(val));
         lyn_obj_set_int(e, "exp", exp);
         char *js = lyn_json_stringify(e);
-        char p[1024];
+        char p[PATH_MAX];
         cache_file_path(c, key, p, sizeof(p));
         ok = lyn_write_file_atomic(p, js, strlen(js), 0600);
         free(js); lyn_free(e);
     } else if (c->kind == LYN_CACHE_REDIS) {
         char *js = lyn_json_stringify(val), secs[16];
         snprintf(secs, sizeof(secs), "%d", ttl_sec);
-        const char *args[] = {"SET", key, js, "EX", secs};
+        char *k = redis_key(key);
+        const char *args[] = {"SET", k, js, "EX", secs};
         char *reply = redis(c, args, ttl_sec > 0 ? 5 : 3);
         ok = reply && strcmp(reply, "OK") == 0;
         free(reply);
+        free(k);
         free(js);
     }
     pthread_mutex_unlock(&c->mu);
@@ -465,7 +556,7 @@ LynVal *lyn_cache_get(LynCache *c, const char *key) {
             else res = lyn_clone(lyn_obj_get(e, "v"));
         }
     } else if (c->kind == LYN_CACHE_FILE) {
-        char p[1024];
+        char p[PATH_MAX];
         cache_file_path(c, key, p, sizeof(p));
         char *raw = lyn_read_file_alloc(p, NULL);
         if (raw) {
@@ -479,8 +570,10 @@ LynVal *lyn_cache_get(LynCache *c, const char *key) {
             }
         }
     } else if (c->kind == LYN_CACHE_REDIS) {
-        const char *args[] = {"GET", key};
+        char *k = redis_key(key);
+        const char *args[] = {"GET", k};
         char *reply = redis(c, args, 2);
+        free(k);
         if (reply) res = lyn_json_parse_ex(reply, strlen(reply), 16 * 1024 * 1024, 64, NULL, 0);
         free(reply);
     }
@@ -495,11 +588,13 @@ bool lyn_cache_del(LynCache *c, const char *key) {
     if (c->kind == LYN_CACHE_MEM) {
         ok = lyn_obj_del(c->mem, key);
     } else if (c->kind == LYN_CACHE_FILE) {
-        char p[1024]; cache_file_path(c, key, p, sizeof(p));
+        char p[PATH_MAX]; cache_file_path(c, key, p, sizeof(p));
         ok = (unlink(p) == 0);
     } else if (c->kind == LYN_CACHE_REDIS) {
-        const char *args[] = {"DEL", key};
+        char *k = redis_key(key);
+        const char *args[] = {"DEL", k};
         char *reply = redis(c, args, 2);
+        free(k);
         ok = reply && strcmp(reply, "1") == 0;
         free(reply);
     }
@@ -507,8 +602,11 @@ bool lyn_cache_del(LynCache *c, const char *key) {
     return ok;
 }
 
-void lyn_cache_flush(LynCache *c) {
-    if (!c) return;
+static bool cache_file_name(const char *n) { return strlen(n) == 70 && strcmp(n + 64, ".cache") == 0; }
+
+bool lyn_cache_flush(LynCache *c) {
+    if (!c) return false;
+    bool ok = true;
     pthread_mutex_lock(&c->mu);
     if (c->kind == LYN_CACHE_MEM) {
         lyn_free(c->mem);
@@ -516,27 +614,41 @@ void lyn_cache_flush(LynCache *c) {
     } else if (c->kind == LYN_CACHE_FILE) {
         DIR *d = opendir(c->path_or_host);
         for (struct dirent *e; d && (e = readdir(d)) != NULL;) {
-            size_t l = strlen(e->d_name);
-            if (l != 70 || strcmp(e->d_name + 64, ".cache") != 0) continue;
             char p[PATH_MAX];
-            snprintf(p, sizeof(p), "%s/%s", c->path_or_host, e->d_name);
-            unlink(p);
+            if (!cache_file_name(e->d_name) || snprintf(p, sizeof(p), "%s/%s", c->path_or_host, e->d_name) >= (int)sizeof(p)) continue;
+            ok = unlink(p) == 0 && ok;
         }
         if (d) closedir(d);
     } else if (c->kind == LYN_CACHE_REDIS) {
-        const char *args[] = {"FLUSHDB"};
-        free(redis(c, args, 1));
+        LynVal *keys = redis_keys(c, 1000000), *cmds = lyn_arr();
+        for (size_t i = 0; i < lyn_arr_len(keys); i++) {
+            char *k = redis_key(lyn_as_str(lyn_arr_get(keys, i), ""));
+            const char *args[] = {"DEL", k};
+            lyn_arr_push(cmds, redis_cmd(args, 2));
+            free(k);
+        }
+        LynVal *all = keys && lyn_arr_len(cmds) ? redis_all(c, cmds) : NULL;
+        ok = keys && (all || !lyn_arr_len(cmds));
+        lyn_free(all); lyn_free(cmds); lyn_free(keys);
     }
     pthread_mutex_unlock(&c->mu);
+    return ok;
 }
 
 const char *lyn_cache_store_name(const LynCache *c) {
     return !c ? "none" : c->kind == LYN_CACHE_FILE ? "file" : c->kind == LYN_CACHE_REDIS ? "redis" : "memory";
 }
 
-/* Names, sizes and ends of what is cached, never the values; NULL when the store can't list (Redis) */
+static void cache_entry(LynVal *out, const char *key, size_t bytes, int64_t exp) {
+    LynVal *o = lyn_obj();
+    lyn_obj_set_str(o, "key", key);
+    lyn_obj_set_int(o, "bytes", (int64_t)bytes);
+    lyn_obj_set(o, "expiresAt", exp > 0 ? lyn_int(exp) : lyn_null());
+    lyn_arr_push(out, o);
+}
+
 LynVal *lyn_cache_list(LynCache *c, size_t limit) {
-    if (!c || c->kind == LYN_CACHE_REDIS) return NULL;
+    if (!c) return NULL;
     LynVal *out = lyn_arr();
     int64_t now = (int64_t)time(NULL);
     pthread_mutex_lock(&c->mu);
@@ -546,20 +658,14 @@ LynVal *lyn_cache_list(LynCache *c, size_t limit) {
             int64_t exp = lyn_obj_get_int(kv->val, "exp", 0);
             if (exp > 0 && now >= exp) continue;
             char *js = lyn_json_stringify(lyn_obj_get(kv->val, "v"));
-            LynVal *o = lyn_obj();
-            lyn_obj_set_str(o, "key", kv->key);
-            lyn_obj_set_int(o, "bytes", js ? (int64_t)strlen(js) : 0);
-            lyn_obj_set(o, "expiresAt", exp > 0 ? lyn_int(exp) : lyn_null());
+            cache_entry(out, kv->key, js ? strlen(js) : 0, exp);
             free(js);
-            lyn_arr_push(out, o);
         }
-    } else {
+    } else if (c->kind == LYN_CACHE_FILE) {
         DIR *d = opendir(c->path_or_host);
-        for (struct dirent *e; d && (e = readdir(d)) != NULL && lyn_arr_len(out) < limit;) {
-            size_t l = strlen(e->d_name);
-            if (l != 70 || strcmp(e->d_name + 64, ".cache") != 0) continue;
+        for (struct dirent *e; d && lyn_arr_len(out) < limit && (e = readdir(d)) != NULL;) {
             char p[PATH_MAX];
-            snprintf(p, sizeof(p), "%s/%s", c->path_or_host, e->d_name);
+            if (!cache_file_name(e->d_name) || snprintf(p, sizeof(p), "%s/%s", c->path_or_host, e->d_name) >= (int)sizeof(p)) continue;
             size_t n = 0;
             char *raw = lyn_read_file_alloc(p, &n);
             LynVal *en = raw ? lyn_json_parse_ex(raw, n, 16 * 1024 * 1024, 64, NULL, 0) : NULL;
@@ -567,17 +673,28 @@ LynVal *lyn_cache_list(LynCache *c, size_t limit) {
             int64_t exp = lyn_obj_get_int(en, "exp", 0);
             if (en && !(exp > 0 && now >= exp)) {
                 char *js = lyn_json_stringify(lyn_obj_get(en, "v"));
-                LynVal *o = lyn_obj();
-                /* an entry written before names were kept shows its file name */
-                lyn_obj_set_str(o, "key", lyn_obj_get_str(en, "k", e->d_name));
-                lyn_obj_set_int(o, "bytes", js ? (int64_t)strlen(js) : 0);
-                lyn_obj_set(o, "expiresAt", exp > 0 ? lyn_int(exp) : lyn_null());
+                cache_entry(out, lyn_obj_get_str(en, "k", e->d_name), js ? strlen(js) : 0, exp); /* older files have no name in them */
                 free(js);
-                lyn_arr_push(out, o);
             }
             lyn_free(en);
         }
         if (d) closedir(d);
+    } else {
+        LynVal *keys = redis_keys(c, limit), *cmds = lyn_arr();
+        for (size_t i = 0; i < lyn_arr_len(keys); i++) {
+            char *k = redis_key(lyn_as_str(lyn_arr_get(keys, i), ""));
+            const char *len[] = {"STRLEN", k}, *ttl[] = {"TTL", k};
+            lyn_arr_push(cmds, redis_cmd(len, 2));
+            lyn_arr_push(cmds, redis_cmd(ttl, 2));
+            free(k);
+        }
+        LynVal *all = keys && lyn_arr_len(cmds) ? redis_all(c, cmds) : NULL;
+        if (!keys || (lyn_arr_len(cmds) && !all)) { lyn_free(out); out = NULL; }
+        for (size_t i = 0; all && i < lyn_arr_len(keys); i++) {
+            long long left = atoll(lyn_as_str(lyn_arr_get(all, 2 * i + 1), "-1"));
+            if (left != -2) cache_entry(out, lyn_as_str(lyn_arr_get(keys, i), ""), (size_t)atoll(lyn_as_str(lyn_arr_get(all, 2 * i), "0")), left >= 0 ? now + left : 0);
+        }
+        lyn_free(all); lyn_free(cmds); lyn_free(keys);
     }
     pthread_mutex_unlock(&c->mu);
     return out;
@@ -589,10 +706,21 @@ LynVal *lyn_cache_list(LynCache *c, size_t limit) {
 
 void lyn_disk_init(LynDisk *d, const char *root_dir, const char *secret) {
     memset(d, 0, sizeof(*d));
-    lyn_mkdir_p(root_dir);
-    char rp[PATH_MAX];
-    if (realpath(root_dir, rp)) d->root_dir = lyn_strdup(rp);
-    else d->root_dir = lyn_strdup(root_dir);
+    /* The folder is made with the first file. Until then its real path is that of the folders above it that are there. */
+    char rp[PATH_MAX], up[PATH_MAX], full[PATH_MAX * 2];
+    snprintf(up, sizeof(up), "%s", root_dir);
+    snprintf(full, sizeof(full), "%s", root_dir);
+    for (char *cut = up; cut;) {
+        if (realpath(up, rp)) {
+            const char *rest = root_dir + strlen(up);
+            snprintf(full, sizeof(full), "%s%s", strcmp(rp, "/") == 0 && *rest == '/' ? "" : rp, rest);
+            break;
+        }
+        cut = strrchr(up, '/');
+        if (cut) *cut = '\0';
+        if (!up[0]) break;
+    }
+    d->root_dir = lyn_strdup(full);
     d->signing_secret = secret && *secret ? lyn_strdup(secret) : lyn_random_hex(32); /* none: links end with this process */
 }
 
@@ -914,11 +1042,7 @@ static bool smtp_cmd(int fd, char want, const char *fmt, const char *arg) {
 static bool address_is_near(int fd);
 
 /* Hands the message to a relay. Without TLS, so only to one on this computer or this network */
-static bool smtp_send(const LynMailer *m, const char *from, const char *to, const char *raw) {
-    char f[320], t[320];
-    mail_address(from, f, sizeof(f));
-    mail_address(to, t, sizeof(t));
-    if (!*f || !*t) { fprintf(stderr, "[lyn] mail: \"%s\" or \"%s\" is no address\n", from, to); return false; }
+static bool smtp_send(const LynMailer *m, const char *f, const char *t, const char *raw) {
     int fd = dial(m->smtp_host, m->smtp_port, 5);
     if (fd < 0) { fprintf(stderr, "[lyn] mail: no connection to %s:%d\n", m->smtp_host, m->smtp_port); return false; }
     bool ok = address_is_near(fd);
@@ -937,7 +1061,15 @@ bool lyn_mailer_send(LynMailer *m, const char *from, const char *to,
     char *raw = lyn_smtp_format_message(from, to, subject, body, is_html, err, sizeof(err));
     if (!raw) { fprintf(stderr, "[lyn] mail: %s\n", err); return false; }
     bool ok = false;
-    if (m->driver == LYN_MAIL_SMTP) ok = smtp_send(m, from, to, raw);
+    char f[320], t[320];
+    mail_address(from, f, sizeof(f));
+    mail_address(to, t, sizeof(t));
+    if (m->driver == LYN_MAIL_SMTP && (!*f || !*t)) { /* nothing is handed over */
+        fprintf(stderr, "[lyn] mail: \"%s\" or \"%s\" is no address\n", from, to);
+        free(raw);
+        return false;
+    }
+    if (m->driver == LYN_MAIL_SMTP) ok = smtp_send(m, f, t, raw);
     else if (m->driver == LYN_MAIL_NONE) fprintf(stderr, "[lyn] mail not sent: set MAIL_DRIVER=smtp or log\n");
     else {
         pthread_mutex_lock(&m->mu);
@@ -964,6 +1096,12 @@ bool lyn_mailer_send(LynMailer *m, const char *from, const char *to,
             } else if (fd >= 0) close(fd);
         }
         pthread_mutex_unlock(&m->mu);
+    }
+    if (m->note && m->driver != LYN_MAIL_FAKE) {
+        LynMailNote n = {from, to, subject ? subject : "", body ? body : "", is_html, raw,
+                         m->driver == LYN_MAIL_SMTP ? "smtp" : m->driver == LYN_MAIL_LOG ? "log" : "none",
+                         !ok ? "failed" : m->driver == LYN_MAIL_LOG ? "logged" : "sent"};
+        m->note(m->note_ctx, &n);
     }
     free(raw);
     return ok;
@@ -1004,6 +1142,13 @@ void lyn_live_allow_channel(LynLive *l, const char *channel_or_prefix, const cha
     pthread_mutex_unlock(&l->mu);
 }
 
+static bool is_wildcard(const char *name) { size_t n = strlen(name); return n && name[n - 1] == '*'; }
+
+/* A rule as the app wrote it, and a channel */
+static bool rule_matches(const char *rule, const char *channel) {
+    return strcmp(rule, channel) == 0 || (is_wildcard(rule) && strncmp(channel, rule, strlen(rule) - 1) == 0);
+}
+
 /* "owner": of "job:<number>" the account that queued the job, of any other channel the id after the last ':' */
 static bool live_is_owner(LynLive *l, const char *channel, const char *user_id) {
     if (!user_id || !*user_id) return false;
@@ -1029,10 +1174,7 @@ bool lyn_live_authorize(LynLive *l, const char *channel, const char *user_id, co
     for (size_t i = 0; i < l->allowed_channels->u.o.len; i++) {
         const char *pat = l->allowed_channels->u.o.entries[i].key;
         const char *pol = lyn_as_str(l->allowed_channels->u.o.entries[i].val, "deny");
-        size_t plen = strlen(pat);
-        bool match = (strcmp(pat, channel) == 0) ||
-                     (plen > 0 && pat[plen - 1] == '*' && strncmp(channel, pat, plen - 1) == 0);
-        if (!match) continue;
+        if (!rule_matches(pat, channel)) continue;
         if (strcmp(pol, "public") == 0) { allowed = true; break; }
         if (strcmp(pol, "auth") == 0 && user_id && *user_id) { allowed = true; break; }
         if (strncmp(pol, "role:", 5) == 0 && user_role && strcmp(user_role, pol + 5) == 0) { allowed = true; break; }
@@ -1117,6 +1259,87 @@ char *lyn_live_etag(int64_t cursor) {
     char buf[64];
     snprintf(buf, sizeof(buf), "W/\"live-%lld\"", (long long)cursor);
     return lyn_strdup(buf);
+}
+
+void lyn_live_follow(LynLive *l, LynLiveStream *s) {
+    pthread_mutex_lock(&l->mu);
+    s->next = l->streams;
+    l->streams = s;
+    pthread_mutex_unlock(&l->mu);
+}
+
+void lyn_live_unfollow(LynLive *l, LynLiveStream *s) {
+    pthread_mutex_lock(&l->mu);
+    for (LynLiveStream **p = &l->streams; *p; p = &(*p)->next) if (*p == s) { *p = s->next; break; }
+    pthread_mutex_unlock(&l->mu);
+}
+
+bool lyn_live_has_rule(LynLive *l, const char *channel) {
+    bool has = false;
+    pthread_mutex_lock(&l->mu);
+    /* (a page names its channels with commas between them, so it can't follow one that has a comma) */
+    for (size_t i = 0; i < l->allowed_channels->u.o.len && !strchr(channel, ','); i++) has = has || rule_matches(l->allowed_channels->u.o.entries[i].key, channel);
+    pthread_mutex_unlock(&l->mu);
+    return has;
+}
+
+/* The streams that follow a channel this rule matches; each counts once */
+static int64_t subscribers_of(const LynLive *l, const char *rule) {
+    int64_t n = 0;
+    for (const LynLiveStream *s = l->streams; s; s = s->next) {
+        bool one = false;
+        for (const char *p = s->channels; *p && !one;) {
+            size_t len = strcspn(p, ",");
+            char *name = lyn_strndup(p, len);
+            one = rule_matches(rule, name);
+            free(name);
+            p += len + (p[len] ? 1 : 0);
+        }
+        n += one;
+    }
+    return n;
+}
+
+static void add_channel(const LynLive *l, LynVal *seen, LynVal *out, const char *name, size_t most) {
+    if (lyn_arr_len(out) >= most || !*name || lyn_obj_has(seen, name)) return;
+    LynVal *c = lyn_obj();
+    lyn_obj_set_bool(seen, name, true);
+    lyn_obj_set_str(c, "name", name);
+    lyn_obj_set_bool(c, "pattern", is_wildcard(name));
+    lyn_obj_set_int(c, "subscribers", subscribers_of(l, name));
+    lyn_arr_push(out, c);
+}
+
+LynVal *lyn_live_overview(LynLive *l, size_t max_channels, size_t max_events) {
+    LynVal *o = lyn_obj(), *channels = lyn_arr(), *events = lyn_arr(), *seen = lyn_obj();
+    pthread_mutex_lock(&l->mu);
+    for (size_t i = 0; i < l->allowed_channels->u.o.len; i++) add_channel(l, seen, channels, l->allowed_channels->u.o.entries[i].key, max_channels);
+    for (size_t i = l->events->u.a.len; i > 0; i--) {
+        const LynVal *ev = l->events->u.a.items[i - 1];
+        add_channel(l, seen, channels, lyn_obj_get_str(ev, "channel", ""), max_channels);
+        if (lyn_arr_len(events) >= max_events) continue;
+        LynVal *e = lyn_obj();
+        lyn_obj_set_int(e, "id", lyn_obj_get_int(ev, "cursor", 0));
+        lyn_obj_set_str(e, "channel", lyn_obj_get_str(ev, "channel", ""));
+        lyn_obj_set(e, "event", lyn_null());
+        lyn_obj_set(e, "payload", lyn_clone(lyn_obj_get(ev, "payload")));
+        lyn_obj_set_int(e, "createdAt", lyn_obj_get_int(ev, "ts", 0));
+        lyn_arr_push(events, e);
+    }
+    for (const LynLiveStream *s = l->streams; s; s = s->next) {
+        for (const char *p = s->channels; *p;) {
+            size_t len = strcspn(p, ",");
+            char *name = lyn_strndup(p, len);
+            add_channel(l, seen, channels, name, max_channels);
+            free(name);
+            p += len + (p[len] ? 1 : 0);
+        }
+    }
+    pthread_mutex_unlock(&l->mu);
+    lyn_free(seen);
+    lyn_obj_set(o, "channels", channels);
+    lyn_obj_set(o, "events", events);
+    return o;
 }
 
 /* =========================================================================
@@ -1317,7 +1540,7 @@ LynVal *lyn_uikit_catalog(void) {
 char *lyn_uikit_scaffold(const char *component_name) {
     char file[80];
     for (const char *p = component_name; p && *p; p++) if (!isalnum((unsigned char)*p)) return NULL;
-    if (!component_name || snprintf(file, sizeof(file), "kit/%s.lyncb", component_name) >= (int)sizeof(file)) return NULL;
+    if (!component_name || snprintf(file, sizeof(file), "kit/%s" LYN_EXT, component_name) >= (int)sizeof(file)) return NULL;
     const LynRuntimeFile *f = lyn_runtime_file(file);
     return f ? lyn_strndup((const char *)f->data, f->len) : NULL;
 }

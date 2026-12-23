@@ -31,12 +31,36 @@ char *lyn_ui_page(const char *file, const char *const *keys, const char *const *
 /* JSON that is safe inside <script>: < > & ' " as \u003C \u003E \u0026 \u0027 \u0022 */
 char *lyn_script_json(const LynVal *v);
 
-/* localhost, *.localhost or an IP address */
+/* localhost, *.localhost or an IP address: a name that another site's DNS can't point at this computer */
 bool lyn_host_is_local_name(const char *name);
 /* Is name in the comma-separated list of env_key (.env or the process environment)? */
 bool lyn_host_in_env_list(const LynApp *app, const char *env_key, const char *name);
 /* An Origin (other than "null") whose host:port isn't the Host's */
 bool lyn_origin_mismatch(const LynVal *req);
+/* What a call to Studio's or the console's API sends has to be a JSON object, whatever its Content-Type says; without a
+ * body it is {}. False: it is something else (400). Then its fields: one of the wrong type is an error that names it,
+ * not a value made from it. err stays as it is while nothing is wrong, and keeps the first mistake. */
+bool lyn_body_is_object(LynVal *req);
+const LynVal *lyn_body(const LynVal *req);                                             /* never NULL */
+char *lyn_body_text(const LynVal *body, const char *key, char *err, size_t cap);       /* trimmed; "" when missing */
+bool lyn_body_flag(const LynVal *body, const char *key, char *err, size_t cap);        /* true itself, and nothing that only looks like it */
+/* A whole number of min or more, also one written as text; fallback when it is missing */
+int64_t lyn_body_int(const LynVal *body, const char *key, int64_t fallback, int64_t min, char *err, size_t cap);
+
+/* The length of the UTF-8 character at s, or 0 when these bytes are none */
+size_t lyn_utf8_at(const unsigned char *s, size_t left);
+/* Is this setting of .env a secret, by its name? */
+bool lyn_env_key_is_secret(const char *key);
+/* The path of this program */
+bool lyn_own_path(char *out, size_t cap);
+
+/* Answers with v (and frees it). Text that isn't UTF-8 stays readable JSON (U+FFFD), and a whole number that JavaScript
+ * would round (beyond 2^53) goes as text. */
+void lyn_dev_reply(LynHttpResponse *resp, int status, LynVal *v);
+/* Rows of a table as Studio shows them: a password or token as "[hidden]" (its column is there, its value isn't), bytes
+ * that are no text as "binary, 1,234 bytes: 0x..." */
+void lyn_dev_cells(LynVal *rows);
+
 /* Annotations as the source writes them: ["@Auth(\"admin\")", "@RateLimit(10, 60)"] */
 LynVal *lyn_describe_annotations(const LynVal *anns);
 
@@ -50,6 +74,8 @@ void lyn_remote_set_fetcher(LynFetcher f);   /* NULL: curl again */
 LynFetcher lyn_remote_fetcher(void);
 /* lyncb studio:demo <dir>: the page / of a remote demo, printed by a process of its own; 0, or 3 when it doesn't compile */
 int lyn_studio_print_demo(const char *dir);
+/* The server stops: a demo that is being made is stopped, and no other begins */
+void lyn_studio_stop(void);
 
 /* What Studio's profiler keeps of a request, without its secrets (lyn_profiler.c). secrets is a list of the values
  * hidden so far in this request, to hide them again where they come back (the path, SQL, the response). */
@@ -62,7 +88,8 @@ LynVal *lyn_sanitize(const LynVal *v, int depth);                   /* sensitive
 LynVal *lyn_profile_body(LynVal *secrets, const LynApp *app, const LynVal *req); /* server function arguments by name */
 LynVal *lyn_profile_preview(const LynVal *secrets, const char *body, size_t len, const char *ctype);
 LynVal *lyn_profile_headers(const LynVal *secrets, const LynVal *headers);
-LynVal *lyn_profile_query(const LynVal *secrets, const LynVal *query); /* {sql, bindings} */
+LynVal *lyn_profile_query(const LynVal *secrets, LynDb *db, const LynVal *query); /* {connection, sql, bindings} */
+void    lyn_profile_mask(const LynApp *app, LynVal *v, size_t *left); /* the passwords of addresses in its texts */
 
 /* The table of the app's accounts: lyn.json's auth.table, else "users" when there is one; false when none */
 bool lyn_accounts_table(const LynApp *app, char out[97]);

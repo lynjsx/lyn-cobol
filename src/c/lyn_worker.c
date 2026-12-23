@@ -3,6 +3,7 @@
  * while a job runs in the server, visitors wait for it: long work belongs in queue:work. */
 #define _POSIX_C_SOURCE 200809L
 #include "lyn_worker.h"
+#include "lyn_activity.h"
 #include "lyn_cobol_abi.h"
 
 #include <stdatomic.h>
@@ -11,22 +12,22 @@
 #include <string.h>
 #include <time.h>
 
-static void begin(LynReqCtx *rc, LynApp *app, LynVal **req, const char *path, bool lock) {
+static void begin(LynReqCtx *rc, LynApp *app, LynVal **req, const char *path) {
     *req = lyn_obj();
     lyn_obj_set_str(*req, "method", "JOB");
     lyn_obj_set_str(*req, "path", path);
-    if (lock) lyn_cobol_lock();
+    lyn_cobol_lock();
     lyn_req_init(rc, app, *req);
 }
 
-static void end(LynReqCtx *rc, LynVal *req, const char *what, bool lock) {
+static void end(LynReqCtx *rc, LynVal *req, const char *what) {
     if (rc->app->db && lyn_db_end_request(rc->app->db)) fprintf(stderr, "[lyn] %s left a transaction open: rolled back\n", what);
     lyn_req_free(rc);
-    if (lock) lyn_cobol_unlock();
+    lyn_cobol_unlock();
     lyn_free(req);
 }
 
-static bool one_job(LynApp *app, bool lock) {
+bool lyn_work_one_job(LynApp *app) {
     LynVal *job = lyn_queue_pop(&app->queue, LYN_QUEUE_LEASE), *req;
     if (!job) return false;
     int64_t id = lyn_obj_get_int(job, "id", 0);
@@ -34,9 +35,9 @@ static bool one_job(LynApp *app, bool lock) {
     LynReqCtx rc;
     char err[512] = "", what[160];
     snprintf(what, sizeof(what), "job %lld (%.100s)", (long long)id, type);
-    begin(&rc, app, &req, "/_lyn/job", lock);
+    begin(&rc, app, &req, "/_lyn/job");
     LynVal *result = lyn_run_job(&rc, job, err, sizeof(err));
-    end(&rc, req, what, lock);
+    end(&rc, req, what);
     bool mine = result ? lyn_queue_complete(&app->queue, id, lease, result) : lyn_queue_fail(&app->queue, id, lease, err);
     if (!result) fprintf(stderr, "[lyn] %s: %s\n", what, err);
     if (!mine) fprintf(stderr, "[lyn] %s took longer than its lease and another worker has it now: this result is dropped\n", what);
@@ -45,22 +46,33 @@ static bool one_job(LynApp *app, bool lock) {
     return true;
 }
 
-bool lyn_work_one_job(LynApp *app) { return one_job(app, true); }
-bool lyn_work_one_job_locked(LynApp *app) { return one_job(app, false); }
-
-bool lyn_work_one_task(LynApp *app, int64_t now) {
-    char *name = lyn_schedule_due(&app->schedule, now);
-    if (!name) return false;
+bool lyn_run_task(LynApp *app, size_t index, const char *name, double *ms, char *err, size_t cap) {
     LynReqCtx rc;
     LynVal *req;
     int status = 200;
-    char err[512] = "";
-    begin(&rc, app, &req, "/_lyn/schedule", true);
-    LynVal *r = lyn_call_function(&rc, name, NULL, LYN_CALL_SERVER, &status, err, sizeof(err));
-    end(&rc, req, name, true);
+    struct timespec a, b;
+    *err = '\0';
+    LynRunMark *mark = lyn_activity_run_start(app, index);
+    clock_gettime(CLOCK_MONOTONIC, &a);
+    begin(&rc, app, &req, "/_lyn/schedule");
+    LynVal *r = lyn_call_function(&rc, name, NULL, LYN_CALL_SERVER, &status, err, cap);
+    end(&rc, req, name);
+    clock_gettime(CLOCK_MONOTONIC, &b);
+    *ms = (double)(int64_t)(((b.tv_sec - a.tv_sec) * 1000.0 + (b.tv_nsec - a.tv_nsec) / 1e6) * 100 + 0.5) / 100;
+    if (!r && !*err) snprintf(err, cap, "The task failed");
+    lyn_activity_run_end(app, mark, *ms, r ? NULL : err);
     if (!r) fprintf(stderr, "[lyn] @Scheduled %s: %s\n", name, err);
     lyn_free(r);
-    lyn_schedule_unlock(&app->schedule, name);
+    return r != NULL;
+}
+
+bool lyn_work_one_task(LynApp *app, int64_t now) {
+    size_t index = 0;
+    char *name = lyn_schedule_due(&app->schedule, now, &index), err[512];
+    double ms = 0;
+    if (!name) return false;
+    lyn_run_task(app, index, name, &ms, err, sizeof(err));
+    lyn_schedule_release(&app->schedule, index);
     free(name);
     return true;
 }

@@ -1,16 +1,19 @@
 /* Studio's UI & Generator tab: the kit (catalog, add), the CRUD generator, bundles (export, install) and the Online
  * Explorer of components on GitHub (remote, preview, demo, install). Studio's guards have run before any of this
  * (lyn_studio.c). Files are only written below the project's components and pages folders. */
+#define _DARWIN_C_SOURCE
+#define _DEFAULT_SOURCE /* realpath, in glibc */
 #define _POSIX_C_SOURCE 200809L
-#define _DARWIN_C_SOURCE /* flock */
-#define _DEFAULT_SOURCE
 #include "lyn_http.h"
+#include "lyn_activity.h"
 #include "lyn_cobol_abi.h"
 #include "lyn_compiler.h"
 #include "lyn_crypto.h"
 #include "lyn_devtools.h"
+#include "lyn_lang.h"
 #include "lyn_project.h"
 #include "lyn_runtime_files.h"
+#include "lyn_sandbox.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -23,14 +26,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/file.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 #if defined(__APPLE__)
-#include <mach-o/dyld.h>
+#include <libproc.h>
 #endif
 
 extern char **environ;
@@ -44,31 +46,26 @@ static int cmp_str_vals(const void *a, const void *b) {
     return strcmp(lyn_as_str(*(LynVal *const *)a, ""), lyn_as_str(*(LynVal *const *)b, ""));
 }
 
-static void reply(LynHttpResponse *resp, int status, LynVal *v) {
-    lyn_http_resp_set_json(resp, status, v);
-    lyn_free(v);
-}
+static void reply(LynHttpResponse *resp, int status, LynVal *v) { lyn_dev_reply(resp, status, v); }
 
-static void fail(LynHttpResponse *resp, int status, const char *msg) {
-    LynVal *e = lyn_obj();
-    lyn_obj_set_str(e, "error", msg);
-    reply(resp, status, e);
-}
+static void fail(const LynApp *app, LynHttpResponse *resp, int status, const char *msg) { lyn_studio_fail(app, resp, status, msg); }
 
-static const LynVal *body_of(LynReqCtx *rc) {
-    static LynVal *empty = NULL;
-    if (!empty) empty = lyn_obj();
-    const LynVal *b = lyn_obj_get(rc->req, "body");
-    return b && b->type == LYN_OBJ ? b : empty;
+/* The fields of a call that have to be text (bit i of flags: the i-th is a true/false). False: one of them is something
+ * else, and the call is answered. */
+static bool typed(const LynApp *app, const LynVal *b, LynHttpResponse *resp, const char *const *texts, const char *const *flags) {
+    char err[160] = "";
+    for (int i = 0; texts[i]; i++) free(lyn_body_text(b, texts[i], err, sizeof(err)));
+    for (int i = 0; flags[i]; i++) lyn_body_flag(b, flags[i], err, sizeof(err));
+    if (*err) fail(app, resp, 422, err);
+    return !*err;
 }
+#define TYPED(b, resp, texts, flags) typed(app, b, resp, (const char *const[]){texts, NULL}, (const char *const[]){flags, NULL})
+#define EACH(...) __VA_ARGS__
 
-/* true, 1 or "1" (Studio's mutation() has refused any other value that isn't off) */
-static bool truthy(const LynVal *v) {
-    return v && ((v->type == LYN_BOOL && v->u.b) || (v->type == LYN_INT && v->u.i == 1) || (v->type == LYN_STR && strcmp(v->u.s.ptr, "1") == 0));
-}
+static bool flag_of(const LynVal *b, const char *key) { char ignored[160] = ""; return lyn_body_flag(b, key, ignored, sizeof(ignored)); }
 
 /* A trimmed copy of a text field of o */
-static char *field(const LynVal *o, const char *k) { return lyn_trim_alloc(lyn_obj_get_str(o, k, "")); }
+static char *field(const LynVal *o, const char *k) { char ignored[160] = ""; return lyn_body_text(o, k, ignored, sizeof(ignored)); }
 
 static bool ends_with(const char *s, const char *suffix) {
     size_t n = strlen(s), m = strlen(suffix);
@@ -136,22 +133,96 @@ static LynVal *components_of(const char *src, const char *file, char *err, size_
     return names;
 }
 
+/* Whether the project still compiles with src as path; why not in err. A component that uses one the project doesn't have
+ * would stop the whole app. */
+static bool fits_project(LynApp *app, const char *path, const char *src, char *err, size_t cap) {
+    LynVal *files = lyn_project_files(app->root_dir);
+    size_t n = lyn_arr_len(files), at = n;
+    const char **paths = (const char **)calloc(n + 2, sizeof(char *)), **sources = (const char **)calloc(n + 2, sizeof(char *));
+    for (size_t i = 0; i < n; i++) if (strcmp(paths[i] = lyn_as_str(lyn_arr_get(files, i), ""), path) == 0) at = i;
+    paths[at] = path;
+    sources[at] = src;
+    if (at == n) n++;
+    LynCompileResult **res = lyn_compile_files(paths, sources, n);
+    const LynVal *e = lyn_arr_get(res[at]->errors, 0);
+    if (e) snprintf(err, cap, "It doesn't fit this project: line %lld: %s", (long long)lyn_obj_get_int(e, "line", 0), lyn_obj_get_str(e, "message", ""));
+    bool ok = !e;
+    for (size_t i = 0; i < n; i++) lyn_compile_free(res[i]);
+    free(res);
+    free(paths);
+    free(sources);
+    lyn_free(files);
+    return ok;
+}
+
+/* The components of the project a file uses, by their whole names, sorted; those of the file itself aren't among them */
+static LynVal *required_by(LynApp *app, const char *rel) {
+    LynVal *g = lyn_project_graph(app->root_dir), *home = lyn_obj(), *names = lyn_obj(), *out = lyn_arr();
+    const LynVal *comps = lyn_obj_get(g, "components");
+    for (size_t i = 0; i < lyn_arr_len(comps); i++) lyn_obj_set_str(home, lyn_obj_get_str(lyn_arr_get(comps, i), "id", ""), lyn_obj_get_str(lyn_arr_get(comps, i), "file", ""));
+    for (size_t i = 0; i < lyn_arr_len(comps); i++) {
+        const LynVal *c = lyn_arr_get(comps, i), *renders = lyn_obj_get(c, "renders");
+        if (strcmp(lyn_obj_get_str(c, "file", ""), rel) != 0) continue;
+        for (size_t j = 0; j < lyn_arr_len(renders); j++) {
+            const char *id = lyn_obj_get_str(lyn_arr_get(renders, j), "component", ""), *at = lyn_obj_get_str(home, id, "");
+            if (*at && strcmp(at, rel) != 0) lyn_obj_set_bool(names, id, true);
+        }
+    }
+    for (size_t i = 0; i < names->u.o.len; i++) lyn_arr_push(out, lyn_str(names->u.o.entries[i].key));
+    if (lyn_arr_len(out) > 1) qsort(out->u.a.items, lyn_arr_len(out), sizeof(LynVal *), cmp_str_vals);
+    lyn_free(names);
+    lyn_free(home);
+    lyn_free(g);
+    return out;
+}
+
+/* What a bundle says it needs (its "requires") and the project doesn't have, with commas; "" for nothing. To free */
+static char *missing_from(LynApp *app, const LynVal *requires) {
+    LynBuf b;
+    lynbuf_init(&b);
+    lynbuf_puts(&b, "");
+    if (!requires || requires->type != LYN_ARR) return lynbuf_steal(&b);
+    LynVal *g = lyn_project_graph(app->root_dir);
+    const LynVal *comps = lyn_obj_get(g, "components");
+    for (size_t i = 0; i < lyn_arr_len(requires); i++) {
+        const char *need = lyn_as_str(lyn_arr_get(requires, i), "");
+        bool there = !*need;
+        for (size_t j = 0; j < lyn_arr_len(comps) && !there; j++) there = strcmp(lyn_obj_get_str(lyn_arr_get(comps, j), "id", ""), need) == 0;
+        if (!there) lynbuf_appendf(&b, "%s%s", b.len ? ", " : "", need);
+    }
+    lyn_free(g);
+    return lynbuf_steal(&b);
+}
+
 /* Writes dir/<name>.lyncb; status 409 when it is there and force isn't set */
 static bool write_new(const char *dir, const char *name, const char *src, bool force, char *path, size_t pcap, int *status, char *err, size_t cap) {
     if (!safe_name(name)) { *status = 422; snprintf(err, cap, "\"%s\" isn't a component name: letters, digits, _ and -", name); return false; }
-    if ((size_t)snprintf(path, pcap, "%s/%s.lyncb", dir, name) >= pcap) { *status = 422; snprintf(err, cap, "The path is too long"); return false; }
+    if ((size_t)snprintf(path, pcap, "%s/%s" LYN_EXT, dir, name) >= pcap) { *status = 422; snprintf(err, cap, "The path is too long"); return false; }
     if (!force && access(path, F_OK) == 0) { *status = 409; snprintf(err, cap, "%s is already there: tick Overwrite to replace it", name); return false; }
     if (!lyn_mkdir_p(dir) || !lyn_write_file_atomic(path, src, strlen(src), 0644)) { *status = 500; snprintf(err, cap, "%s can't be written", path); return false; }
     return true;
 }
 
-/* Validates, puts in the components namespace and writes a component; the path, or NULL */
-static char *install_source(LynApp *app, const char *name, const char *src, bool force, int *status, char *err, size_t cap) {
-    char *final = with_namespace(src, LYN_COMPONENTS_NAMESPACE), file[96], path[PATH_MAX];
-    snprintf(file, sizeof(file), "%.64s.lyncb", name);
-    LynVal *comps = components_of(final, file, err, cap);
-    if (!comps) { free(final); *status = 422; return NULL; }
+/* Validates, puts in the components namespace and writes a component; the path, or NULL. requires: what its bundle says it
+ * needs, or NULL */
+static char *install_source(LynApp *app, const char *name, const char *src, const LynVal *requires, bool force, int *status, char *err, size_t cap) {
+    char file[96], path[PATH_MAX];
+    snprintf(file, sizeof(file), "%.64s" LYN_EXT, name);
+    LynVal *comps = components_of(src, file, err, cap); /* first as it is: then an error has the line of its author */
+    char *final = comps ? with_namespace(src, LYN_COMPONENTS_NAMESPACE) : NULL;
+    if (!final) { lyn_free(comps); *status = 422; return NULL; }
     lyn_free(comps);
+    snprintf(path, sizeof(path), "%s/%s" LYN_EXT, components_dir(app), name);
+    char why[400] = "";
+    if (safe_name(name) && (force || access(path, F_OK) != 0) && !fits_project(app, path, final, why, sizeof(why))) {
+        char *missing = missing_from(app, requires);
+        if (*missing) snprintf(err, cap, "%s needs %.300s, which this project doesn't have: install that first (%s)", name, missing, why);
+        else snprintf(err, cap, "%s: %s", name, why);
+        free(missing);
+        free(final);
+        *status = 422;
+        return NULL;
+    }
     bool ok = write_new(components_dir(app), name, final, force, path, sizeof(path), status, err, cap);
     free(final);
     return ok ? lyn_strdup(path) : NULL;
@@ -175,7 +246,7 @@ static void api_catalog(LynApp *app, LynHttpResponse *resp) {
         const LynVal *k = lyn_arr_get(kit, i);
         const char *name = lyn_obj_get_str(k, "name", "");
         char path[PATH_MAX];
-        snprintf(path, sizeof(path), "%s/%s.lyncb", components_dir(app), name);
+        snprintf(path, sizeof(path), "%s/%s" LYN_EXT, components_dir(app), name);
         LynVal *o = lyn_obj(), *tags = lyn_arr();
         lyn_arr_push(tags, lyn_str(lyn_obj_get_str(k, "category", "")));
         lyn_obj_set_str(o, "name", name);
@@ -208,8 +279,9 @@ static void api_catalog(LynApp *app, LynHttpResponse *resp) {
 }
 
 static void api_add(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
-    char *name = field(body_of(rc), "name"), err[512] = "";
-    if (!*name) { free(name); fail(resp, 400, "Component name is required"); return; }
+    if (!TYPED(lyn_body(rc->req), resp, EACH("name"), EACH("force"))) return;
+    char *name = field(lyn_body(rc->req), "name"), err[512] = "";
+    if (!*name) { free(name); fail(app, resp, 400, "Component name is required"); return; }
     /* the kit's own spelling, whatever case was asked for */
     LynVal *kit = lyn_uikit_catalog();
     const char *found = NULL;
@@ -221,13 +293,13 @@ static void api_add(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
         lynbuf_init(&b);
         lynbuf_appendf(&b, "Unknown UI component '%s'. Available:", name);
         for (size_t i = 0; i < lyn_arr_len(kit); i++) lynbuf_appendf(&b, "%s %s", i ? "," : "", lyn_obj_get_str(lyn_arr_get(kit, i), "name", ""));
-        fail(resp, 404, b.data);
+        fail(app, resp, 404, b.data);
         lynbuf_free(&b);
     } else {
         int status = 500;
-        char *path = install_source(app, found, src, truthy(lyn_obj_get(body_of(rc), "force")), &status, err, sizeof(err));
+        char *path = install_source(app, found, src, NULL, flag_of(lyn_body(rc->req), "force"), &status, err, sizeof(err));
         if (path) installed_answer(app, resp, path);
-        else fail(resp, status, err);
+        else fail(app, resp, status, err);
         free(path);
     }
     free(src);
@@ -241,7 +313,7 @@ static void api_add(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
 
 /* The project's own .lyncb file at rel, as an absolute real path; NULL when it isn't one */
 static char *project_file(LynApp *app, const char *rel) {
-    if (!*rel || strstr(rel, "..") || rel[0] == '/' || !ends_with(rel, ".lyncb")) return NULL;
+    if (!*rel || strstr(rel, "..") || rel[0] == '/' || !ends_with(rel, LYN_EXT)) return NULL;
     char abs[PATH_MAX], real[PATH_MAX], root[PATH_MAX];
     snprintf(abs, sizeof(abs), "%s/%s", app->root_dir, rel);
     if (!realpath(abs, real) || !realpath(app->root_dir, root)) return NULL;
@@ -259,18 +331,21 @@ static char *project_file(LynApp *app, const char *rel) {
 }
 
 static void api_export(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
-    const LynVal *b = body_of(rc);
+    const LynVal *b = lyn_body(rc->req);
+    if (!TYPED(b, resp, EACH("file", "name", "version", "author", "description"), NULL)) return;
     char *rel = field(b, "file"), err[512] = "";
     while (*rel == '/') memmove(rel, rel + 1, strlen(rel));
+    if (!*rel || strstr(rel, "..")) { fail(app, resp, 400, !*rel ? "Component path is required" : "A path inside the project is needed, without .."); free(rel); return; }
     char *real = project_file(app, rel);
+    LynVal *requires = real ? required_by(app, lyn_paths_rel(app->paths, real)) : lyn_arr();
     free(rel);
-    if (!real) { fail(resp, 404, "Only .lyncb files inside the project's source folders can be exported"); return; }
+    if (!real) { lyn_free(requires); fail(app, resp, 404, "Only " LYN_EXT " files inside the project's source folders can be exported"); return; }
     char *src = lyn_read_file_alloc(real, NULL);
     const char *base = strrchr(real, '/') ? strrchr(real, '/') + 1 : real;
     LynVal *comps = src ? components_of(src, base, err, sizeof(err)) : NULL;
-    if (!comps) { free(real); free(src); fail(resp, 422, *err ? err : "The file can't be read"); return; }
+    if (!comps) { lyn_free(requires); free(real); free(src); fail(app, resp, 422, *err ? err : "The file can't be read"); return; }
     char stem[96];
-    snprintf(stem, sizeof(stem), "%.*s", (int)(strlen(base) - 6), base);
+    snprintf(stem, sizeof(stem), "%.*s", (int)(strlen(base) - LYN_EXT_LEN), base);
     char *name = field(b, "name"), *version = field(b, "version"), *author = field(b, "author"), *desc = field(b, "description");
     LynVal *bundle = lyn_obj(), *tags = lyn_arr();
     lyn_obj_set_str(bundle, "schema", "lyn-ui/v1");
@@ -287,6 +362,8 @@ static void api_export(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
     lyn_arr_push(tags, lyn_str("lyn-ui"));
     lyn_obj_set(bundle, "tags", tags);
     lyn_obj_set(bundle, "components", comps);
+    if (lyn_arr_len(requires)) lyn_obj_set(bundle, "requires", requires);
+    else lyn_free(requires);
     lyn_obj_set_str(bundle, "source", src);
     LynVal *o = lyn_obj();
     lyn_obj_set_bool(o, "ok", true);
@@ -302,18 +379,19 @@ static char *install_bundle(LynApp *app, const char *json, size_t len, bool forc
     if (!bundle || bundle->type != LYN_OBJ) { *status = 422; snprintf(err, cap, "Invalid .lyn-ui.json bundle: it isn't a JSON object"); }
     else if (strcmp(lyn_obj_get_str(bundle, "schema", ""), "lyn-ui/v1") != 0) { *status = 422; snprintf(err, cap, "Unsupported UI bundle schema (expected lyn-ui/v1)"); }
     else if (!*lyn_obj_get_str(bundle, "source", "")) { *status = 422; snprintf(err, cap, "UI bundle is missing component source"); }
-    else path = install_source(app, lyn_obj_get_str(bundle, "name", ""), lyn_obj_get_str(bundle, "source", ""), force, status, err, cap);
+    else path = install_source(app, lyn_obj_get_str(bundle, "name", ""), lyn_obj_get_str(bundle, "source", ""), lyn_obj_get(bundle, "requires"), force, status, err, cap);
     lyn_free(bundle);
     return path;
 }
 
 static void api_install(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
-    char *json = field(body_of(rc), "bundle"), err[512] = "";
-    if (!*json) { free(json); fail(resp, 400, "Paste a .lyn-ui.json bundle to install"); return; }
+    if (!TYPED(lyn_body(rc->req), resp, EACH("bundle"), EACH("force"))) return;
+    char *json = field(lyn_body(rc->req), "bundle"), err[512] = "";
+    if (!*json) { free(json); fail(app, resp, 400, "Paste a .lyn-ui.json bundle to install"); return; }
     int status = 500;
-    char *path = install_bundle(app, json, strlen(json), truthy(lyn_obj_get(body_of(rc), "force")), &status, err, sizeof(err));
+    char *path = install_bundle(app, json, strlen(json), flag_of(lyn_body(rc->req), "force"), &status, err, sizeof(err));
     if (path) installed_answer(app, resp, path);
-    else fail(resp, status, err);
+    else fail(app, resp, status, err);
     free(path);
     free(json);
 }
@@ -592,12 +670,13 @@ static char *crud_source(const char *comp, const char *table, const CrudField *f
 }
 
 static void api_crud(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
-    const LynVal *b = body_of(rc);
+    const LynVal *b = lyn_body(rc->req);
+    if (!TYPED(b, resp, EACH("model", "fields"), EACH("virtual", "auth", "force"))) return;
     char *model = field(b, "model"), *spec = field(b, "fields"), err[512] = "";
-    bool virt = truthy(lyn_obj_get(b, "virtual")), auth = truthy(lyn_obj_get(b, "auth")), force = truthy(lyn_obj_get(b, "force"));
-    if (!*model) { free(model); free(spec); fail(resp, 400, "Model or table name is required"); return; }
-    if (!ident(model)) { free(model); free(spec); fail(resp, 422, "The model or table name takes letters, digits and _"); return; }
-    if (!app->paths->pages[0]) { free(model); free(spec); fail(resp, 422, "This project has no pages folder (lyn.json \"pages\": false)"); return; }
+    bool virt = flag_of(b, "virtual"), auth = flag_of(b, "auth"), force = flag_of(b, "force");
+    if (!*model) { free(model); free(spec); fail(app, resp, 400, "Model or table name is required"); return; }
+    if (!ident(model)) { free(model); free(spec); fail(app, resp, 422, "The model or table name takes letters, digits and _"); return; }
+    if (!app->paths->pages[0]) { free(model); free(spec); fail(app, resp, 422, "This project has no pages folder (lyn.json \"pages\": false)"); return; }
     /* The table: the name as it is when there is one, else made from the model's name */
     char table[80];
     bool exists = false;
@@ -614,7 +693,7 @@ static void api_crud(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
     }
     lyn_free(tables);
     CrudId id = {0};
-    if (exists && !crud_id_of(app->db, table, &id, err, sizeof(err))) { free(model); free(spec); fail(resp, 422, err); return; }
+    if (exists && !crud_id_of(app->db, table, &id, err, sizeof(err))) { free(model); free(spec); fail(app, resp, 422, err); return; }
     CrudField fields[32];
     int nf = 0;
     if (*spec) nf = parse_fields(spec, fields, 32, err, sizeof(err));
@@ -633,19 +712,19 @@ static void api_crud(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
         lyn_free(cols);
     }
     free(spec);
-    if (nf < 0) { free(model); fail(resp, 422, err); return; }
-    if (nf == 0) { free(model); fail(resp, 422, exists ? "The table has no columns to edit" : "There is no such table: give its fields, e.g. name:string, price:float"); return; }
+    if (nf < 0) { free(model); fail(app, resp, 422, err); return; }
+    if (nf == 0) { free(model); fail(app, resp, 422, exists ? "The table has no columns to edit" : "There is no such table: give its fields, e.g. name:string, price:float"); return; }
 
     char comp[96], path[PATH_MAX], up[80];
     studly(table, comp, sizeof(comp));
     upper_dash(table, up, sizeof(up));
     char *src = crud_source(comp, table, fields, nf, virt, auth, &id);
     LynVal *names = components_of(src, "crud.lyncb", err, sizeof(err));
-    if (!names) { free(src); free(model); fail(resp, 500, err); return; }
+    if (!names) { free(src); free(model); fail(app, resp, 500, err); return; }
     lyn_free(names);
     int status = 500;
     if (!write_new(app->paths->pages, comp, src, force, path, sizeof(path), &status, err, sizeof(err))) {
-        free(src); free(model); fail(resp, status, err); return;
+        free(src); free(model); fail(app, resp, status, err); return;
     }
     free(src);
     /* No table yet: a migration makes it (Studio's Migrations tab runs it) */
@@ -686,6 +765,43 @@ static void api_crud(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
  * The Online Explorer: components in a GitHub repository (registry.json, or the folders of its tree)
  * ========================================================================= */
 
+/* One demo is made at a time (a compiler takes a processor of its own), and the app answers others meanwhile. When the server
+ * stops, so does the demo. */
+static pthread_mutex_t g_demo_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_demo_free = PTHREAD_COND_INITIALIZER;
+static bool g_demo_busy, g_stopping;
+static pid_t g_demo_pid;
+
+static bool stopping(void) {
+    pthread_mutex_lock(&g_demo_mu);
+    bool yes = g_stopping;
+    pthread_mutex_unlock(&g_demo_mu);
+    return yes;
+}
+
+/* The demo that runs, or 0 before it is waited for: after that its number may be another program's. false: it has to end */
+static bool demo_runs(pid_t pid) {
+    pthread_mutex_lock(&g_demo_mu);
+    g_demo_pid = pid;
+    bool ok = !g_stopping;
+    pthread_mutex_unlock(&g_demo_mu);
+    return ok;
+}
+
+void lyn_studio_stop(void) {
+    pthread_mutex_lock(&g_demo_mu);
+    g_stopping = true;
+    if (g_demo_pid > 0) kill(-g_demo_pid, SIGKILL);
+    pthread_mutex_unlock(&g_demo_mu);
+}
+
+/* From descriptor `from` on: the app's connections and its database, and what others wait at the end of */
+static void close_rest(int from) {
+    long most = sysconf(_SC_OPEN_MAX);
+    if (most < 1024 || most > 65536) most = 65536;
+    for (int fd = from; fd < (int)most; fd++) close(fd);
+}
+
 static int curl_fetch(const char *url, LynBuf *out);
 static LynFetcher g_fetch = curl_fetch;
 
@@ -697,15 +813,11 @@ LynFetcher lyn_remote_fetcher(void) { return g_fetch; }
 static int curl_fetch(const char *url, LynBuf *out) {
     int fd[2];
     if (pipe(fd) != 0) return 0;
-    /* another fetch at the same time (the lock is let go meanwhile) mustn't hold this pipe open */
-    fcntl(fd[0], F_SETFD, FD_CLOEXEC);
-    fcntl(fd[1], F_SETFD, FD_CLOEXEC);
     pid_t pid = fork();
     if (pid < 0) { close(fd[0]); close(fd[1]); return 0; }
     if (pid == 0) {
         dup2(fd[1], 1);
-        close(fd[0]);
-        close(fd[1]);
+        close_rest(3);
         int null = open("/dev/null", O_WRONLY);
         if (null >= 0) dup2(null, 2);
         char maxsize[32];
@@ -740,15 +852,14 @@ static int curl_fetch(const char *url, LynBuf *out) {
     return code;
 }
 
-/* GitHub may take seconds: meanwhile the app answers others (the lock is let go; what is read or written of the project
- * comes before or after, with the lock) */
+/* GitHub may take its time (3 times 8 seconds): the app answers others until it is there */
 static int fetch(const char *url, LynBuf *out) {
     int code = 0;
     bool let_go = lyn_cobol_let_go();
     for (int attempt = 1; attempt <= 3; attempt++) {
         lynbuf_clear(out);
         code = g_fetch(url, out);
-        if (code != 0 && code != 502 && code != 503 && code != 504) break;
+        if ((code != 0 && code != 502 && code != 503 && code != 504) || stopping()) break;
         if (attempt < 3) { struct timespec t = {0, 150000000L * attempt}; nanosleep(&t, NULL); }
     }
     if (let_go) lyn_cobol_lock();
@@ -758,6 +869,7 @@ static int fetch(const char *url, LynBuf *out) {
 static bool valid_repo(const char *r) {
     const char *slash = strchr(r, '/');
     if (!slash || slash == r || !slash[1] || strchr(slash + 1, '/') || strlen(r) > 200) return false;
+    if (strncmp(r, "./", 2) == 0 || strncmp(r, "../", 3) == 0 || strcmp(slash, "/.") == 0 || strcmp(slash, "/..") == 0) return false;
     for (const char *p = r; *p; p++) if (!isalnum((unsigned char)*p) && !strchr("_.-/", *p)) return false;
     return true;
 }
@@ -776,7 +888,7 @@ static bool is_sha(const char *s) {
 }
 
 static bool plain_path(const char *f) { return *f && f[0] != '/' && !strstr(f, "..") && !strchr(f, '\\') && strlen(f) < 400; }
-static bool component_file(const char *f) { return plain_path(f) && (ends_with(f, ".lyncb") || ends_with(f, ".lyn-ui.json")); }
+static bool component_file(const char *f) { return plain_path(f) && (ends_with(f, LYN_EXT) || ends_with(f, ".lyn-ui.json")); }
 static bool asset_file(const char *f) { return component_file(f) || (plain_path(f) && ends_with(f, ".md")); }
 static bool image_file(const char *f) {
     if (!plain_path(f)) return false;
@@ -800,8 +912,9 @@ static char *raw_url(const char *repo, const char *ref, const char *file) {
     return lynbuf_steal(&b);
 }
 
-/* The commit a branch points at (a SHA as it is); NULL with err empty when there is none, or with err */
-static char *resolve_commit(const char *repo, const char *branch, char *err, size_t cap) {
+/* The commit a branch points at (a SHA as it is); NULL with err empty when there is none, or with err. again: ask GitHub,
+ * also when it is known since a moment ago */
+static char *resolve_commit(const char *repo, const char *branch, bool again, char *err, size_t cap) {
     static LynVal *known = NULL;
     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     if (is_sha(branch)) {
@@ -815,7 +928,7 @@ static char *resolve_commit(const char *repo, const char *branch, char *err, siz
     pthread_mutex_lock(&mu);
     if (!known) known = lyn_obj();
     const LynVal *k = lyn_obj_get(known, key);
-    char *hit = k && now - lyn_obj_get_int(k, "at", 0) < REMOTE_COMMIT_TTL ? lyn_strdup(lyn_obj_get_str(k, "sha", "")) : NULL;
+    char *hit = k && !again && now - lyn_obj_get_int(k, "at", 0) < REMOTE_COMMIT_TTL ? lyn_strdup(lyn_obj_get_str(k, "sha", "")) : NULL;
     pthread_mutex_unlock(&mu);
     if (hit) return hit;
     char url[600];
@@ -868,6 +981,20 @@ static LynVal *item(const char *name, const char *version, const char *desc, con
     return o;
 }
 
+/* An entry of a library's list with the values this reads: anyone may have written it, so a number is text and anything
+ * else than text is as if it weren't there. To free */
+static LynVal *texts_in(const LynVal *e) {
+    LynVal *o = lyn_obj();
+    for (size_t i = 0; e && e->type == LYN_OBJ && i < e->u.o.len; i++) {
+        const LynVal *v = e->u.o.entries[i].val;
+        if (v->type != LYN_STR && v->type != LYN_INT && v->type != LYN_DOUBLE) continue;
+        char *s = lyn_to_cstr_alloc(v);
+        if (*s) lyn_obj_set_str(o, e->u.o.entries[i].key, s);
+        free(s);
+    }
+    return o;
+}
+
 static const char *str_or_null(const LynVal *o, const char *k, bool (*ok)(const char *)) {
     const char *v = lyn_obj_get_str(o, k, "");
     while (*v == '/') v++;
@@ -880,7 +1007,7 @@ static void stem_of(const char *file, char *out, size_t cap) {
     const char *base = strrchr(file, '/') ? strrchr(file, '/') + 1 : file;
     size_t n = strlen(base);
     if (ends_with(base, ".lyn-ui.json")) n -= 12;
-    else if (ends_with(base, ".lyncb")) n -= 6;
+    else if (ends_with(base, LYN_EXT)) n -= LYN_EXT_LEN;
     snprintf(out, cap, "%.*s", (int)n, base);
 }
 
@@ -942,23 +1069,30 @@ static LynVal *from_registry(const LynVal *data, const char *repo, const char *c
     char owner[200];
     snprintf(owner, sizeof(owner), "%.*s", (int)(strchr(repo, '/') - repo), repo);
     for (size_t i = 0; raw && i < lyn_arr_len(raw); i++) {
-        const LynVal *e = lyn_arr_get(raw, i);
+        LynVal *e = texts_in(lyn_arr_get(raw, i)), *contrib = texts_in(lyn_obj_get(lyn_arr_get(raw, i), "contributor"));
         const char *file = lyn_obj_get_str(e, "file", "");
         while (*file == '/') file++;
-        if (!component_file(file)) continue;
-        const LynVal *contrib = lyn_obj_get(e, "contributor");
+        if (!component_file(file)) { lyn_free(e); lyn_free(contrib); continue; }
         char stem[128];
         stem_of(file, stem, sizeof(stem));
         const char *website = lyn_obj_get_str(contrib, "website", lyn_obj_get_str(e, "website", ""));
         LynVal *tags = lyn_arr();
-        const LynVal *ts = lyn_obj_get(e, "tags");
-        for (size_t j = 0; j < lyn_arr_len(ts); j++) { char *t = lyn_to_cstr_alloc(lyn_arr_get(ts, j)); lyn_arr_push(tags, lyn_str(t)); free(t); }
+        const LynVal *ts = lyn_obj_get(lyn_arr_get(raw, i), "tags");
+        for (size_t j = 0; ts && ts->type == LYN_ARR && j < lyn_arr_len(ts); j++) {
+            const LynVal *t = lyn_arr_get(ts, j);
+            if (t->type != LYN_STR && t->type != LYN_INT && t->type != LYN_DOUBLE) continue;
+            char *s = lyn_to_cstr_alloc(t);
+            if (*s) lyn_arr_push(tags, lyn_str(s));
+            free(s);
+        }
         lyn_arr_push(items, item(lyn_obj_get_str(e, "name", stem), lyn_obj_get_str(e, "version", "1.0.0"), lyn_obj_get_str(e, "description", ""),
                                  lyn_obj_get_str(e, "category", "General"), lyn_obj_get_str(contrib, "name", lyn_obj_get_str(e, "author", owner)),
                                  http_url(website) ? website : NULL,
                                  lyn_obj_get_str(contrib, "date", lyn_obj_get_str(e, "contributedAt", lyn_obj_get_str(e, "date", ""))), tags, file,
                                  str_or_null(e, "demo", asset_file), str_or_null(e, "docs", asset_file), str_or_null(e, "faq", asset_file),
                                  str_or_null(e, "image", image_file), repo, commit));
+        lyn_free(e);
+        lyn_free(contrib);
     }
     return items;
 }
@@ -1074,7 +1208,7 @@ static LynVal *remote_list(LynApp *app, const char *repo, const char *branch, bo
         if (v && lyn_obj_get(v, "items")) { lyn_obj_set_bool(v, "cached", true); return v; }
         lyn_free(v);
     }
-    char *commit = resolve_commit(repo, branch, err, cap);
+    char *commit = resolve_commit(repo, branch, refresh, err, cap);
     LynVal *result = NULL;
     if (!commit) {
         if (*err) return NULL;
@@ -1117,7 +1251,7 @@ static LynVal *remote_list(LynApp *app, const char *repo, const char *branch, bo
 static LynVal *remote_preview(const char *file, const char *repo, const char *branch, char *err, size_t cap) {
     while (*file == '/') file++;
     if (!asset_file(file)) { snprintf(err, cap, "Invalid remote component file path: '%s'", file); return NULL; }
-    char *commit = resolve_commit(repo, branch, err, cap);
+    char *commit = resolve_commit(repo, branch, false, err, cap);
     if (!commit) { if (!*err) snprintf(err, cap, "%s has no branch or commit '%s'", repo, branch); return NULL; }
     char *url = raw_url(repo, commit, file);
     LynBuf b;
@@ -1187,10 +1321,10 @@ static void repo_branch(const LynVal *from, char *repo, size_t rcap, char *branc
     free(b);
 }
 
-static bool check_repo_branch(const char *repo, const char *branch, LynHttpResponse *resp) {
+static bool check_repo_branch(const LynApp *app, const char *repo, const char *branch, LynHttpResponse *resp) {
     char msg[600];
-    if (!valid_repo(repo)) { snprintf(msg, sizeof(msg), "Invalid GitHub repository format '%.300s' (expected owner/repo)", repo); fail(resp, 422, msg); return false; }
-    if (!valid_branch(branch)) { snprintf(msg, sizeof(msg), "Invalid branch name: '%.300s'", branch); fail(resp, 422, msg); return false; }
+    if (!valid_repo(repo)) { snprintf(msg, sizeof(msg), "Invalid GitHub repository format '%.300s' (expected owner/repo)", repo); fail(app, resp, 422, msg); return false; }
+    if (!valid_branch(branch)) { snprintf(msg, sizeof(msg), "Invalid branch name: '%.300s'", branch); fail(app, resp, 422, msg); return false; }
     return true;
 }
 
@@ -1198,14 +1332,14 @@ static void api_remote(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
     const LynVal *q = lyn_obj_get(rc->req, "query");
     char repo[256], branch[256], err[600] = "";
     repo_branch(q, repo, sizeof(repo), branch, sizeof(branch));
-    if (!check_repo_branch(repo, branch, resp)) return;
+    if (!check_repo_branch(app, repo, branch, resp)) return;
     LynVal *data = remote_list(app, repo, branch, strcmp(lyn_obj_get_str(q, "refresh", "0"), "1") == 0, err, sizeof(err));
-    if (!data) { fail(resp, 502, err); return; }
+    if (!data) { fail(app, resp, 502, err); return; }
     LynVal *items = lyn_obj_get(data, "items");
     for (size_t i = 0; i < lyn_arr_len(items); i++) {
         LynVal *it = lyn_arr_get(items, i);
         char path[PATH_MAX];
-        snprintf(path, sizeof(path), "%s/%s.lyncb", components_dir(app), lyn_obj_get_str(it, "name", ""));
+        snprintf(path, sizeof(path), "%s/%s" LYN_EXT, components_dir(app), lyn_obj_get_str(it, "name", ""));
         lyn_obj_set_bool(it, "installed", safe_name(lyn_obj_get_str(it, "name", "")) && is_file(path));
     }
     lyn_obj_set_str(data, "componentsDir", lyn_paths_rel(app->paths, components_dir(app)));
@@ -1213,44 +1347,41 @@ static void api_remote(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
     reply(resp, 200, data);
 }
 
-static void api_preview(LynReqCtx *rc, LynHttpResponse *resp) {
+static void api_preview(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
     const LynVal *q = lyn_obj_get(rc->req, "query");
     char repo[256], branch[256], err[600] = "";
     repo_branch(q, repo, sizeof(repo), branch, sizeof(branch));
     char *file = field(q, "file");
-    if (!*file) { free(file); fail(resp, 400, "File parameter is required"); return; }
-    if (!check_repo_branch(repo, branch, resp)) { free(file); return; }
+    if (!*file) { free(file); fail(app, resp, 400, "File parameter is required"); return; }
+    if (!check_repo_branch(app, repo, branch, resp)) { free(file); return; }
     LynVal *p = remote_preview(file, repo, branch, err, sizeof(err));
     free(file);
-    if (!p) fail(resp, 502, err);
+    if (!p) fail(app, resp, 502, err);
     else reply(resp, 200, p);
 }
 
 /* The lock file in the project's folder: {"components": {"<path>": {repo, branch, commit, file, url, sourceSha256, sha256, installedAt}}} */
 static void api_remote_install(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
-    const LynVal *b = body_of(rc);
+    const LynVal *b = lyn_body(rc->req);
+    if (!TYPED(b, resp, EACH("file", "repo", "branch", "commit"), EACH("force"))) return;
     char repo[256], branch[256], err[600] = "";
     repo_branch(b, repo, sizeof(repo), branch, sizeof(branch));
     char *file = field(b, "file"), *commit = field(b, "commit");
-    bool force = truthy(lyn_obj_get(b, "force"));
-    if (!*file) { free(file); free(commit); fail(resp, 400, "Component file is required"); return; }
-    if (!check_repo_branch(repo, branch, resp)) { free(file); free(commit); return; }
-    /* the commit the list was read at: never replaced by the branch's newest code when it is malformed */
-    const LynVal *cv = lyn_obj_get(b, "commit");
-    if (cv && cv->type != LYN_NULL && (cv->type != LYN_STR || (*commit && !is_sha(commit)))) {
-        free(file); free(commit);
-        fail(resp, 422, "\"commit\" must be a commit id: 40 (or 64) hexadecimal digits");
-        return;
+    bool force = flag_of(b, "force");
+    if (!*file) { free(file); free(commit); fail(app, resp, 400, "Component file is required"); return; }
+    if (*commit && !is_sha(commit)) { /* not: then install what the branch points at, which nobody has looked at */
+        free(file); free(commit); fail(app, resp, 422, "\"commit\" has to be a whole commit SHA (40 or 64 hex digits)"); return;
     }
+    if (!check_repo_branch(app, repo, branch, resp)) { free(file); free(commit); return; }
     while (*file == '/') memmove(file, file + 1, strlen(file));
     if (!component_file(file)) {
-        snprintf(err, sizeof(err), "Only .lyncb or .lyn-ui.json component files can be installed: '%.300s'", file);
-        free(file); free(commit); fail(resp, 422, err); return;
+        snprintf(err, sizeof(err), "Only " LYN_EXT " or .lyn-ui.json component files can be installed: '%.300s'", file);
+        free(file); free(commit); fail(app, resp, 422, err); return;
     }
     /* the commit the user looked at, not whatever the branch points at by now */
-    LynVal *p = remote_preview(file, repo, is_sha(commit) ? commit : branch, err, sizeof(err));
+    LynVal *p = remote_preview(file, repo, *commit ? commit : branch, err, sizeof(err));
     free(commit);
-    if (!p) { free(file); fail(resp, 502, err); return; }
+    if (!p) { free(file); fail(app, resp, 502, err); return; }
     char lock_path[PATH_MAX];
     snprintf(lock_path, sizeof(lock_path), "%s/%s", app->root_dir, LOCK_FILE);
     size_t ln = 0;
@@ -1268,7 +1399,7 @@ static void api_remote_install(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp
             snprintf(err, sizeof(err), "%s from %s@%s doesn't match the sha256 in %s: the download was changed on the way, nothing was installed",
                      file, repo, lyn_obj_get_str(p, "commit", ""), LOCK_FILE);
             lyn_free(lock); lyn_free(p); free(file);
-            fail(resp, 409, err);
+            fail(app, resp, 409, err);
             return;
         }
     }
@@ -1281,9 +1412,9 @@ static void api_remote_install(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp
     } else {
         char stem[128];
         stem_of(file, stem, sizeof(stem));
-        path = install_source(app, stem, lyn_obj_get_str(p, "source", ""), force, &status, err, sizeof(err));
+        path = install_source(app, stem, lyn_obj_get_str(p, "source", ""), NULL, force, &status, err, sizeof(err));
     }
-    if (!path) { lyn_free(lock); lyn_free(p); free(file); fail(resp, status, err); return; }
+    if (!path) { lyn_free(lock); lyn_free(p); free(file); fail(app, resp, status, err); return; }
     size_t fl = 0;
     char *written = lyn_read_file_alloc(path, &fl), hex[65], when[32];
     lyn_sha256_hex((const uint8_t *)(written ? written : ""), fl, hex);
@@ -1312,7 +1443,7 @@ static void api_remote_install(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp
     free(js);
     if (!locked) {
         snprintf(err, sizeof(err), "Installed %s, but could not write %s", lyn_paths_rel(app->paths, path), LOCK_FILE);
-        fail(resp, 500, err);
+        fail(app, resp, 500, err);
     } else {
         LynVal *o = lyn_obj();
         lyn_obj_set_bool(o, "ok", true);
@@ -1329,54 +1460,40 @@ static void api_remote_install(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp
 }
 
 /* ---- A demo runs in a process of its own: when it crashes or never ends, the app goes on, and it gets neither the
- * app's memory, its database, nor what is set in its environment (.env, keys, tokens). It is a layer, not a container:
- * the process runs as the same user. So Studio's page asks before it runs another repository's code, and shows the
- * answer in <iframe sandbox="allow-scripts">: it reaches neither Studio nor the app. ---- */
+ * app's memory nor what is set in its environment. When it is compiled, it can only draw its page (lyn_sandbox). ---- */
 
-enum { DEMO_BROKEN = 3, DEMO_SLOW = 200, DEMO_ENDED = 201, DEMO_LARGE = 202, DEMO_BUSY = 203 };
+enum { DEMO_BROKEN = 3, DEMO_OPEN = 4, DEMO_THREW = 5, DEMO_SLOW = 200, DEMO_ENDED = 201, DEMO_LARGE = 202, DEMO_HEAVY = 203, DEMO_STOPPED = 204 };
 /* cobc and the C compiler may take a while; the demo itself has DEMO_RUNS seconds once it is compiled */
-enum { DEMO_SECONDS = 90, DEMO_RUNS = 10, DEMO_MAX = 4 * 1024 * 1024, DEMO_KEPT = 24 * 3600 };
-#define DEMO_MAX_FILE (64L * 1024 * 1024)
+enum { DEMO_SECONDS = 90, DEMO_RUNS = 10, DEMO_WAITS = 30, DEMO_MAX = 4 * 1024 * 1024, DEMO_MAX_FILE = 64 * 1024 * 1024, DEMO_KEPT = 24 * 3600 };
+#define DEMO_MEMORY (512LL * 1024 * 1024)
 
-/* Removes a folder and what is in it (links themselves, not what they point to); true when it isn't there afterwards */
-static bool delete_tree(const char *path) {
-    struct stat st;
-    if (lstat(path, &st) != 0) return errno == ENOENT;
-    if (!S_ISDIR(st.st_mode)) return unlink(path) == 0;
-    DIR *d = opendir(path);
-    if (d) {
-        struct dirent *de;
-        while ((de = readdir(d))) {
-            if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
-            char p[PATH_MAX];
-            if ((size_t)snprintf(p, sizeof(p), "%s/%s", path, de->d_name) < sizeof(p)) delete_tree(p);
-        }
-        closedir(d);
-    }
-    return rmdir(path) == 0;
+static bool g_open; /* it is compiled and can't be confined */
+static bool demo_is_compiled(const char *dir, char *why, size_t cap) {
+    alarm(DEMO_RUNS); /* cobc may have been slow, the demo itself has no reason to be */
+    g_open = !lyn_sandbox(dir, why, cap);
+    return !g_open;
 }
 
-/* lyncb studio:demo <dir>: prints the page / of the demo app in dir. Only Studio starts it. */
+/* lyncb studio:demo <dir>: prints the page /. Only Studio starts it. */
 int lyn_studio_print_demo(const char *dir) {
     LynVal *errors = NULL;
     struct rlimit none = {0, 0}, file = {DEMO_MAX_FILE, DEMO_MAX_FILE};
     setrlimit(RLIMIT_CORE, &none);
     setrlimit(RLIMIT_FSIZE, &file); /* it doesn't fill the disk with one file */
-#if defined(__linux__)
-    struct rlimit memory = {4UL * 1024 * 1024 * 1024, 4UL * 1024 * 1024 * 1024};
-    setrlimit(RLIMIT_AS, &memory);
-#endif
     fflush(stdout);
-    int page = dup(STDOUT_FILENO); /* what the demo displays doesn't get into its page */
+    int page = dup(STDOUT_FILENO); /* what the demo prints doesn't get into its page */
     dup2(STDERR_FILENO, STDOUT_FILENO);
+    char why[300] = "";
+    if (!lyn_sandbox_works(why, sizeof(why))) { fprintf(stderr, "%s\n", why); return DEMO_OPEN; }
+    lyn_cobc_reads_only(dir);
+    lyn_app_before_load = demo_is_compiled;
     LynApp *d = lyn_app_load(dir, &errors);
     if (!d) {
         for (size_t i = 0; i < lyn_arr_len(errors); i++) fprintf(stderr, "%s\n", lyn_obj_get_str(lyn_arr_get(errors, i), "message", ""));
         lyn_free(errors);
-        return DEMO_BROKEN;
+        return g_open ? DEMO_OPEN : DEMO_BROKEN;
     }
     lyn_free(errors);
-    alarm(DEMO_RUNS);
     const char *index = NULL;
     for (size_t i = 0; i < lyn_arr_len(d->routes) && !index; i++)
         if (strcmp(lyn_obj_get_str(lyn_arr_get(d->routes, i), "path", ""), "/") == 0) index = lyn_obj_get_str(lyn_arr_get(d->routes, i), "component", NULL);
@@ -1385,33 +1502,46 @@ int lyn_studio_print_demo(const char *dir) {
     lyn_obj_set_str(req, "path", "/");
     lyn_obj_set(req, "query", lyn_obj());
     lyn_obj_set(req, "headers", lyn_obj());
-    LynReqCtx drc;
-    lyn_req_init(&drc, d, req);
-    drc.dev = false; /* no reloading in the frame: Studio draws it again */
-    char *body = index ? lyn_render_page(&drc, index, NULL, "") : lyn_strdup("<p>The demo has no page.</p>");
-    char *doc = lyn_render_document(&drc, body);
+    LynReqCtx rc;
+    lyn_req_init(&rc, d, req);
+    rc.dev = false;      /* no reloading: Studio draws it again */
+    rc.inline_js = true; /* its frame has an origin of its own, which gets no files from this server */
+    char *body = index ? lyn_render_page(&rc, index, NULL, "") : lyn_strdup("<p>The demo has no page.</p>");
+    bool threw = rc.threw; /* (what it said is on stderr) */
+    char *doc = threw ? lyn_strdup("") : lyn_render_document(&rc, body);
     bool ok = true;
     for (size_t at = 0, n = strlen(doc); ok && at < n;) {
         ssize_t w = write(page, doc + at, n - at);
-        if (w > 0) at += (size_t)w;
-        else ok = w < 0 && errno == EINTR;
+        if (w > 0) at += (size_t)w; else ok = w < 0 && errno == EINTR;
     }
     free(body);
     free(doc);
-    lyn_req_free(&drc);
+    lyn_req_free(&rc);
     lyn_free(req);
     lyn_app_free(d);
-    return ok ? 0 : 1;
+    return threw ? DEMO_THREW : ok ? 0 : 1;
 }
 
-/* This program: lyncb, or a test program that knows studio:demo too */
-static bool own_path(char *out, size_t cap) {
+/* The memory a process uses, in bytes; 0: not known */
+static int64_t memory_of(pid_t pid) {
 #if defined(__APPLE__)
-    uint32_t room = (uint32_t)cap;
-    return _NSGetExecutablePath(out, &room) == 0;
+    struct rusage_info_v0 u;
+    return proc_pid_rusage(pid, RUSAGE_INFO_V0, (rusage_info_t *)&u) == 0 ? (int64_t)u.ri_phys_footprint : 0;
 #else
-    return (size_t)snprintf(out, cap, "/proc/self/exe") < cap && access(out, X_OK) == 0;
+    char p[64];
+    snprintf(p, sizeof(p), "/proc/%ld/statm", (long)pid);
+    FILE *f = fopen(p, "r");
+    long all = 0, resident = 0;
+    int got = f ? fscanf(f, "%ld %ld", &all, &resident) : 0;
+    if (f) fclose(f);
+    return got == 2 ? (int64_t)resident * sysconf(_SC_PAGESIZE) : 0;
 #endif
+}
+
+static bool has_ended(pid_t pid) {
+    siginfo_t info;
+    memset(&info, 0, sizeof(info));
+    return waitid(P_PID, (id_t)pid, &info, WEXITED | WNOHANG | WNOWAIT) != 0 || info.si_pid == pid;
 }
 
 /* What the process gets of this one's environment: what cobc and the C compiler need, nothing of the app's */
@@ -1431,38 +1561,35 @@ static bool demo_may_have(const char *entry) {
 static int run_apart(const char *dir, LynBuf *out, LynBuf *says) {
     char self[PATH_MAX], tmp[PATH_MAX];
     int o[2], e[2];
-    if (!own_path(self, sizeof(self))) { lynbuf_puts(says, "lyncb doesn't find itself\n"); return DEMO_ENDED; }
-    /* a home, a temporary folder and a working folder of its own: ~/.ssh, ~/.netrc and the app's files aren't where it looks */
-    if ((size_t)snprintf(tmp, sizeof(tmp), "%s/tmp", dir) >= sizeof(tmp) || !delete_tree(tmp) || !lyn_mkdir_p(tmp)) return DEMO_ENDED;
+    if (!lyn_own_path(self, sizeof(self))) { lynbuf_puts(says, LYN_TOOL " doesn't find itself\n"); return DEMO_ENDED; }
+    /* a home and a temporary folder of its own: ~/.ssh, ~/.netrc and what others keep there aren't where it looks */
+    if ((size_t)snprintf(tmp, sizeof(tmp), "%s/tmp", dir) >= sizeof(tmp) || !lyn_delete_tree(tmp) || !lyn_mkdir_p(tmp)) return DEMO_ENDED;
     if (pipe(o) != 0) return DEMO_ENDED;
     if (pipe(e) != 0) { close(o[0]); close(o[1]); return DEMO_ENDED; }
     size_t n = 0, cap = 8;
     for (char **v = environ; v && *v; v++) cap++;
     char **envp = (char **)calloc(cap, sizeof(char *));
-    for (char **v = environ; v && *v && n + 3 < cap; v++)
-        if (demo_may_have(*v)) envp[n++] = lyn_strdup(*v);
+    for (char **v = environ; v && *v; v++) if (demo_may_have(*v)) envp[n++] = lyn_strdup(*v);
     for (int i = 0; i < 2; i++) {
         size_t room = strlen(tmp) + 8;
         envp[n] = (char *)malloc(room);
         snprintf(envp[n++], room, "%s=%s", i ? "TMPDIR" : "HOME", tmp);
     }
     envp[n] = NULL;
-    char *const argv[] = {"lyncb", "studio:demo", (char *)dir, NULL};
-    long fds_max = sysconf(_SC_OPEN_MAX);
-    if (fds_max < 256 || fds_max > 65536) fds_max = 65536;
+    char *const argv[] = {LYN_TOOL, "studio:demo", (char *)dir, NULL};
     fflush(NULL);
     pid_t pid = fork();
     if (pid == 0) {
         setpgid(0, 0); /* it and what it starts are stopped together */
         dup2(o[1], STDOUT_FILENO);
         dup2(e[1], STDERR_FILENO);
-        int null = open("/dev/null", O_RDONLY);
+        int null = open("/dev/null", O_RDONLY); /* (ACCEPT reads nothing) */
         if (null >= 0) dup2(null, STDIN_FILENO);
-        for (int fd = 3; fd < (int)fds_max; fd++) close(fd); /* the app's connections and its database */
-        if (chdir(tmp) != 0) _exit(DEMO_ENDED);
-        execve(self, argv, envp);
+        close_rest(3);
+        if (chdir(tmp) == 0) execve(self, argv, envp);
         _exit(127);
     }
+    if (pid > 0) setpgid(pid, pid); /* (whoever of the two is first) */
     close(o[1]);
     close(e[1]);
     while (n) free(envp[--n]);
@@ -1472,33 +1599,36 @@ static int run_apart(const char *dir, LynBuf *out, LynBuf *says) {
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
     time_t until = now.tv_sec + DEMO_SECONDS;
-    bool stop = pid < 0, large = false, ended = false;
-    int st = 0, quiet = 0;
-    /* until both pipes close, or it has ended and what it wrote is read (a program it left behind may keep them open) */
-    while (!stop && (fds[0].fd >= 0 || fds[1].fd >= 0) && quiet < 2) {
+    bool large = false, heavy = false, stop = pid < 0 || !demo_runs(pid);
+    while (!stop && (fds[0].fd >= 0 || fds[1].fd >= 0)) {
         clock_gettime(CLOCK_MONOTONIC, &now);
         if (now.tv_sec >= until) { stop = true; break; }
-        if (!ended && waitpid(pid, &st, WNOHANG) == pid) ended = true;
-        int ready = poll(fds, 2, ended ? 0 : 200);
-        if (ready < 0 && errno != EINTR) break;
-        if (ended && ready == 0) quiet++;
+        if (memory_of(pid) > DEMO_MEMORY) { stop = heavy = true; break; }
+        bool ended = has_ended(pid);
+        int more = poll(fds, 2, ended ? 0 : 100);
+        if ((more < 0 && errno != EINTR) || (ended && more == 0)) break; /* (a program it left behind may still have the pipes) */
         for (int i = 0; i < 2; i++) {
             if (fds[i].fd < 0 || !fds[i].revents) continue;
             char buf[8192];
             ssize_t got = read(fds[i].fd, buf, sizeof(buf));
-            if (got > 0) {
-                if (into[i]->len + (size_t)got <= DEMO_MAX) lynbuf_append(into[i], buf, (size_t)got);
-                else stop = large = true;
-            } else if (got == 0 || errno != EINTR) fds[i].fd = -1;
+            if (got > 0) { if (into[i]->len + (size_t)got <= DEMO_MAX) lynbuf_append(into[i], buf, (size_t)got); else stop = large = true; }
+            else if (got == 0 || errno != EINTR) fds[i].fd = -1;
         }
     }
     close(o[0]);
     close(e[0]);
     if (pid < 0) return DEMO_ENDED;
-    kill(-pid, SIGKILL); /* it, and whatever it started and left behind */
-    if (!ended) while (waitpid(pid, &st, 0) < 0 && errno == EINTR) { }
-    delete_tree(tmp);
-    if (stop) return large ? DEMO_LARGE : DEMO_SLOW;
+    int st = 0;
+    for (int i = 0; !stop && i < 20 && !has_ended(pid); i++) { /* its page is out: it ends in a moment */
+        struct timespec t = {0, 50000000L};
+        nanosleep(&t, NULL);
+    }
+    kill(-pid, SIGKILL); /* also what it left behind */
+    bool over = !demo_runs(0);
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) { }
+    lyn_delete_tree(tmp);
+    if (over) return DEMO_STOPPED;
+    if (stop) return heavy ? DEMO_HEAVY : large ? DEMO_LARGE : DEMO_SLOW;
     return WIFEXITED(st) ? WEXITSTATUS(st) : WIFSIGNALED(st) && WTERMSIG(st) == SIGALRM ? DEMO_SLOW : DEMO_ENDED;
 }
 
@@ -1510,34 +1640,14 @@ static void clean_demos(const char *all, const char *but) {
     while ((de = readdir(d))) {
         char p[PATH_MAX];
         struct stat st;
-        if (strncmp(de->d_name, "StudioDemo", 10) != 0 || strncmp(de->d_name, but, strlen(but)) == 0) continue;
-        if ((size_t)snprintf(p, sizeof(p), "%s/%s", all, de->d_name) < sizeof(p) && lstat(p, &st) == 0 && time(NULL) - st.st_mtime > DEMO_KEPT) {
-            if (S_ISDIR(st.st_mode)) delete_tree(p);
-            else unlink(p);
-        }
+        if (strncmp(de->d_name, "StudioDemo", 10) != 0 || strcmp(de->d_name, but) == 0) continue;
+        if ((size_t)snprintf(p, sizeof(p), "%s/%s", all, de->d_name) < sizeof(p) && lstat(p, &st) == 0 && time(NULL) - st.st_mtime > DEMO_KEPT) lyn_delete_tree(p);
     }
     closedir(d);
 }
 
-/* One run of a demo at a time (also between this server's threads): the next waits for it, then finds it compiled */
-static int demo_lock(const char *path) {
-    int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-    if (fd < 0) return -1;
-    struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    time_t until = now.tv_sec + DEMO_SECONDS;
-    while (flock(fd, LOCK_EX | LOCK_NB) != 0) {
-        clock_gettime(CLOCK_MONOTONIC, &now);
-        if (now.tv_sec >= until) { close(fd); return -2; }
-        struct timespec t = {0, 100000000L};
-        nanosleep(&t, NULL);
-    }
-    futimens(fd, NULL); /* clean_demos keeps it while it is in use */
-    return fd;
-}
-
-/* What the browser is told about everything ui/remote/demo answers, errors too: another's code runs in an origin of its
- * own, where it reaches neither Studio nor the app, also when its address is opened outside of Studio's frame. */
+/* What the browser is told about everything ui/remote/demo answers: another's code runs in an origin of its own, where it
+ * reaches neither Studio nor the app, also when its address is opened outside of Studio's frame. And the frame may show it. */
 static void demo_headers(LynHttpResponse *resp) {
     lyn_obj_set_str(resp->headers, "Content-Security-Policy", "sandbox allow-scripts; frame-ancestors 'self'; form-action 'none'; base-uri 'none'");
     lyn_obj_set_str(resp->headers, "X-Frame-Options", "SAMEORIGIN");
@@ -1546,14 +1656,32 @@ static void demo_headers(LynHttpResponse *resp) {
     lyn_obj_set_str(resp->headers, "Cache-Control", "no-store");
 }
 
-static void demo_text(LynHttpResponse *resp, int status, const char *text, size_t len) {
-    lyn_http_resp_set_body(resp, status, "text/plain; charset=utf-8", text, len);
-    demo_headers(resp);
+/* Whoever waits for a turn or has it doesn't hold the app's lock. false: no turn within half a minute. */
+static bool demo_turn(bool *let_go) {
+    struct timespec until;
+    clock_gettime(CLOCK_REALTIME, &until);
+    until.tv_sec += DEMO_WAITS;
+    *let_go = lyn_cobol_let_go();
+    pthread_mutex_lock(&g_demo_mu);
+    while (g_demo_busy && pthread_cond_timedwait(&g_demo_free, &g_demo_mu, &until) == 0) { }
+    bool mine = !g_demo_busy;
+    if (mine) g_demo_busy = true;
+    pthread_mutex_unlock(&g_demo_mu);
+    if (!mine && *let_go) lyn_cobol_lock();
+    return mine;
 }
 
-/* The component and its demo page, compiled as an app of their own (in .lyn-cache/studio-demos/) and drawn by a
- * process of its own (run_apart). Their namespaces are made unique, so no program of theirs meets one of the app's. */
-static void api_demo(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
+static void demo_done(bool let_go) {
+    pthread_mutex_lock(&g_demo_mu);
+    g_demo_busy = false;
+    pthread_cond_signal(&g_demo_free);
+    pthread_mutex_unlock(&g_demo_mu);
+    if (let_go) lyn_cobol_lock();
+}
+
+/* The component and its demo page, compiled as an app of their own (in .lyn-cache/studio-demos/) and drawn; the
+ * page runs in Studio's frame. */
+static void run_demo(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
     const LynVal *q = lyn_obj_get(rc->req, "query");
     char repo[256], branch[256], err[600] = "";
     repo_branch(q, repo, sizeof(repo), branch, sizeof(branch));
@@ -1562,7 +1690,7 @@ static void api_demo(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
     if (!*file || !*demo) text_err = "Both file and demo parameters are required";
     else if (!valid_repo(repo) || !valid_branch(branch)) text_err = "Invalid repository or branch";
     if (text_err) {
-        demo_text(resp, 400, text_err, strlen(text_err));
+        lyn_http_resp_set_body(resp, 400, "text/plain; charset=utf-8", text_err, strlen(text_err));
         free(file); free(demo);
         return;
     }
@@ -1571,67 +1699,55 @@ static void api_demo(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
     const char *commit = cp ? lyn_obj_get_str(cp, "commit", "") : "";
     LynVal *dp = cp ? remote_preview(demo, repo, is_sha(commit) ? commit : branch, err, sizeof(err)) : NULL;
     if (!cp || !dp) {
-        demo_text(resp, 500, err, strlen(err));
+        lyn_http_resp_set_body(resp, 500, "text/plain; charset=utf-8", err, strlen(err));
         lyn_free(cp); lyn_free(dp); free(file); free(demo);
         return;
     }
-    char key[1200], hex[65], ns[64], all[PATH_MAX], dir[PATH_MAX], p[PATH_MAX];
+    char key[1200], hex[65], ns[64], dir[PATH_MAX], p[PATH_MAX];
     snprintf(key, sizeof(key), "%s@%s:%s:%s:%s:%s", repo, branch, file, demo, lyn_obj_get_str(cp, "sha256", ""), lyn_obj_get_str(dp, "sha256", ""));
     lyn_sha256_hex((const uint8_t *)key, strlen(key), hex);
     snprintf(ns, sizeof(ns), "StudioDemo%.12s", hex);
-    snprintf(all, sizeof(all), "%s/studio-demos", app->paths->cache);
-    bool ok = lyn_mkdir_p(all);
-    char *real = ok ? realpath(all, NULL) : NULL; /* the process works in a folder of its own */
-    if (real) snprintf(all, sizeof(all), "%s", real);
-    free(real);
-    clean_demos(all, ns);
-    snprintf(dir, sizeof(dir), "%s/%s", all, ns);
+    bool let_go = false;
+    if (!demo_turn(&let_go)) {
+        const char *m = "Other demos are still being made: open this one again in a moment.";
+        lyn_http_resp_set_body(resp, 503, "text/plain; charset=utf-8", m, strlen(m));
+        lyn_free(cp); lyn_free(dp); free(file); free(demo);
+        return;
+    }
+    char *cache = realpath(app->paths->cache, NULL); /* the process works in a folder of its own */
+    snprintf(dir, sizeof(dir), "%s/studio-demos", cache ? cache : app->paths->cache);
+    clean_demos(dir, ns);
+    snprintf(dir, sizeof(dir), "%s/studio-demos/%s", cache ? cache : app->paths->cache, ns);
+    free(cache);
     char comp_ns[96], page_ns[96];
     snprintf(comp_ns, sizeof(comp_ns), "%s.Components", ns);
     snprintf(page_ns, sizeof(page_ns), "%s.Pages", ns);
-    char *comp_src = with_namespace(lyn_obj_get_str(cp, "source", ""), comp_ns);
-    char *page_raw = with_namespace(lyn_obj_get_str(dp, "source", ""), page_ns);
+    char *comp_src = with_namespace(lyn_obj_get_str(cp, "source", ""), comp_ns), *page_raw = with_namespace(lyn_obj_get_str(dp, "source", ""), page_ns);
     /* the demo uses the component's namespace instead of the one it was written for */
     LynBuf page_src;
     lynbuf_init(&page_src);
+    lynbuf_puts(&page_src, "");
     for (const char *line = page_raw; *line;) {
         const char *end = strchr(line, '\n');
         size_t len = end ? (size_t)(end - line + 1) : strlen(line);
-        const char *s = line;
-        while (s < line + len && (*s == ' ' || *s == '\t')) s++;
-        if (strncmp(s, "*> @Use(", 8) == 0) lynbuf_appendf(&page_src, "*> @Use(\"%s\")\n", comp_ns);
+        const char *at = line;
+        while (at < line + len && (*at == ' ' || *at == '\t')) at++;
+        if (strncmp(at, "*> @Use(", 8) == 0) lynbuf_appendf(&page_src, "*> @Use(\"%s\")\n", comp_ns);
         else lynbuf_append(&page_src, line, len);
         line += len;
     }
     free(page_raw);
-    lyn_free(cp);
-    lyn_free(dp);
-    free(demo);
     char stem[128];
     stem_of(file, stem, sizeof(stem));
-    free(file);
-    ok = ok && safe_name(stem);
-    /* one run of this demo at a time; others are drawn meanwhile, and the app answers */
-    snprintf(p, sizeof(p), "%s.lock", dir);
-    lyn_cobol_unlock();
-    int lock = ok ? demo_lock(p) : -1;
-    if (lock == -2) {
-        lyn_cobol_lock();
-        free(comp_src);
-        lynbuf_free(&page_src);
-        const char *m = "This demo is still running. Try again in a moment.";
-        demo_text(resp, 500, m, strlen(m));
-        return;
-    }
-    ok = ok && lock >= 0;
+    bool ok = safe_name(stem);
     snprintf(p, sizeof(p), "%s/ui/components", dir);
     ok = ok && lyn_mkdir_p(p);
-    snprintf(p, sizeof(p), "%s/ui/components/%s.lyncb", dir, stem);
+    snprintf(p, sizeof(p), "%s/ui/components/%s" LYN_EXT, dir, stem);
     ok = ok && lyn_write_file_atomic(p, comp_src, strlen(comp_src), 0644);
     snprintf(p, sizeof(p), "%s/ui/pages", dir);
     ok = ok && lyn_mkdir_p(p);
-    snprintf(p, sizeof(p), "%s/ui/pages/Index.lyncb", dir);
-    ok = ok && lyn_write_file_atomic(p, page_src.data ? page_src.data : "", page_src.len, 0644);
+    snprintf(p, sizeof(p), "%s/ui/pages/Index" LYN_EXT, dir);
+    ok = ok && lyn_write_file_atomic(p, page_src.data, page_src.len, 0644);
     snprintf(p, sizeof(p), "%s/lyn.json", dir);
     ok = ok && lyn_write_file_atomic(p, "{\"name\": \"Demo\", \"sources\": [\"ui\"]}\n", 37, 0644);
     snprintf(p, sizeof(p), "%s/.env", dir);
@@ -1643,22 +1759,26 @@ static void api_demo(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
     }
     free(comp_src);
     lynbuf_free(&page_src);
+    lyn_free(cp);
+    lyn_free(dp);
+    free(file);
+    free(demo);
     LynBuf doc, says;
     lynbuf_init(&doc);
     lynbuf_init(&says);
-    int code = ok ? run_apart(dir, &doc, &says) : -1;
-    if (code == 0 && !doc.len) code = DEMO_ENDED; /* STOP RUN, or an end of its own before the page */
-    if (lock >= 0) close(lock); /* and so unlocked */
-    lyn_cobol_lock();
+    int code = ok ? run_apart(dir, &doc, &says) : 0;
+    if (ok && code == 0 && !doc.len) code = DEMO_ENDED; /* STOP RUN, or an end of its own before the page */
+    demo_done(let_go);
+    if (!ok) { const char *m = "The demo can't be written to the cache folder"; lyn_http_resp_set_body(resp, 500, "text/plain; charset=utf-8", m, strlen(m)); return; }
     if (code != 0) {
-        const char *why = code < 0 ? "The demo can't be written to .lyn-cache\n" : code == DEMO_BROKEN ? "The demo doesn't compile:\n"
-                        : code == DEMO_SLOW ? "The demo took too long: it was stopped.\n" : code == DEMO_LARGE ? "The demo printed more than 4 MB: it was stopped.\n"
-                        : "The demo ended before its page was done.\n";
+        const char *why = code == DEMO_BROKEN ? "The demo doesn't compile:\n" : code == DEMO_THREW ? "The demo stopped with an error:\n" : code == DEMO_OPEN ? "The demo wasn't run: it can't be kept from the network, files and other programs here.\n" : code == DEMO_SLOW ? "The demo took too long: it was stopped.\n" : code == DEMO_LARGE ? "The demo printed more than 4 MB: it was stopped.\n"
+                        : code == DEMO_HEAVY ? "The demo used more than 512 MB of memory: it was stopped.\n"
+                        : code == DEMO_STOPPED ? "The server stopped or started again meanwhile: open the demo again.\n" : "The demo ended before its page was done.\n";
         LynBuf m;
         lynbuf_init(&m);
         lynbuf_puts(&m, why);
         lynbuf_append(&m, says.data ? says.data : "", says.len < 8000 ? says.len : 8000);
-        demo_text(resp, 500, m.data, m.len);
+        lyn_http_resp_set_body(resp, 500, "text/plain; charset=utf-8", m.data, m.len);
         lynbuf_free(&m); lynbuf_free(&doc); lynbuf_free(&says);
         return;
     }
@@ -1674,20 +1794,24 @@ static void api_demo(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
     lynbuf_free(&doc);
     lynbuf_free(&says);
     lyn_http_resp_set_body(resp, 200, "text/html; charset=utf-8", out.data, out.len);
-    demo_headers(resp);
     lynbuf_free(&out);
 }
 
+static void api_demo(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
+    demo_headers(resp);
+    run_demo(app, rc, resp);
+}
+
 void lyn_studio_ui(LynApp *app, LynReqCtx *rc, const char *a, LynHttpResponse *resp) {
-    if (!app->paths) { fail(resp, 500, "The project's folders aren't known"); return; }
+    if (!app->paths) { fail(app, resp, 500, "The project's folders aren't known"); return; }
     if (strcmp(a, "ui/catalog") == 0) api_catalog(app, resp);
     else if (strcmp(a, "ui/add") == 0) api_add(app, rc, resp);
     else if (strcmp(a, "ui/export") == 0) api_export(app, rc, resp);
     else if (strcmp(a, "ui/install") == 0) api_install(app, rc, resp);
     else if (strcmp(a, "ui/crud") == 0) api_crud(app, rc, resp);
     else if (strcmp(a, "ui/remote") == 0) api_remote(app, rc, resp);
-    else if (strcmp(a, "ui/remote/preview") == 0) api_preview(rc, resp);
+    else if (strcmp(a, "ui/remote/preview") == 0) api_preview(app, rc, resp);
     else if (strcmp(a, "ui/remote/install") == 0) api_remote_install(app, rc, resp);
     else if (strcmp(a, "ui/remote/demo") == 0) api_demo(app, rc, resp);
-    else fail(resp, 404, "Unknown studio endpoint");
+    else fail(app, resp, 404, "Unknown studio endpoint");
 }

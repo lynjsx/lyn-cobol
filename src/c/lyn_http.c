@@ -777,6 +777,8 @@ static bool profiled(const LynApp *app, const char *path) {
            strcmp(path, "/_lyn/hmr") != 0 && strcmp(path, "/_lyn/health") != 0 && strncmp(path, "/_lyn/assets/", 13) != 0;
 }
 
+enum { MASKED_BYTES = 64 * 1024 };
+
 /* What Studio shows of a request, made while its context is still there (durationMs and the response come later).
  * secrets: the values hidden from it, to hide them again in the response */
 static LynVal *profile_entry(LynApp *app, LynReqCtx *rc, LynVal *req, size_t queries_before, LynVal *secrets) {
@@ -803,6 +805,8 @@ static LynVal *profile_entry(LynApp *app, LynReqCtx *rc, LynVal *req, size_t que
     lyn_obj_set(params, "route", lyn_sanitize(lyn_obj_get(req, "params"), 0));
     LynVal *body = lyn_profile_body(secrets, app, req);
     bool rpc = body->type == LYN_OBJ && (lyn_obj_has(body, "fn") || lyn_obj_has(body, "batch"));
+    size_t most = MASKED_BYTES;
+    lyn_profile_mask(app, body, &most);
     lyn_obj_set(params, "rpc", rpc ? lyn_clone(body) : lyn_null());
     lyn_obj_set(params, "body", body);
     const char *path = lyn_obj_get_str(req, "path", "/");
@@ -821,13 +825,16 @@ static LynVal *profile_entry(LynApp *app, LynReqCtx *rc, LynVal *req, size_t que
     lyn_obj_set_str(e, "ip", lyn_obj_get_str(req, "ip", ""));
     lyn_obj_set(e, "route", route ? lyn_sanitize(route, 0) : lyn_null());
     lyn_obj_set(e, "params", params);
-    lyn_obj_set(e, "headers", lyn_profile_headers(secrets, lyn_obj_get(req, "headers")));
+    LynVal *sent = lyn_profile_headers(secrets, lyn_obj_get(req, "headers"));
+    most = MASKED_BYTES;
+    lyn_profile_mask(app, sent, &most);
+    lyn_obj_set(e, "headers", sent);
     LynVal *ctx = lyn_obj();
     LynVal *user = rc && rc->user ? lyn_clone(rc->user) : lyn_null();
     lyn_db_drop_secrets(user);
     lyn_obj_set(ctx, "user", lyn_sanitize(user, 0));
     lyn_free(user);
-    lyn_obj_set_bool(ctx, "isImpersonating", rc && lyn_session_get(&rc->session, "_lyn_impersonator") != NULL);
+    lyn_obj_set_bool(ctx, "isImpersonating", rc && lyn_session_get(&rc->session, "_lyn_impersonator_id") != NULL);
     lyn_obj_set(ctx, "values", lyn_obj()); /* COBOL has no context on the server: a request's values are in fields */
     lyn_obj_set(e, "context", ctx);
     /* The statements of this request: the ones logged after it began (the first 50 shown) */
@@ -836,15 +843,16 @@ static LynVal *profile_entry(LynApp *app, LynReqCtx *rc, LynVal *req, size_t que
     size_t count = 0;
     if (app->db && app->db->query_log) {
         count = app->db->query_count - queries_before;
-        for (size_t i = 0; i < lyn_arr_len(app->db->query_log); i++) {
+        size_t len = lyn_arr_len(app->db->query_log); /* (it keeps the last ones only) */
+        for (size_t i = count < len ? len - count : 0; i < len; i++) {
             const LynVal *q = lyn_arr_get(app->db->query_log, i);
-            if ((size_t)lyn_obj_get_int(q, "seq", 0) <= queries_before) continue;
             double ms = lyn_obj_get_double(q, "ms", 0);
             sql_ms += ms;
             if (lyn_arr_len(queries) >= 50) continue;
-            LynVal *o = lyn_profile_query(secrets, q);
+            LynVal *o = lyn_profile_query(secrets, app->db, q);
             lyn_obj_set_int(o, "rows", lyn_obj_get_int(q, "rows", 0));
             lyn_obj_set_double(o, "durationMs", (double)(int64_t)(ms * 100 + 0.5) / 100);
+            lyn_obj_set_double(o, "time", lyn_obj_get_double(q, "time", 0));
             lyn_arr_push(queries, o);
         }
     }
@@ -873,10 +881,16 @@ static void profile_finish(LynApp *app, LynVal *e, const LynVal *secrets, const 
     for (size_t i = 0; resp->headers && i < resp->headers->u.o.len; i++)
         lyn_obj_set(rh, resp->headers->u.o.entries[i].key, lyn_clone(resp->headers->u.o.entries[i].val));
     if (lyn_arr_len(resp->set_cookies)) lyn_obj_set_str(rh, "Set-Cookie", "");
-    lyn_obj_set(r, "headers", lyn_profile_headers(secrets, rh)); /* Location may have a token */
+    LynVal *given = lyn_profile_headers(secrets, rh); /* Location may have a token */
+    size_t most = MASKED_BYTES;
+    lyn_profile_mask(app, given, &most);
+    lyn_obj_set(r, "headers", given);
     lyn_free(rh);
     bool text = resp->ctype && (strstr(resp->ctype, "json") || strncmp(resp->ctype, "text/", 5) == 0);
-    lyn_obj_set(r, "preview", text ? lyn_profile_preview(secrets, resp->body, resp->body_len, resp->ctype) : lyn_null());
+    LynVal *preview = text ? lyn_profile_preview(secrets, resp->body, resp->body_len, resp->ctype) : lyn_null();
+    most = MASKED_BYTES;
+    if (text && (strstr(resp->ctype, "json") || strncmp(resp->ctype, "text/plain", 10) == 0)) lyn_profile_mask(app, preview, &most); /* (in HTML and CSS a : and an @ are something else) */
+    lyn_obj_set(r, "preview", preview);
     lyn_obj_set(e, "response", r);
     const char *err = NULL;
     LynVal *parsed = NULL;

@@ -20,9 +20,9 @@ typedef struct {
     void           *hook_ud;
     LynVal         *query_log;     /* profiler ring buffer (dev) */
     bool            log_queries;
-    size_t          query_count;   /* every statement logged so far; query_log keeps the last ones */
     bool            quiet;         /* no log line for a failing statement (tests that mean it to fail) */
     char            last_err[512];
+    size_t          query_count; /* all that were logged; query_log keeps the last ones */
 } LynDb;
 
 LynDb  *lyn_db_open(const char *path);
@@ -38,12 +38,22 @@ int64_t lyn_db_last_insert_id(LynDb *db);
 int64_t lyn_db_changes(LynDb *db);
 bool    lyn_db_end_request(LynDb *db);
 bool    lyn_db_is_secret_column(const char *name);
+/* INSERT INTO accounts VALUES (?, ?): it names no column, and one of the table's is a secret. Not in the query log. */
+bool    lyn_db_fills_a_secret(LynDb *db, const char *sql);
 void    lyn_db_drop_secrets(LynVal *row_or_rows);
 bool    lyn_db_begin(LynDb *db);
 bool    lyn_db_commit(LynDb *db);
 bool    lyn_db_rollback(LynDb *db);
 LynVal *lyn_db_tables(LynDb *db);
+/* Studio's profiler shows so many characters of a statement. A little more is kept: secrets are taken out before it is cut. */
+#define LYN_SQL_SHOWN 100000
+/* The bytes that the first so many characters of a text have */
+size_t  lyn_utf8_bytes(const char *s, size_t len, size_t characters);
+/* No file of SQLite, a schema with a mistake, a disk that fails: db->last_err says why. An empty database can be read. */
+bool    lyn_db_unreadable(LynDb *db);
 LynVal *lyn_db_table_info(LynDb *db, const char *table);
+/* A table's or column's name as SQL takes it: users stays, order-items and order (a word of SQL) get quotes (free it) */
+char   *lyn_db_name(const char *name);
 
 /* Migrations */
 typedef struct {
@@ -53,18 +63,18 @@ typedef struct {
 } LynMigration;
 
 bool    lyn_migrator_init(LynDb *db);
-/* Runs the .sql files of dir that haven't run (one batch), or with back undoes the last batch; the names, or NULL
- * with the reason in db->last_err */
+int     lyn_migrator_run(LynDb *db, const LynMigration *migs, size_t count);
+bool    lyn_migrator_rollback(LynDb *db, const LynMigration *migs, size_t count);
+/* The files *.sql of a folder, in the order of their names. What stands after a line "-- down" undoes a file.
+ * Runs what hasn't run yet, or undoes the last batch. Gives the names, or NULL (db->last_err): then nothing has changed. */
 LynVal *lyn_migrate_dir(LynDb *db, const char *dir, bool back);
 /* [{migration, status: "ran"|"pending", batch, ran_at}] */
 LynVal *lyn_migrate_dir_status(LynDb *db, const char *dir);
-/* One statement that only reads (SELECT, WITH, VALUES, EXPLAIN, PRAGMA without =), or NULL with why; *refused
- * when it was refused for being more than that, rather than for a mistake */
-LynVal *lyn_db_query_readonly(LynDb *db, const char *sql, char *why, size_t cap, bool *refused);
-/* Any SQL (one or more statements); the rows it changed */
+/* One statement that only reads (SELECT, WITH, VALUES, EXPLAIN, a PRAGMA without =), or NULL with why. *refused: it
+ * isn't one, so nothing was run; otherwise it has a mistake or takes too long. The first keep rows; count: of all. */
+LynVal *lyn_db_query_readonly(LynDb *db, const char *sql, size_t keep, int64_t *count, char *why, size_t cap, bool *refused);
+/* Any SQL, one statement or more; *affected: the rows it changed */
 bool    lyn_db_run_sql(LynDb *db, const char *sql, int64_t *affected, char *why, size_t cap);
-int     lyn_migrator_run(LynDb *db, const LynMigration *migs, size_t count);
-bool    lyn_migrator_rollback(LynDb *db, const LynMigration *migs, size_t count);
 LynVal *lyn_migrator_status(LynDb *db, const LynMigration *migs, size_t count);
 
 /* ActiveRecord Model with H-27 Fail-Closed guarded = ["*"] */

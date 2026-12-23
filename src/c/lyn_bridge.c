@@ -217,6 +217,9 @@ int32_t lyn_c_cli_main(int32_t *argc_ptr, char *cmdline, int32_t *cmdlen_ptr) {
     } else if (strcmp(cmd, "studio:demo") == 0) { /* Studio's own: a remote demo, apart from the dev server */
         if (nargs < 2) { fprintf(stderr, "Usage: lyncb studio:demo <dir> (Studio starts it)\n"); rc = 1; }
         else rc = lyn_studio_print_demo(argv[1]);
+    } else if (strcmp(cmd, "schedule:run") == 0) { /* the same: Run now, with its result on descriptor 3 */
+        if (nargs != 4 || strcmp(argv[3], "--studio") != 0) { fprintf(stderr, "Usage: lyncb schedule:run <id> <dir> --studio (Studio starts it)\n"); rc = 1; }
+        else rc = lyn_schedule_run(argv[2], argv[1], 3);
     } else if (strcmp(cmd, "ui:list") == 0) {
         LynVal *cat = lyn_uikit_catalog();
         for (size_t i = 0; i < lyn_arr_len(cat); i++) {
@@ -253,8 +256,12 @@ int32_t lyn_c_cli_main(int32_t *argc_ptr, char *cmdline, int32_t *cmdlen_ptr) {
     } else if (strcmp(cmd, "queue:work") == 0) {
         bool once = false;
         const char *dir = ".";
-        for (int i = 1; i < nargs; i++) if (strcmp(argv[i], "--once") == 0) once = true; else dir = argv[i];
-        rc = lyn_queue_work(dir, once);
+        for (int i = 1; i < nargs && !rc; i++) {
+            if (strcmp(argv[i], "--once") == 0) once = true;
+            else if (argv[i][0] == '-') { fprintf(stderr, "queue:work doesn't know %s. Usage: lyncb queue:work [dir] [--once]\n", argv[i]); rc = 1; }
+            else dir = argv[i];
+        }
+        if (!rc) rc = lyn_queue_work(dir, once);
     } else if (strcmp(cmd, "queue:stats") == 0) {
         LynApp *app = open_app(nargs, argv, &rc);
         if (app) {

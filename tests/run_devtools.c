@@ -4,6 +4,7 @@
  * build/lyn_devtools_test, from the repository's folder. */
 #define _DEFAULT_SOURCE
 #define _DARWIN_C_SOURCE
+#include "lyn_activity.h"
 #include "lyn_val.h"
 #include "lyn_auth.h"
 #include "lyn_batteries.h"
@@ -15,6 +16,7 @@
 #include "lyn_http.h"
 #include "lyn_lsp.h"
 #include "lyn_project.h"
+#include "lyn_serve.h"
 #include "lyn_runtime_files.h"
 
 #include <libcob.h>
@@ -858,7 +860,7 @@ static void test_studio_overview(LynApp *app) {
     const LynVal *fw = lyn_obj_get(r.json, "framework");
     CHECK(has_keys(fw, "name,id,lang,version,fileExt,runtime,runtimeVersion,componentsRepo,keywords") && strcmp(lyn_obj_get_str(fw, "fileExt", ""), ".lyncb") == 0,
           "framework");
-    CHECK(lyn_arr_len(lyn_obj_get(r.json, "features")) == 24, "24 Studio features");
+    CHECK(lyn_arr_len(lyn_obj_get(r.json, "features")) == 28, "28 Studio features: %zu", lyn_arr_len(lyn_obj_get(r.json, "features")));
     done(&r);
 
     r = go(app, "POST", "/_lyn/studio/api/env/reveal", "{\"key\":\"APP_KEY\"}", NULL, STUDIO);
@@ -926,8 +928,9 @@ static void test_studio_auth(LynApp *app) {
           !lyn_obj_get_bool(r.json, "isImpersonating", true), "nobody signed in; the accounts listed");
     CHECK(!strstr(r.body, "password_hash") && !strstr(r.body, "pbkdf2") && !strstr(r.body, "TOKEN-ANN"), "without passwords or tokens: %.300s", r.body);
     done(&r);
-    static const char *const BAD[] = {"{}", "{\"id\":null}", "{\"id\":\"\"}", "{\"email\":\"\"}", "{\"email\":5}", "[]", "\"x\"", "nope", NULL};
+    static const char *const BAD[] = {"{}", "{\"id\":null}", "{\"id\":\"\"}", "{\"email\":\"\"}", "[]", "\"x\"", "nope", NULL};
     for (int i = 0; BAD[i]; i++) CHECK(status_of(app, "POST", "/_lyn/studio/api/impersonation/start", BAD[i], NULL, STUDIO) == 400, "start with %s: 400", BAD[i]);
+    CHECK(status_of(app, "POST", "/_lyn/studio/api/impersonation/start", "{\"email\":[5]}", NULL, STUDIO) == 422, "an email that is a list: 422");
     CHECK(status_of(app, "POST", "/_lyn/studio/api/impersonation/start", "{\"id\":99}", NULL, STUDIO) == 404, "an account that isn't there");
     CHECK(status_of(app, "POST", "/_lyn/studio/api/impersonation/start", "{\"id\":9007199254740993}", NULL, STUDIO) == 404, "an id beyond 2^53");
     CHECK(status_of(app, "POST", "/_lyn/studio/api/impersonation/start", "{\"email\":\"nobody@example.com\"}", NULL, STUDIO) == 404, "an email that isn't there");
@@ -936,7 +939,7 @@ static void test_studio_auth(LynApp *app) {
     keep(&cookie, &r);
     const LynVal *cu = lyn_obj_get(r.json, "currentUser");
     CHECK(r.status == 200 && strcmp(lyn_obj_get_str(cu, "name", ""), "Sam") == 0 && lyn_obj_get_bool(r.json, "isImpersonating", false) &&
-          lyn_obj_get(r.json, "impersonatorId")->type == LYN_NULL && !strstr(r.body, "pbkdf2"), "start as Sam (id as a string): %s", r.body);
+          strcmp(lyn_obj_get_str(r.json, "impersonatorId", ""), "studio") == 0 && !strstr(r.body, "pbkdf2"), "start as Sam (id as a string): %s", r.body);
     done(&r);
     r = go(app, "POST", "/_lyn/rpc", "{\"fn\":\"ADMIN-PING\",\"args\":[]}", cookie, HDR("X-Lyn-Rpc", "1"));
     done(&r);
@@ -1010,10 +1013,10 @@ static void test_studio_db(LynApp *app) {
     CHECK(lyn_obj_get_int(r.json, "page", 0) == 1 && lyn_obj_get_int(r.json, "perPage", 0) == 100, "page below 1 and perPage above 100");
     done(&r);
     r = go(app, "GET", "/_lyn/studio/api/db/rows?table=big&page=abc&perPage=0", NULL, NULL, NULL);
-    CHECK(lyn_obj_get_int(r.json, "page", 0) == 1 && lyn_obj_get_int(r.json, "perPage", 0) == 1, "page that isn't a number, perPage 0");
+    CHECK(lyn_obj_get_int(r.json, "page", 0) == 1 && lyn_obj_get_int(r.json, "perPage", 0) == 25, "page that isn't a number, perPage 0: as if not given");
     done(&r);
-    r = go(app, "GET", "/_lyn/studio/api/db/rows?table=big&page=99999999999999999999", NULL, NULL, NULL);
-    CHECK(r.status == 200 && lyn_arr_len(lyn_obj_get(r.json, "items")) == 0, "a page beyond 2^63: no rows, no error (%d)", r.status);
+    r = go(app, "GET", "/_lyn/studio/api/db/rows?table=big&page=9223372036854775807", NULL, NULL, NULL);
+    CHECK(r.status == 200 && lyn_arr_len(lyn_obj_get(r.json, "items")) == 0, "page 2^63-1: no rows, no error (%d)", r.status);
     done(&r);
     r = go(app, "GET", "/_lyn/studio/api/db/rows?table=empty", NULL, NULL, NULL);
     CHECK(r.status == 200 && lyn_arr_len(lyn_obj_get(r.json, "items")) == 0 && lyn_obj_get_int(r.json, "lastPage", 0) == 1, "an empty table");
@@ -1024,8 +1027,8 @@ static void test_studio_db(LynApp *app) {
     done(&r);
     r = go(app, "GET", "/_lyn/studio/api/db/rows?table=blobs", NULL, NULL, NULL);
     row = lyn_arr_get(lyn_obj_get(r.json, "items"), 0);
-    CHECK(r.status == 200 && r.json && row && lyn_obj_get(row, "n")->type == LYN_NULL && lyn_obj_get(row, "big")->type == LYN_INT &&
-          lyn_obj_get(row, "big")->u.i == INT64_MAX && strstr(r.body, "9223372036854775807"), "a BLOB, NULL and 2^63-1 come back as valid JSON: %s", r.body);
+    CHECK(r.status == 200 && r.json && row && lyn_obj_get(row, "n")->type == LYN_NULL && strcmp(lyn_obj_get_str(row, "big", ""), "9223372036854775807") == 0 &&
+          strcmp(lyn_obj_get_str(row, "data", ""), "binary, 3 bytes: 0x00ff41") == 0, "a BLOB as a text that says so, NULL, and 2^63-1 as a text (JavaScript would round it): %s", r.body);
     done(&r);
     r = go(app, "GET", "/_lyn/studio/api/db/rows?table=users", NULL, NULL, NULL);
     CHECK(r.status == 200 && lyn_arr_len(lyn_obj_get(r.json, "items")) == 3 && !strstr(r.body, "pbkdf2") && !strstr(r.body, "TOKEN-ANN"),
@@ -1065,10 +1068,10 @@ static void test_studio_db(LynApp *app) {
     done(&r);
     r = go(app, "POST", "/_lyn/studio/api/db/query", "{\"sql\":\"SELECT 9007199254740993 AS big, '9007199254740993' AS s, x'00' AS b\"}", NULL, STUDIO);
     row = lyn_arr_get(lyn_obj_get(r.json, "rows"), 0);
-    CHECK(r.status == 200 && row && lyn_obj_get(row, "big")->type == LYN_INT && lyn_obj_get(row, "big")->u.i == 9007199254740993LL &&
-          strcmp(lyn_obj_get_str(row, "s", ""), "9007199254740993") == 0, "2^53+1 stays exact, as a number and as a string: %s", r.body);
+    CHECK(r.status == 200 && row && strcmp(lyn_obj_get_str(row, "big", ""), "9007199254740993") == 0 &&
+          strcmp(lyn_obj_get_str(row, "s", ""), "9007199254740993") == 0, "2^53+1 stays exact, as a text: %s", r.body);
     done(&r);
-    static const char *const EMPTY[] = {"{}", "{\"sql\":\"\"}", "{\"sql\":\"   \"}", "{\"sql\":null}", "{\"sql\":5}", "", "  \n", NULL};
+    static const char *const EMPTY[] = {"{}", "{\"sql\":\"\"}", "{\"sql\":\"   \"}", "{\"sql\":null}", "", "  \n", NULL};
     for (int i = 0; EMPTY[i]; i++) {
         r = go(app, "POST", "/_lyn/studio/api/db/query", EMPTY[i], NULL, STUDIO);
         CHECK(r.status == 400 && strcmp(err_of(&r), "SQL query is required") == 0, "db/query with %s: 400 (%d %s)", EMPTY[i], r.status, r.body);
@@ -1095,7 +1098,7 @@ static void test_studio_db(LynApp *app) {
         char b[400];
         snprintf(b, sizeof(b), "{\"sql\":\"%s\"}", FAILING[i]);
         r = go(app, "POST", "/_lyn/studio/api/db/query", b, NULL, STUDIO);
-        CHECK(r.status == 400, "a read that fails: 400 (%s): %s", FAILING[i], r.body);
+        CHECK(r.status == 500 && *err_of(&r), "a read that fails: 500 (%s): %s", FAILING[i], r.body);
         done(&r);
         CHECK(lyn_db_exec(app->db, "CREATE TABLE IF NOT EXISTS after_failed_read (n INTEGER)", NULL) >= 0 &&
               lyn_db_exec(app->db, "INSERT INTO after_failed_read VALUES (1)", NULL) == 1, "and the app's connection still writes");
@@ -1111,8 +1114,8 @@ static void test_studio_db(LynApp *app) {
     CHECK(status_of(app, "POST", "/_lyn/studio/api/db/query", deep.data, NULL, STUDIO) == 400, "a body nested 5000 deep: 400, no crash");
     lynbuf_free(&deep);
     r = go(app, "POST", "/_lyn/studio/api/db/query", "{\"sql\":\"SELECT '\xff\xfe' AS x\"}", NULL, STUDIO);
-    CHECK(r.status == 200 && strcmp(lyn_obj_get_str(lyn_arr_get(lyn_obj_get(r.json, "rows"), 0), "x", ""), "\xef\xbf\xbd\xef\xbf\xbd") == 0,
-          "bytes that aren't UTF-8 come back as U+FFFD, valid JSON: %s", r.body);
+    CHECK(r.status == 200 && strcmp(lyn_obj_get_str(lyn_arr_get(lyn_obj_get(r.json, "rows"), 0), "x", ""), "binary, 2 bytes: 0xfffe") == 0,
+          "bytes that aren't UTF-8 come back as what they are, in valid JSON: %s", r.body);
     done(&r);
     /* every kind of sequence: kept when it is UTF-8, U+FFFD for each byte that isn't */
     static const struct { const char *in, *out; } U8[] = {
@@ -1138,13 +1141,13 @@ static void test_studio_db(LynApp *app) {
         lyn_free(v);
     }
     r = go(app, "POST", "/_lyn/studio/api/db/query", "{\"sql\":\"SELECT FROM\"}", NULL, STUDIO);
-    CHECK(r.status == 400 && strstr(err_of(&r), "syntax error"), "SQL that doesn't parse: 400 with SQLite's reason: %s", r.body);
+    CHECK(r.status == 500 && strstr(err_of(&r), "syntax error"), "SQL that doesn't parse: 500 with SQLite's reason: %s", r.body);
     done(&r);
     r = go(app, "POST", "/_lyn/studio/api/db/query", "{\"sql\":\"SELEC 1\"}", NULL, STUDIO);
     CHECK(r.status == 403 && strstr(err_of(&r), "SELEC isn't a query that only reads"), "a first word that isn't a read: not run without allowWrite: %s", r.body);
     done(&r);
     r = go(app, "POST", "/_lyn/studio/api/db/query", "{\"sql\":\"SELECT 1\\u0000; DROP TABLE teas\"}", NULL, STUDIO);
-    CHECK(r.status == 200 && lyn_obj_get_int(r.json, "count", 0) == 1, "SQL with a NUL: the part before it (one SELECT) runs, the rest isn't seen: %d", r.status);
+    CHECK(r.status == 422, "SQL with a NUL, behind which nobody would see the rest: %d", r.status);
     done(&r);
     r = go(app, "POST", "/_lyn/studio/api/db/query", "{\"sql\":\"DELETE FROM teas\"}", NULL, STUDIO);
     CHECK(r.status == 403 && strstr(err_of(&r), "Allow write queries"), "a write without allowWrite: 403: %s", r.body);
@@ -1152,19 +1155,19 @@ static void test_studio_db(LynApp *app) {
     r = go(app, "POST", "/_lyn/studio/api/db/query", "{\"sql\":\"SELECT 1; DELETE FROM teas\"}", NULL, STUDIO);
     CHECK(r.status == 403 && strstr(err_of(&r), "more than one statement"), "a read followed by a write isn't run as a read: %d %s", r.status, r.body);
     done(&r);
-    static const char *const OFF[] = {"0", "false", "null", "\"\"", "\"0\"", NULL};
+    static const char *const OFF[] = {"0", "false", "null", NULL};
     for (int i = 0; OFF[i]; i++) {
         char b[200];
         snprintf(b, sizeof(b), "{\"sql\":\"DELETE FROM teas\",\"allowWrite\":%s}", OFF[i]);
         CHECK(status_of(app, "POST", "/_lyn/studio/api/db/query", b, NULL, STUDIO) == 403, "allowWrite %s is off: 403", OFF[i]);
     }
-    /* only true (1, "1") turns writing on: "yes", 2, [1] are refused, never taken for yes (correction 23) */
-    static const char *const NOT_YES[] = {"[true]", "[1]", "{\"a\":1}", "1.5", "2", "-1", "\"yes\"", "\"true\"", "\"false\"", "\"on\"", NULL};
+    /* only true (or 1) turns writing on: "yes", 2, [1] are refused, never taken for yes (correction 23) */
+    static const char *const NOT_YES[] = {"[true]", "[1]", "{\"a\":1}", "1.5", "2", "-1", "\"yes\"", "\"true\"", "\"false\"", "\"on\"", "\"1\"", "\"0\"", "\"\"", NULL};
     for (int i = 0; NOT_YES[i]; i++) {
         char b[200];
         snprintf(b, sizeof(b), "{\"sql\":\"DELETE FROM teas\",\"allowWrite\":%s}", NOT_YES[i]);
         r = go(app, "POST", "/_lyn/studio/api/db/query", b, NULL, STUDIO);
-        CHECK(r.status == 422 && strcmp(err_of(&r), "\"allowWrite\" must be true or false") == 0, "allowWrite %s: 422 (%d %s)", NOT_YES[i], r.status, r.body);
+        CHECK(r.status == 422 && strcmp(err_of(&r), "\"allowWrite\" has to be true or false") == 0, "allowWrite %s: 422 (%d %s)", NOT_YES[i], r.status, r.body);
         done(&r);
     }
     LynVal *n = lyn_db_query_one(app->db, "SELECT COUNT(*) AS n FROM teas", NULL);
@@ -1174,7 +1177,7 @@ static void test_studio_db(LynApp *app) {
     CHECK(r.status == 200 && strcmp(lyn_obj_get_str(r.json, "type", ""), "statement") == 0 && lyn_obj_get_int(r.json, "affected", 0) == 2, "a write with allowWrite: %s", r.body);
     done(&r);
     r = go(app, "POST", "/_lyn/studio/api/db/query", "{\"sql\":\"INSERT INTO nope VALUES (1)\",\"allowWrite\":1}", NULL, STUDIO);
-    CHECK(r.status == 400 && *err_of(&r), "a write that fails: 400: %s", r.body);
+    CHECK(r.status == 500 && *err_of(&r), "a write that fails: 500: %s", r.body);
     done(&r);
 
     /* without a database (this port always has one, in memory without "database": the guard is still tested) */
@@ -1276,7 +1279,7 @@ static void test_studio_queue(LynApp *app) {
     CHECK(lj && strcmp(lyn_obj_get_str(lj, "uniqueKey", ""), "later-1") == 0 && lyn_obj_get_int(lj, "priority", 0) == 5, "the delayed one with its key");
     done(&r);
     CHECK(status_of(app, "POST", "/_lyn/studio/api/queue/work", "{\"queue\":\"emails\"}", NULL, STUDIO) == 422, "a queue this app doesn't have");
-    r = go(app, "POST", "/_lyn/studio/api/queue/work", "{\"maxJobs\":\"abc\",\"queue\":\"default\"}", NULL, STUDIO);
+    r = go(app, "POST", "/_lyn/studio/api/queue/work", "{\"maxJobs\":\"1\",\"queue\":\"default\"}", NULL, STUDIO);
     CHECK(r.status == 200 && lyn_obj_get_int(r.json, "processed", 0) == 1, "work: the job without a program runs and fails: %s", r.body);
     done(&r);
     r = go(app, "GET", "/_lyn/studio/api/queue", NULL, NULL, NULL);
@@ -1301,22 +1304,29 @@ static void test_studio_queue(LynApp *app) {
     r = go(app, "POST", "/_lyn/studio/api/queue/retry", "{\"all\":true}", NULL, STUDIO);
     CHECK(r.status == 200 && lyn_obj_get_bool(r.json, "ok", false) && lyn_obj_get_int(r.json, "retried", 0) == 1, "retry all: %s", r.body);
     done(&r);
-    r = go(app, "POST", "/_lyn/studio/api/queue/work", "{\"maxJobs\":-3}", NULL, STUDIO);
-    CHECK(r.status == 200 && lyn_obj_get_int(r.json, "processed", 0) == 1, "work with maxJobs below 1 does one");
-    done(&r);
-    r = go(app, "POST", "/_lyn/studio/api/queue/work", "{\"maxJobs\":[\"abc\"]}", NULL, STUDIO);
-    CHECK(r.status == 200 && lyn_obj_get_int(r.json, "processed", -1) >= 0, "maxJobs as a list: as if not given");
+    static const char *const NOMAX[] = {"-3", "0", "\"abc\"", "[1]", "1.5", NULL};
+    for (int i = 0; NOMAX[i]; i++) {
+        char b1[60];
+        snprintf(b1, sizeof(b1), "{\"maxJobs\":%s}", NOMAX[i]);
+        CHECK(status_of(app, "POST", "/_lyn/studio/api/queue/work", b1, NULL, STUDIO) == 422, "work with maxJobs %s: 422, and no job runs", NOMAX[i]);
+    }
+    r = go(app, "POST", "/_lyn/studio/api/queue/work", "{}", NULL, STUDIO);
+    CHECK(r.status == 200 && lyn_obj_get_int(r.json, "processed", 0) == 1, "work without maxJobs: %s", r.body);
     done(&r);
     r = go(app, "POST", "/_lyn/studio/api/queue/forget", body, NULL, STUDIO);
     CHECK(r.status == 200 && lyn_obj_get_bool(r.json, "ok", false) && lyn_obj_get_int(r.json, "removed", 0) == 1, "forget it: %s", r.body);
     done(&r);
     r = go(app, "POST", "/_lyn/studio/api/queue/forget", body, NULL, STUDIO);
-    CHECK(r.status == 200 && !lyn_obj_get_bool(r.json, "ok", true) && lyn_obj_get_int(r.json, "removed", 1) == 0, "forget it again: ok false");
+    CHECK(r.status == 404 && strstr(err_of(&r), "There is no failed job"), "forget it again: 404: %s", r.body);
     done(&r);
     r = go(app, "POST", "/_lyn/studio/api/queue/retry", "{\"id\":999}", NULL, STUDIO);
-    CHECK(r.status == 200 && lyn_obj_get_int(r.json, "retried", 1) == 0 && !lyn_obj_has(r.json, "jobId"), "retry a job that isn't there: 0");
+    CHECK(r.status == 404 && strstr(err_of(&r), "There is no failed job 999"), "retry a job that isn't there: 404: %s", r.body);
     done(&r);
-    static const char *const NOID[] = {"{}", "{\"id\":0}", "{\"id\":-1}", "{\"id\":\"x\"}", "{\"all\":false}", "{\"all\":\"0\"}", "{\"all\":0}", "", NULL};
+    static const char *const NOID[] = {"{}", "{\"id\":null}", "{\"all\":false}", "{\"all\":0}", "", NULL};
+    static const char *const ODDID[] = {"{\"id\":0}", "{\"id\":-1}", "{\"id\":\"x\"}", "{\"id\":1.5}", "{\"all\":\"0\"}", NULL};
+    for (int i = 0; ODDID[i]; i++)
+        CHECK(status_of(app, "POST", "/_lyn/studio/api/queue/retry", ODDID[i], NULL, STUDIO) == 422 &&
+              status_of(app, "POST", "/_lyn/studio/api/queue/forget", ODDID[i], NULL, STUDIO) == 422, "retry and forget with %s: 422", ODDID[i]);
     CHECK(status_of(app, "POST", "/_lyn/studio/api/queue/retry", "{\"all\":\"false\"}", NULL, STUDIO) == 422, "retry with all \"false\": 422");
     CHECK(status_of(app, "POST", "/_lyn/studio/api/queue/forget", "{\"all\":2}", NULL, STUDIO) == 422, "forget with all 2: 422");
     for (int i = 0; NOID[i]; i++) {
@@ -1324,7 +1334,7 @@ static void test_studio_queue(LynApp *app) {
         CHECK(status_of(app, "POST", "/_lyn/studio/api/queue/forget", NOID[i], NULL, STUDIO) == 400, "forget with %s: 400", NOID[i]);
     }
     r = go(app, "POST", "/_lyn/studio/api/queue/forget", "{\"id\":\"999\"}", NULL, STUDIO);
-    CHECK(r.status == 200, "an id as a string");
+    CHECK(r.status == 404 && strstr(err_of(&r), "failed job 999"), "an id as a string");
     done(&r);
     r = go(app, "POST", "/_lyn/studio/api/queue/forget", "{\"all\":true}", NULL, STUDIO);
     CHECK(r.status == 200 && lyn_obj_get_bool(r.json, "ok", false), "forget all");
@@ -1393,7 +1403,7 @@ static void test_studio_ui(LynApp *app) {
     done(&r);
 
     /* ui/add */
-    static const char *const NONAME[] = {"{}", "{\"name\":\"\"}", "{\"name\":\"  \"}", "{\"name\":3}", "[]", NULL};
+    static const char *const NONAME[] = {"{}", "{\"name\":\"\"}", "{\"name\":\"  \"}", "[]", NULL};
     for (int i = 0; NONAME[i]; i++) CHECK(status_of(app, "POST", "/_lyn/studio/api/ui/add", NONAME[i], NULL, STUDIO) == 400, "ui/add with %s: 400", NONAME[i]);
     r = go(app, "POST", "/_lyn/studio/api/ui/add", "{\"name\":\"../Badge\"}", NULL, STUDIO);
     CHECK(r.status == 404 && strstr(err_of(&r), "Available: ") && strstr(err_of(&r), "Badge"), "ui/add of a name that isn't in the kit: 404 with the list: %s", r.body);
@@ -1437,12 +1447,12 @@ static void test_studio_ui(LynApp *app) {
     put(TMP "/app/ui/components/Broken.lyncb", "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. Broken.\n       PROCEDURE DIVISION.\n           RETURN ( <i>s</b> ).\n       END PROGRAM Broken.\n");
     put(TMP "/app/ui/components/Nothing.lyncb", "*> nothing here\n");
     put(TMP "/app/ui/components/Crlf.lyncb", "       IDENTIFICATION DIVISION.\r\n       PROGRAM-ID. Crlf.\r\n       PROCEDURE DIVISION.\r\n           RETURN ( <i>w</i> ).\r\n       END PROGRAM Crlf.\r\n");
-    static const char *const NOEXPORT[] = {"{}", "{\"file\":\"../outside.lyncb\"}", "{\"file\":\"ui/../../outside.lyncb\"}", "{\"file\":\"/etc/hosts\"}",
+    static const char *const NOEXPORT[] = {"{}", "{\"file\":\"../outside.lyncb\"}", "{\"file\":\"ui/../../outside.lyncb\"}", /* these 400 */ "{\"file\":\"/etc/hosts\"}",
                                            "{\"file\":\"lyn.json\"}", "{\"file\":\".env\"}", "{\"file\":\"ui/components/Missing.lyncb\"}",
                                            "{\"file\":\"ui/components/Outside.lyncb\"}", "{\"file\":\"ui/components/Linked.lyncb\"}", "{\"file\":5}", NULL};
     for (int i = 0; NOEXPORT[i]; i++) {
         r = go(app, "POST", "/_lyn/studio/api/ui/export", NOEXPORT[i], NULL, STUDIO);
-        CHECK(r.status == 404, "ui/export %s: 404 (%d %.200s)", NOEXPORT[i], r.status, r.body);
+        CHECK(r.status == (i < 3 ? 400 : 404), "ui/export %s: %d (%.200s)", NOEXPORT[i], r.status, r.body);
         done(&r);
     }
     r = go(app, "POST", "/_lyn/studio/api/ui/export", "{\"file\":\"ui/components/With Space.lyncb\"}", NULL, STUDIO);
@@ -1465,7 +1475,8 @@ static void test_studio_ui(LynApp *app) {
     unlink(TMP "/app/ui/components/Crlf.lyncb");
 
     /* ui/install */
-    static const char *const NOBUNDLE[] = {"{}", "{\"bundle\":\"\"}", "{\"bundle\":\"   \"}", "{\"bundle\":{}}", NULL};
+    static const char *const NOBUNDLE[] = {"{}", "{\"bundle\":\"\"}", "{\"bundle\":\"   \"}", NULL};
+    CHECK(status_of(app, "POST", "/_lyn/studio/api/ui/install", "{\"bundle\":{}}", NULL, STUDIO) == 422, "ui/install with a bundle that is no text: 422");
     for (int i = 0; NOBUNDLE[i]; i++) CHECK(status_of(app, "POST", "/_lyn/studio/api/ui/install", NOBUNDLE[i], NULL, STUDIO) == 400, "ui/install with %s: 400", NOBUNDLE[i]);
     LynVal *good = lyn_obj();
     lyn_obj_set_str(good, "schema", "lyn-ui/v1");
@@ -1522,7 +1533,9 @@ static void test_studio_ui(LynApp *app) {
     unlink(TMP "/app/ui/components/Badge2.lyncb");
 
     /* ui/crud */
-    static const char *const NOMODEL[] = {"{}", "{\"model\":\"\"}", "{\"model\":\" \"}", "{\"model\":7}", NULL};
+    static const char *const NOMODEL[] = {"{}", "{\"model\":\"\"}", "{\"model\":\" \"}", NULL};
+    static const char *const ODDCRUD[] = {"{\"model\":[7]}", "{\"model\":\"Thing\",\"fields\":[\"a\"]}", "{\"model\":\"Thing\",\"auth\":\"yes\"}", "{\"model\":\"Thing\",\"virtual\":2}", "{\"model\":\"Thing\",\"force\":\"\"}", NULL};
+    for (int i = 0; ODDCRUD[i]; i++) CHECK(status_of(app, "POST", "/_lyn/studio/api/ui/crud", ODDCRUD[i], NULL, STUDIO) == 422, "ui/crud with %s: 422", ODDCRUD[i]);
     for (int i = 0; NOMODEL[i]; i++) CHECK(status_of(app, "POST", "/_lyn/studio/api/ui/crud", NOMODEL[i], NULL, STUDIO) == 400, "ui/crud with %s: 400", NOMODEL[i]);
     static const char *const BADMODEL[] = {"{\"model\":\"bad-name\"}", "{\"model\":\"../x\"}", "{\"model\":\"1abc\"}", "{\"model\":\"Caf\xC3\xA9\"}",
                                            "{\"model\":\"a;DROP TABLE teas\"}", NULL};
@@ -1549,7 +1562,7 @@ static void test_studio_ui(LynApp *app) {
     CHECK(page_src && strstr(page_src, "ORDER-ITEMS-DELETE"), "the page has its server programs");
     free(page_src);
     CHECK(status_of(app, "POST", "/_lyn/studio/api/ui/crud", "{\"model\":\"OrderItem\",\"fields\":\"name\"}", NULL, STUDIO) == 409, "again: 409");
-    r = go(app, "POST", "/_lyn/studio/api/ui/crud", "{\"model\":\"teas\",\"virtual\":true,\"auth\":\"1\",\"force\":1}", NULL, STUDIO);
+    r = go(app, "POST", "/_lyn/studio/api/ui/crud", "{\"model\":\"teas\",\"virtual\":true,\"auth\":1,\"force\":1}", NULL, STUDIO);
     CHECK(r.status == 200 && strcmp(lyn_obj_get_str(r.json, "table", ""), "teas") == 0 && !lyn_obj_has(r.json, "migration") &&
           strstr(lyn_obj_get_str(r.json, "mode", ""), "Scrolling"), "ui/crud of a table that is there: its columns, no migration: %s", r.body);
     done(&r);
@@ -1623,8 +1636,35 @@ static const char *DEMO_LOOP = DEMO_PAGE("       01 WS-N PIC 9(9) VALUE 0.\n",
 static const char *DEMO_LOUD = DEMO_PAGE("       01 WS-N PIC 9(9) VALUE 0.\n",
     "           PERFORM 100000 TIMES\n               DISPLAY \"0123456789012345678901234567890123456789012345678901234567890123456789\"\n           END-PERFORM\n"
     "           RETURN ( <p>loud</p> ).\n");
-static const char *DEMO_QUIT = DEMO_PAGE("", "           CALL \"SYSTEM\" USING \"kill -9 $PPID\"\n           RETURN ( <p>never</p> ).\n");
-static const char *DEMO_ORPHAN = DEMO_PAGE("", "           CALL \"SYSTEM\" USING \"sleep 97 &\"\n           RETURN ( <p>left a program behind</p> ).\n");
+static const char *DEMO_QUIT = DEMO_PAGE("", "           STOP RUN\n           RETURN ( <p>never</p> ).\n");
+/* An error of the COBOL runtime, which ends the run: OPEN without a FILE STATUS that would say why it fails */
+static const char *DEMO_CRASH =
+    "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. Index.\n       ENVIRONMENT DIVISION.\n       INPUT-OUTPUT SECTION.\n       FILE-CONTROL.\n"
+    "           SELECT IN-FILE ASSIGN TO \"not-there.txt\" ORGANIZATION LINE SEQUENTIAL.\n"
+    "       DATA DIVISION.\n       FILE SECTION.\n       FD IN-FILE.\n       01 IN-LINE PIC X(200).\n"
+    "       PROCEDURE DIVISION.\n           OPEN INPUT IN-FILE\n           RETURN ( <p>never</p> ).\n       END PROGRAM Index.\n";
+static const char *DEMO_THROW = DEMO_PAGE("", "           CALL \"LYN-RPC-THROW\" USING \"the demo's own error\"\n           RETURN ( <p>never</p> ).\n");
+/* Other programs: by the library's CALL "SYSTEM", and by a name that is only known when it runs (any C function is one) */
+#define LEFT_BEHIND TMP "/demo-was-here.txt"
+static const char *DEMO_SYSTEM = DEMO_PAGE("       01 WS-C PIC X(200) VALUE SPACES.\n",
+    "           MOVE \"echo x > " LEFT_BEHIND "\" TO WS-C\n           CALL \"SYSTEM\" USING WS-C\n           RETURN ( <p>went on</p> ).\n");
+static const char *DEMO_CALLED = DEMO_PAGE("       01 WS-N PIC X(20) VALUE \"system\".\n       01 WS-C PIC X(200) VALUE SPACES.\n",
+    "           STRING \"echo x > " LEFT_BEHIND "\" DELIMITED BY SIZE X\"00\" DELIMITED BY SIZE INTO WS-C\n"
+    "           CALL WS-N USING WS-C\n           RETURN ( <p>went on</p> ).\n");
+/* Files: the app's .env, and one of its own making */
+static const char *DEMO_FILES =
+    "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. Index.\n       ENVIRONMENT DIVISION.\n       INPUT-OUTPUT SECTION.\n       FILE-CONTROL.\n"
+    "           SELECT ENV-FILE ASSIGN TO WS-IN ORGANIZATION LINE SEQUENTIAL FILE STATUS WS-S1.\n"
+    "           SELECT OUT-FILE ASSIGN TO WS-OUT ORGANIZATION LINE SEQUENTIAL FILE STATUS WS-S2.\n"
+    "       DATA DIVISION.\n       FILE SECTION.\n       FD ENV-FILE.\n       01 ENV-LINE PIC X(200).\n       FD OUT-FILE.\n       01 OUT-LINE PIC X(200).\n"
+    "       WORKING-STORAGE SECTION.\n       01 WS-IN PIC X(200) VALUE \"" TMP "/app/.env\".\n       01 WS-OUT PIC X(200) VALUE \"" LEFT_BEHIND "\".\n"
+    "       01 WS-S1 PIC X(2) VALUE SPACES.\n       01 WS-S2 PIC X(2) VALUE SPACES.\n       01 WS-GOT PIC X(200) VALUE \"nothing\".\n"
+    "       PROCEDURE DIVISION.\n           OPEN INPUT ENV-FILE\n           IF WS-S1 = \"00\"\n               READ ENV-FILE INTO WS-GOT\n           END-IF\n"
+    "           OPEN OUTPUT OUT-FILE\n           IF WS-S2 = \"00\"\n               MOVE \"x\" TO OUT-LINE\n               WRITE OUT-LINE\n           END-IF\n"
+    "           RETURN ( <p>in=[{WS-S1}] out=[{WS-S2}] got=[{WS-GOT}]</p> ).\n       END PROGRAM Index.\n";
+/* The app's own files as copybooks: by a whole path, and by a way out of the demo's folder */
+static const char *DEMO_COPY = DEMO_PAGE("       COPY \"" TMP "/app/private.cpy\".\n", "           RETURN ( <p>{WS-PRIVATE}</p> ).\n");
+static const char *DEMO_COPY_UP = DEMO_PAGE("       COPY \"../../../../../private.cpy\".\n", "           RETURN ( <p>{WS-PRIVATE}</p> ).\n");
 
 static int fake_fetch(const char *url, LynBuf *out) {
     __atomic_add_fetch(&g_fetches, 1, __ATOMIC_SEQ_CST);
@@ -1647,7 +1687,13 @@ static int fake_fetch(const char *url, LynBuf *out) {
         {"https://raw.githubusercontent.com/t/reg/" SHA "/demo/Loop.lyncb", 200, DEMO_LOOP},
         {"https://raw.githubusercontent.com/t/reg/" SHA "/demo/Loud.lyncb", 200, DEMO_LOUD},
         {"https://raw.githubusercontent.com/t/reg/" SHA "/demo/Quit.lyncb", 200, DEMO_QUIT},
-        {"https://raw.githubusercontent.com/t/reg/" SHA "/demo/Orphan.lyncb", 200, DEMO_ORPHAN},
+        {"https://raw.githubusercontent.com/t/reg/" SHA "/demo/Crash.lyncb", 200, DEMO_CRASH},
+        {"https://raw.githubusercontent.com/t/reg/" SHA "/demo/Throw.lyncb", 200, DEMO_THROW},
+        {"https://raw.githubusercontent.com/t/reg/" SHA "/demo/System.lyncb", 200, DEMO_SYSTEM},
+        {"https://raw.githubusercontent.com/t/reg/" SHA "/demo/Called.lyncb", 200, DEMO_CALLED},
+        {"https://raw.githubusercontent.com/t/reg/" SHA "/demo/Files.lyncb", 200, DEMO_FILES},
+        {"https://raw.githubusercontent.com/t/reg/" SHA "/demo/Copy.lyncb", 200, DEMO_COPY},
+        {"https://raw.githubusercontent.com/t/reg/" SHA "/demo/CopyUp.lyncb", 200, DEMO_COPY_UP},
         {"https://raw.githubusercontent.com/t/reg/" SHA "/README.md", 200, "# Badge2\n"},
         {"https://raw.githubusercontent.com/t/reg/" SHA "/Chip.lyn-ui.json", 200, "{\"schema\":\"lyn-ui/v1\",\"name\":\"Chip\",\"source\":\"       IDENTIFICATION DIVISION.\\n       PROGRAM-ID. Chip.\\n       PROCEDURE DIVISION.\\n           RETURN ( <b>chip</b> ).\\n       END PROGRAM Chip.\\n\"}"},
         {"https://raw.githubusercontent.com/t/reg/" SHA "/Junk.lyn-ui.json", 200, "not a bundle"},
@@ -1719,9 +1765,36 @@ static void test_demos(LynApp *app) {
     r = demo_of(app, "demo/Broken.lyncb");
     CHECK(r.status == 500 && strstr(r.body, "doesn't compile") && demo_headers_ok(&r), "a demo that doesn't compile: 500, with why: %.200s", r.body);
     done(&r);
+    /* the end of the COBOL run is the end of the demo's process, not of the server */
     r = demo_of(app, "demo/Quit.lyncb");
-    CHECK(r.status == 500 && strstr(r.body, "ended before its page was done") && demo_headers_ok(&r), "a demo whose process ends before its page (killed): 500: %.200s", r.body);
+    CHECK(r.status == 500 && strstr(r.body, "doesn't compile") && strstr(r.body, "STOP ends the whole server") && demo_headers_ok(&r), "a demo with STOP RUN: refused: %.300s", r.body);
     done(&r);
+    r = demo_of(app, "demo/Crash.lyncb");
+    CHECK(r.status == 500 && strstr(r.body, "ended before its page was done") && strstr(r.body, "not-there.txt") && demo_headers_ok(&r), "a demo with an error of the COBOL runtime: 500, with its reason: %.300s", r.body);
+    done(&r);
+    r = demo_of(app, "demo/Throw.lyncb");
+    CHECK(r.status == 500 && strstr(r.body, "stopped with an error") && strstr(r.body, "the demo's own error"), "a demo that throws: 500: %.300s", r.body);
+    done(&r);
+    /* what it may not do */
+    unlink(LEFT_BEHIND);
+    put(TMP "/app/private.cpy", "       01 WS-PRIVATE PIC X(40) VALUE \"the-app-keeps-this\".\n");
+    r = demo_of(app, "demo/System.lyncb");
+    CHECK(!exists(LEFT_BEHIND), "a demo with CALL \"SYSTEM\": no program is started (%d %.200s)", r.status, r.body);
+    done(&r);
+    r = demo_of(app, "demo/Called.lyncb");
+    CHECK(r.status == 500 && strstr(r.body, "CALL takes the name of the program in quotes") && !exists(LEFT_BEHIND), "a CALL by a computed name: refused (%d %.200s)", r.status, r.body);
+    done(&r);
+    r = demo_of(app, "demo/Files.lyncb");
+    CHECK(r.status == 200 && !strstr(r.body, "in=[00]") && !strstr(r.body, "out=[00]") && strstr(r.body, "got=[nothing]") && !exists(LEFT_BEHIND),
+          "SELECT ... ASSIGN: neither the app's .env is read nor a file made: %.500s", strstr(r.body, "in=[") ? strstr(r.body, "in=[") : r.body);
+    done(&r);
+    r = demo_of(app, "demo/Copy.lyncb");
+    CHECK(r.status == 500 && strstr(r.body, "doesn't compile") && !strstr(r.body, "the-app-keeps-this"), "COPY of a file of the app by its path: %.300s", r.body);
+    done(&r);
+    r = demo_of(app, "demo/CopyUp.lyncb");
+    CHECK(r.status == 500 && strstr(r.body, "doesn't compile") && !strstr(r.body, "the-app-keeps-this"), "COPY up and out of its folder: %.300s", r.body);
+    done(&r);
+    unlink(TMP "/app/private.cpy");
     r = demo_of(app, "demo/Loud.lyncb");
     CHECK(r.status == 500 && strstr(r.body, "more than 4 MB") && r.len < 20000, "a demo that prints 7 MB: stopped: %.200s", r.body);
     done(&r);
@@ -1729,17 +1802,6 @@ static void test_demos(LynApp *app) {
     r = demo_of(app, "demo/Loop.lyncb");
     CHECK(r.status == 500 && strstr(r.body, "took too long") && time(NULL) - t0 < 60, "a demo that never ends: stopped after its time (%lds): %.200s", (long)(time(NULL) - t0), r.body);
     done(&r);
-    r = demo_of(app, "demo/Orphan.lyncb");
-    CHECK(r.status == 200 && strstr(r.body, "left a program behind"), "a demo that starts a program and leaves it: drawn: %.200s", r.body);
-    done(&r);
-    /* "slee[p] 97": the shell that runs pgrep has the pattern in its own arguments, which "sleep 97" would match (Linux) */
-    struct timespec pause = {0, 100000000L};
-    bool left = true;
-    for (int i = 0; i < 50 && left; i++) {
-        nanosleep(&pause, NULL);
-        left = system("pgrep -f 'slee[p] 97' >/dev/null 2>&1") == 0;
-    }
-    CHECK(!left, "and what it started is stopped with it (its process group)");
     /* the server's own state is untouched: the app still answers */
     CHECK(status_of(app, "GET", "/_lyn/studio/api/overview", NULL, NULL, NULL) == 200, "the app goes on after all of these");
     /* one run of a demo at a time: two at once both get the page (the second waits, then finds it compiled) */
@@ -1748,39 +1810,9 @@ static void test_demos(LynApp *app) {
     at_once(j, 2);
     CHECK(j[0].out && j[1].out && strstr(j[0].out, "badge2") && strstr(j[1].out, "badge2"), "the same demo twice at once: both drawn");
     jobs_free(j, 2);
-    /* while another run holds a demo, the next waits for it */
+    /* the folder stays as it was made: nothing is left behind but the demos and what they are built with */
     char lockp[PATH_MAX];
     snprintf(lockp, sizeof(lockp), "%s/studio-demos", app->paths->cache);
-    DIR *d = opendir(lockp);
-    char found[PATH_MAX] = "";
-    for (struct dirent *de; d && (de = readdir(d));)
-        if (strstr(de->d_name, ".lock") && !*found) snprintf(found, sizeof(found), "%s/%s", lockp, de->d_name);
-    if (d) closedir(d);
-    CHECK(*found, "the demos have lock files");
-    if (*found) {
-        /* every demo seen so far is locked: the next request for any of them waits until they are free */
-        int held[8], nheld = 0;
-        d = opendir(lockp);
-        for (struct dirent *de; d && (de = readdir(d)) && nheld < 8;) {
-            if (!strstr(de->d_name, ".lock")) continue;
-            char p[PATH_MAX];
-            snprintf(p, sizeof(p), "%s/%s", lockp, de->d_name);
-            int fd = open(p, O_RDWR);
-            if (fd >= 0 && flock(fd, LOCK_EX | LOCK_NB) == 0) held[nheld++] = fd;
-            else if (fd >= 0) close(fd);
-        }
-        if (d) closedir(d);
-        Job w = {app, "GET", "/_lyn/studio/api/ui/remote/demo?repo=t/reg&file=Badge2.lyncb&demo=demo/Index.lyncb", NULL, NULL, HDR("Sec-Fetch-Site", "same-origin"), 0, NULL};
-        pthread_t th;
-        time_t s0 = time(NULL);
-        pthread_create(&th, NULL, job_run, &w);
-        struct timespec two = {2, 0};
-        nanosleep(&two, NULL);
-        while (nheld) close(held[--nheld]);
-        pthread_join(th, NULL);
-        CHECK(w.status == 200 && w.out && strstr(w.out, "badge2") && time(NULL) - s0 >= 2, "a demo held by another run: waited for it, then drawn (%lds)", (long)(time(NULL) - s0));
-        free(w.out);
-    }
     /* a demo nobody looked at for a day is removed when another is drawn */
     char old_demo[PATH_MAX];
     snprintf(old_demo, sizeof(old_demo), "%s/StudioDemo000000000000", lockp);
@@ -1790,12 +1822,8 @@ static void test_demos(LynApp *app) {
     put(inside, "old");
     struct timespec ts[2] = {{time(NULL) - 2 * 86400, 0}, {time(NULL) - 2 * 86400, 0}};
     utimensat(AT_FDCWD, old_demo, ts, AT_SYMLINK_NOFOLLOW);
-    char old_lock[PATH_MAX];
-    snprintf(old_lock, sizeof(old_lock), "%s/StudioDemo000000000001.lock", lockp);
-    put(old_lock, "");
-    utimensat(AT_FDCWD, old_lock, ts, AT_SYMLINK_NOFOLLOW);
     r = demo_of(app, "demo/Index.lyncb");
-    CHECK(r.status == 200 && !exists(old_demo) && !exists(old_lock), "a demo and a lock file older than a day: removed");
+    CHECK(r.status == 200 && !exists(old_demo), "a demo older than a day: removed");
     done(&r);
     r = demo_of(app, "Missing.lyncb");
     CHECK(r.status == 500 && demo_headers_ok(&r), "a demo that isn't there: 500, the same headers");
@@ -1963,7 +1991,7 @@ static void test_studio_remote(LynApp *app) {
     CHECK(status_of(app, "GET", "/_lyn/studio/api/ui/remote/preview?repo=bad&file=a.lyncb", NULL, NULL, STUDIO) == 422, "preview in a bad repository name");
 
     /* install, the lock file, a changed download */
-    static const char *const NOFILE[] = {"{}", "{\"file\":\"\"}", "{\"file\":5}", NULL};
+    static const char *const NOFILE[] = {"{}", "{\"file\":\"\"}", NULL};
     for (int i = 0; NOFILE[i]; i++) CHECK(status_of(app, "POST", "/_lyn/studio/api/ui/remote/install", NOFILE[i], NULL, STUDIO) == 400, "remote install with %s: 400", NOFILE[i]);
     CHECK(status_of(app, "POST", "/_lyn/studio/api/ui/remote/install", "{\"repo\":\"x\",\"file\":\"a.lyncb\"}", NULL, STUDIO) == 422, "remote install from a bad repository name");
     CHECK(status_of(app, "POST", "/_lyn/studio/api/ui/remote/install", "{\"repo\":\"t/reg\",\"file\":\"README.md\"}", NULL, STUDIO) == 422, "remote install of docs: 422");
@@ -1999,10 +2027,10 @@ static void test_studio_remote(LynApp *app) {
         char b[300];
         snprintf(b, sizeof(b), "{\"repo\":\"t/reg\",\"file\":\"Badge2.lyncb\",\"commit\":%s,\"force\":true}", BAD_COMMIT[i]);
         r = go(app, "POST", "/_lyn/studio/api/ui/remote/install", b, NULL, STUDIO);
-        CHECK(r.status == 422 && strstr(err_of(&r), "\"commit\" must be a commit id"), "commit %s: 422: %s", BAD_COMMIT[i], r.body);
+        CHECK(r.status == 422 && strstr(err_of(&r), "\"commit\" has to be "), "commit %s: 422: %s", BAD_COMMIT[i], r.body);
         done(&r);
     }
-    r = go(app, "POST", "/_lyn/studio/api/ui/remote/install", "{\"repo\":\"t/reg\",\"file\":\"Badge2.lyncb\",\"commit\":\"" SHA2 "\",\"force\":\"1\"}", NULL, STUDIO);
+    r = go(app, "POST", "/_lyn/studio/api/ui/remote/install", "{\"repo\":\"t/reg\",\"file\":\"Badge2.lyncb\",\"commit\":\"" SHA2 "\",\"force\":1}", NULL, STUDIO);
     CHECK(r.status == 200 && strcmp(lyn_obj_get_str(r.json, "commit", ""), SHA2) == 0, "a commit given: installed from it: %s", r.body);
     done(&r);
     r = go(app, "POST", "/_lyn/studio/api/ui/remote/install", "{\"repo\":\"t/reg\",\"file\":\"Chip.lyn-ui.json\"}", NULL, STUDIO);
@@ -3556,7 +3584,7 @@ static char *bindings_of(const LynVal *secrets, const char *sql, const char *bin
     LynVal *q = lyn_obj();
     lyn_obj_set_str(q, "sql", sql);
     lyn_obj_set(q, "bindings", lyn_json_parse(bindings_json, NULL, 0));
-    LynVal *o = lyn_profile_query(secrets, q);
+    LynVal *o = lyn_profile_query(secrets, NULL, q);
     char *out = lyn_json_stringify(lyn_obj_get(o, "bindings"));
     lyn_free(o);
     lyn_free(q);
@@ -3690,30 +3718,30 @@ static void test_profiler_units(void) {
     free(all);
     lyn_free(n); lyn_free(d); lyn_free(b); lyn_free(short_one);
 
-    /* SQL: the column a ? goes to, a remembered value, a password hash or a token */
+    /* SQL: no value of a statement about a secret, or of one that never ends; elsewhere a remembered value, a password hash or a token */
     static const char *const Q[][3] = {
-        {"SELECT * FROM users WHERE email = ? AND password = ?", "[\"a\",\"b\"]", "[\"a\",\"" M "\"]"},
-        {"INSERT INTO users (email, \"password_hash\") VALUES (?, ?), (?, ?)", "[\"a\",\"h1\",\"c\",\"h2\"]", "[\"a\",\"" M "\",\"c\",\"" M "\"]"},
-        {"insert into t (name, token) values (?, ?) ON CONFLICT (name) DO UPDATE SET name = ?", "[\"a\",\"t\",\"c\"]", "[\"a\",\"" M "\",\"c\"]"},
-        {"INSERT INTO t (name, token) VALUES (?, ?) ON DUPLICATE KEY UPDATE token = ?", "[\"a\",\"t\",\"c\"]", "[\"a\",\"" M "\",\"" M "\"]"},
-        {"INSERT INTO t (a, pin) VALUES (?, ?) RETURNING id, ?", "[\"a\",\"p\",\"r\"]", "[\"a\",\"" M "\",\"r\"]"},
-        {"INSERT INTO t(a, `api_key`) VALUES(?, ?)", "[\"a\",\"k\"]", "[\"a\",\"" M "\"]"},
+        {"SELECT * FROM users WHERE email = ? AND password = ?", "[\"a\",\"b\"]", "[\"" M "\",\"" M "\"]"},
+        {"INSERT INTO users (email, \"password_hash\") VALUES (?, ?), (?, ?)", "[\"a\",\"h1\",\"c\",\"h2\"]", "[\"" M "\",\"" M "\",\"" M "\",\"" M "\"]"},
+        {"insert into t (name, token) values (?, ?) ON CONFLICT (name) DO UPDATE SET name = ?", "[\"a\",\"t\",\"c\"]", "[\"" M "\",\"" M "\",\"" M "\"]"},
+        {"INSERT INTO t (name, token) VALUES (?, ?) ON DUPLICATE KEY UPDATE token = ?", "[\"a\",\"t\",\"c\"]", "[\"" M "\",\"" M "\",\"" M "\"]"},
+        {"INSERT INTO t (a, pin) VALUES (?, ?) RETURNING id, ?", "[\"a\",\"p\",\"r\"]", "[\"" M "\",\"" M "\",\"" M "\"]"},
+        {"INSERT INTO t(a, `api_key`) VALUES(?, ?)", "[\"a\",\"k\"]", "[\"" M "\",\"" M "\"]"},
         {"INSERT INTO t (a) VALUES (?, ?)", "[\"a\",\"extra\"]", "[\"a\",\"extra\"]"},
-        {"INSERT INTO t (a) SELECT ? WHERE token = ?", "[\"a\",\"t\"]", "[\"a\",\"" M "\"]"},
+        {"INSERT INTO t (a) SELECT ? WHERE token = ?", "[\"a\",\"t\"]", "[\"" M "\",\"" M "\"]"},
         {"INSERT t (a) VALUES (?)", "[\"a\"]", "[\"a\"]"},
-        {"INSERT INTO t (password VALUES (?)", "[\"a\"]", "[\"a\"]"},
-        {"UPDATE users SET password_hash=? WHERE id=?", "[\"h\",1]", "[\"" M "\",1]"},
+        {"INSERT INTO t (password VALUES (?)", "[\"a\"]", "[\"" M "\"]"},
+        {"UPDATE users SET password_hash=? WHERE id=?", "[\"h\",1]", "[\"" M "\",\"" M "\"]"},
         {"SELECT * FROM t WHERE api_key IN (?, ?, ?)", "[\"a\",\"b\",\"c\"]", "[\"" M "\",\"" M "\",\"" M "\"]"},
         {"SELECT * FROM t WHERE id IN (?, ?)", "[1,2]", "[1,2]"},
-        {"SELECT * FROM t WHERE secret_note LIKE ? OR x NOT LIKE ?", "[\"a\",\"b\"]", "[\"" M "\",\"b\"]"},
+        {"SELECT * FROM t WHERE secret_note LIKE ? OR x NOT LIKE ?", "[\"a\",\"b\"]", "[\"" M "\",\"" M "\"]"},
         {"SELECT * FROM t WHERE token <> ? AND token != ? AND token >= ? AND token <= ? AND token < ? AND token > ?",
          "[1,2,3,4,5,6]", "[\"" M "\",\"" M "\",\"" M "\",\"" M "\",\"" M "\",\"" M "\"]"},
         {"SELECT 'what? token = ?' AS q FROM t WHERE \"token\" = ?", "[\"x\"]", "[\"" M "\"]"},
-        {"SELECT 'it''s?' FROM t WHERE a = ? AND [password] = ?", "[\"a\",\"b\"]", "[\"a\",\"" M "\"]"},
-        {"SELECT 'open ? token = ?", "[\"a\"]", "[\"a\"]"},
+        {"SELECT 'it''s?' FROM t WHERE a = ? AND [password] = ?", "[\"a\",\"b\"]", "[\"" M "\",\"" M "\"]"},
+        {"SELECT 'open ? token = ?", "[\"a\"]", "[\"" M "\"]"},
         {"SELECT * FROM t WHERE 9token = ? AND x.pwd=?", "[\"a\",\"b\"]", "[\"" M "\",\"" M "\"]"},
-        {"SELECT ?, ? FROM t WHERE (? ) AND fn(?) AND tokenLIKE ? AND IN (?)", "[1,2,3,4,5,6]", "[1,2,3,4,5,6]"},
-        {"SELECT * FROM t WHERE token IN (x, ?)", "[1]", "[1]"},
+        {"SELECT ?, ? FROM t WHERE (? ) AND fn(?) AND tokenLIKE ? AND IN (?)", "[1,2,3,4,5,6]", "[\"" M "\",\"" M "\",\"" M "\",\"" M "\",\"" M "\",\"" M "\"]"},
+        {"SELECT * FROM t WHERE token IN (x, ?)", "[1]", "[\"" M "\"]"},
         {"SELECT * FROM t WHERE a = ? AND b = ? AND c = ?", "[\"my secret/<1>&\",\"abc\",\"$2y$10$abcdef\"]", "[\"" M "\",\"" M "\",\"" M "\"]"},
         {"SELECT * FROM t WHERE a = ? AND b = ? AND c = ?", "[98765,\"eyJa.eyJb.c\",true]", "[\"" M "\",\"" M "\",true]"},
         {"SELECT * FROM t WHERE a = ?", "[{\"password\":\"x\",\"n\":1}]", "[{\"password\":\"" M "\",\"n\":1}]"},
@@ -3727,15 +3755,15 @@ static void test_profiler_units(void) {
     char longsql[400];
     snprintf(longsql, sizeof(longsql), "SELECT * FROM t WHERE token = %090d?", 0);
     char *got = bindings_of(secrets, longsql, "[\"a\"]");
-    CHECK(strcmp(got, "[\"a\"]") == 0, "the column is looked for in the 80 characters before the ?: %s", got);
+    CHECK(strcmp(got, "[\"" M "\"]") == 0, "a value far behind the column's name: %s", got);
     free(got);
     snprintf(longsql, sizeof(longsql), "SELECT * FROM t WHERE %s = ?", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaapassword");
     got = bindings_of(secrets, longsql, "[\"a\"]");
-    CHECK(strcmp(got, "[\"" M "\"]") == 0, "a long column name: its end counts: %s", got);
+    CHECK(strcmp(got, "[\"a\"]") == 0, "a name of more than 95 letters is no column's: %s", got);
     free(got);
     LynVal *q = lyn_obj();
     lyn_obj_set_str(q, "sql", "SELECT * FROM t WHERE note = 'tok-one'");
-    LynVal *o = lyn_profile_query(secrets, q);
+    LynVal *o = lyn_profile_query(secrets, NULL, q);
     CHECK(strcmp(lyn_obj_get_str(o, "sql", ""), "SELECT * FROM t WHERE note = '" M "'") == 0 && lyn_arr_len(lyn_obj_get(o, "bindings")) == 0,
           "a remembered value written into the SQL itself, and no bindings: %s", lyn_obj_get_str(o, "sql", ""));
     lyn_free(o);
@@ -3940,7 +3968,7 @@ static void test_profiler(void) {
     const LynVal *qs = lyn_obj_get(e, "queries");
     const LynVal *ins = find_by(qs, "sql", "INSERT INTO accounts (email, password, pw) VALUES (?, ?, ?)");
     js = lyn_json_stringify(lyn_obj_get(ins, "bindings"));
-    CHECK(ins && strcmp(js, "[\"ann@example.com\",\"" M "\",\"" M "\"]") == 0, "INSERT: the password by its column, the hash by its look: %s", js);
+    CHECK(ins && strcmp(js, "[\"" M "\",\"" M "\",\"" M "\"]") == 0, "INSERT with a password: none of its values: %s", js);
     free(js);
     const LynVal *sel = find_by(qs, "sql", "SELECT email FROM accounts WHERE password = ?");
     CHECK(sel && strcmp(lyn_as_str(lyn_arr_get(lyn_obj_get(sel, "bindings"), 0), ""), M) == 0, "SELECT ... WHERE password = ?");
@@ -4498,6 +4526,7 @@ static void test_ports(void) {
 int main(int argc, char **argv) {
     cob_init(0, NULL);
     if (argc == 3 && strcmp(argv[1], "studio:demo") == 0) return lyn_studio_print_demo(argv[2]); /* Studio runs a demo apart */
+    if (argc == 5 && strcmp(argv[1], "schedule:run") == 0) return lyn_schedule_run(argv[3], argv[2], 3); /* and a task */
     setvbuf(stdout, NULL, _IONBF, 0);
     unsetenv("LYN_ADMIN_PASSWORD");
     unsetenv("LYN_ADMIN_PASSWORD_HASH");

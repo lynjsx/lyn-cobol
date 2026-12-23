@@ -54,6 +54,7 @@ void lyn_program_symbol(const char *prefix, const char *ns, const char *name, ch
 /* cobc: where it is, and running it (argv[0] = lyn_cobc()) without a shell. What it says goes to out. */
 const char *lyn_cobc(void);
 bool        lyn_run_cobc(char *const argv[], LynBuf *out);
+void        lyn_cobc_reads_only(const char *dir); /* cobc and its C compiler read dir, the system's folders and their own (NULL: as this process) */
 
 /* cobc -fsyntax-only on generated source */
 bool lyn_verify_cobol_syntax(const char *cobol_src, const char *tmp_dir, char *err_buf, size_t err_cap);

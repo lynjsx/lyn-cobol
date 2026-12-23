@@ -54,6 +54,11 @@ void lyn_req_init(LynReqCtx *rc, LynApp *app, LynVal *req_obj) {
  * Then every request looks the signed-in account up again: a deleted account is signed out at once, a
  * changed role counts at once, and a changed password ends the sessions made with the old one. */
 
+/* "id" is what the configured key column has, also in a table with a column "id" that is something else */
+static void key_as_id(LynVal *row, const char *col) {
+    if (row && strcmp(col, "id") != 0 && lyn_obj_has(row, col)) lyn_obj_set(row, "id", lyn_clone(lyn_obj_get(row, col)));
+}
+
 static LynVal *user_row(LynReqCtx *rc, const LynVal *id) {
     LynVal *cfg = rc->app && rc->app->config ? lyn_obj_get(rc->app->config, "auth") : NULL;
     const char *table = lyn_obj_get_str(cfg, "table", "");
@@ -65,6 +70,7 @@ static LynVal *user_row(LynReqCtx *rc, const LynVal *id) {
     lyn_arr_push(p, lyn_clone(id));
     LynVal *row = lyn_db_query_one(rc->app->db, sql, p);
     lyn_free(p);
+    key_as_id(row, col);
     return row;
 }
 
@@ -451,7 +457,7 @@ static char *render(LynReqCtx *rc, const char *name, const LynVal *props, const 
     lyn_cobrt_invoke(sym);
     lyn_cobrt_leave(prev);
     rc->depth--;
-    if (in.has_error) fprintf(stderr, "[lyn] %s: %s\n", name, in.error_msg);
+    if (in.has_error) { rc->threw = true; fprintf(stderr, "[lyn] %s: %s\n", name, in.error_msg); }
     char *html = in.rendered_html ? in.rendered_html : lyn_strdup("");
     lyn_free(in.bindings);
     lyn_free(in.branches);
@@ -463,7 +469,16 @@ static char *render(LynReqCtx *rc, const char *name, const LynVal *props, const 
 char *lyn_render_component(LynReqCtx *rc, const char *name, const LynVal *props, const char *children) { return render(rc, name, props, children, false); }
 char *lyn_render_page(LynReqCtx *rc, const char *name, const LynVal *props, const char *children) { return render(rc, name, props, children, true); }
 
-static void script_tag(LynBuf *b, const char *file) {
+static void script_tag(const LynReqCtx *rc, LynBuf *b, const char *file) {
+    const LynRuntimeFile *f = rc->inline_js ? lyn_runtime_file(file) : NULL;
+    if (f) {
+        lynbuf_puts(b, "\n<script data-lyn-runtime>\n");
+        const char *p = (const char *)f->data, *end = p + f->len, *hit;
+        while (p < end && (hit = strstr(p, "</script"))) { lynbuf_append(b, p, (size_t)(hit - p)); lynbuf_puts(b, "<\\/script"); p = hit + 8; }
+        if (p < end) lynbuf_append(b, p, (size_t)(end - p));
+        lynbuf_puts(b, "\n</script>");
+        return;
+    }
     lynbuf_appendf(b, "\n<script src=\"/_lyn/assets/%s?v=%s\" data-lyn-runtime></script>", file, lyn_runtime_version());
 }
 
@@ -496,14 +511,14 @@ char *lyn_render_document(LynReqCtx *rc, const char *body_html) {
     lynbuf_puts(&b, body);
 
     /* A page without interactive parts gets no JavaScript; others get the files they use */
-    if (rc->needs_lyn || rc->dev) script_tag(&b, "lyn.js");
-    if (rc->needs_blocks)  script_tag(&b, "blocks.js");
-    if (rc->needs_context) script_tag(&b, "context.js");
-    if (rc->needs_server)  script_tag(&b, "server.js");
-    if (rc->needs_live)    script_tag(&b, "live.js");
-    if (rc->dev) { script_tag(&b, "nav.js"); script_tag(&b, "hmr.js"); }
+    if (rc->needs_lyn || rc->dev) script_tag(rc, &b, "lyn.js");
+    if (rc->needs_blocks)  script_tag(rc, &b, "blocks.js");
+    if (rc->needs_context) script_tag(rc, &b, "context.js");
+    if (rc->needs_server)  script_tag(rc, &b, "server.js");
+    if (rc->needs_live)    script_tag(rc, &b, "live.js");
+    if (rc->dev) { script_tag(rc, &b, "nav.js"); script_tag(rc, &b, "hmr.js"); }
     if (rc->needs_lyn) {
-        script_tag(&b, "cobol.js");
+        script_tag(rc, &b, "cobol.js");
         lynbuf_puts(&b, "\n<script data-lyn-components>\n");
         for (size_t i = 0; i < rc->used_comps->u.o.len; i++) lynbuf_puts(&b, lyn_as_str(rc->used_comps->u.o.entries[i].val, ""));
         lynbuf_puts(&b, "</script>");

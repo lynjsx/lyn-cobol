@@ -58,6 +58,9 @@ typedef struct LynServer LynServer;
 
 /* The address that connected; false when the system no longer knows it: the connection is over already */
 bool       lyn_server_peer(const struct sockaddr_in *from, socklen_t len, char *out, size_t cap);
+/* macOS: does another program listen on this port at all addresses? One at 127.0.0.1 is let in beside it, and gets only
+ * a part of what is asked */
+bool       lyn_server_port_is_shared(const char *host, int port);
 /* A listening socket, or -1 with the reason in err */
 int        lyn_server_listen(const char *host, int port, int *actual_port_out, char *err, size_t err_cap);
 LynServer *lyn_server_start_fd(LynApp *app, int listen_fd);

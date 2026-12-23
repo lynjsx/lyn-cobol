@@ -283,8 +283,8 @@ void lynbuf_putc(LynBuf *b, char c) {
 }
 
 void lynbuf_append(LynBuf *b, const char *s, size_t len) {
-    if (!s || len == 0) return;
-    lynbuf_reserve(b, len);
+    if (!s || (len == 0 && b->data)) return;
+    lynbuf_reserve(b, len); /* also for "": then there is text, an empty one */
     memcpy(b->data + b->len, s, len);
     b->len += len;
     b->data[b->len] = '\0';
@@ -499,7 +499,9 @@ int64_t lyn_to_int(const LynVal *v) {
     if (!v) return 0;
     switch (v->type) {
         case LYN_INT:    return v->u.i;
-        case LYN_DOUBLE: return (int64_t)v->u.d;
+        case LYN_DOUBLE: /* what no int64_t holds would be undefined */
+            if (isnan(v->u.d)) return 0;
+            return v->u.d >= 9223372036854775807.0 ? INT64_MAX : v->u.d <= -9223372036854775808.0 ? INT64_MIN : (int64_t)v->u.d;
         case LYN_BOOL:   return v->u.b ? 1 : 0;
         case LYN_STR:    return strtoll(v->u.s.ptr, NULL, 10);
         default:         return 0;

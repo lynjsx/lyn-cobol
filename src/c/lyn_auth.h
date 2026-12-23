@@ -18,6 +18,8 @@ typedef struct {
 } LynEnv;
 
 void        lyn_env_init(LynEnv *e, const char *project_dir);
+/* The same with the key of development kept in cache_dir ("cache" in lyn.json), not in .lyn-cache */
+void        lyn_env_init_in(LynEnv *e, const char *project_dir, const char *cache_dir);
 void        lyn_env_free(LynEnv *e);
 const char *lyn_env_get(const LynEnv *e, const char *key, const char *fallback);
 bool        lyn_env_is_prod(const LynEnv *e);
