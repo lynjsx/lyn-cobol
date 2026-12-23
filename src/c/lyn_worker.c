@@ -66,9 +66,23 @@ static bool one_job(LynApp *app) {
 bool lyn_work_one_job(LynApp *app) {
     lyn_cobol_lock();
     lyn_app_database(app);
-    bool did = (!app->db || app->db_ready) && one_job(app);
+    bool ready = !app->db || app->db_ready;
+    if (ready) lyn_queue_catch_up(&app->queue);
+    bool did = ready && one_job(app);
     lyn_cobol_unlock();
     return did;
+}
+
+bool lyn_work_catch_up(LynApp *app) {
+    lyn_cobol_lock();
+    lyn_app_database(app);
+    bool all = lyn_queue_catch_up(&app->queue);
+    lyn_cobol_unlock();
+    return all;
+}
+
+void lyn_work_ends(LynApp *app) {
+    if (!lyn_work_catch_up(app)) fprintf(stderr, "[lyn] The database can't be written, so it isn't told how the last jobs ended: they run again later\n");
 }
 
 typedef struct { LynApp *app; LynRunMark *mark; struct timespec since; double *ms; char *err; size_t cap; } Run;

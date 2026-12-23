@@ -53,6 +53,48 @@ static bool is(LynQueue *q, int64_t id, const char *key, const char *want) {
     return false;
 }
 
+/* A job has ended, and the database can't be told: it doesn't run again, also not when its lease is over, and its row gets the end
+ * as soon as that can be written, unless another worker has the job by then */
+static void test_unsaved(void) {
+    printf("  jobs that end while the database can't be written\n");
+    LynDb *db = fresh_db();
+    LynQueue a, b;
+    lyn_queue_init(&a, db, NULL);
+    lyn_queue_init(&b, db, NULL);
+    db->quiet = true;
+    const char *const refuse = "CREATE TRIGGER full BEFORE UPDATE ON lyn_jobs WHEN OLD.status = 'running' AND NEW.lease = '' BEGIN SELECT RAISE(ABORT, 'disk full'); END";
+    int64_t id[4];
+    LynVal *job[4], *result = lyn_str("sent");
+    for (int i = 0; i < 4; i++) id[i] = lyn_queue_push(&a, "mail", NULL, 0, 0, NULL, NULL, i == 2 ? 1 : 3);
+    for (int i = 0; i < 3; i++) job[i] = lyn_queue_pop(&a, 0); /* (each lease is over at once; an older job goes first, so:) */
+    for (int i = 0; i < 3; i++) lyn_free(job[i]);
+    lyn_db_exec_script(db, "UPDATE lyn_jobs SET status = 'pending', attempts = 0, lease = '', lease_until = 0");
+    for (int i = 0; i < 3; i++) job[i] = lyn_queue_pop(&a, 60);
+    CHECK(job[0] && job[1] && job[2] && lyn_obj_get_int(job[2], "id", 0) == id[2], "three jobs run");
+    lyn_db_exec_script(db, refuse);
+    CHECK(lyn_queue_complete(&a, id[0], lyn_obj_get_str(job[0], "lease", ""), result) && lyn_queue_complete(&a, id[1], lyn_obj_get_str(job[1], "lease", ""), result) &&
+          lyn_queue_fail(&a, id[2], lyn_obj_get_str(job[2], "lease", ""), "no paper", true), "their ends are taken");
+    CHECK(!lyn_queue_catch_up(&a) && is(&a, id[0], "status", "running"), "and can't be written yet");
+    lyn_db_exec_script(db, "UPDATE lyn_jobs SET lease_until = 1 WHERE status = 'running'");
+    LynVal *next = lyn_queue_pop(&a, 60);
+    CHECK(next && lyn_obj_get_int(next, "id", 0) == id[3] && is(&a, id[2], "status", "running"), "the next job is another one, though their leases are over");
+    CHECK(lyn_queue_pop(&a, 60) == NULL, "and then none");
+    lyn_free(next);
+    LynVal *theirs = lyn_queue_pop(&b, 60); /* another worker, that knows nothing of it, takes the first one over */
+    CHECK(theirs && lyn_obj_get_int(theirs, "id", 0) == id[0], "another worker may have one");
+    lyn_db_exec_script(db, "DROP TRIGGER full");
+    CHECK(lyn_queue_catch_up(&a) && lyn_queue_catch_up(&a), "now they are written");
+    CHECK(is(&a, id[0], "status", "running") && is(&a, id[0], "result", ""), "the job that another worker has is left to it");
+    CHECK(is(&a, id[1], "status", "completed") && is(&a, id[1], "result", "\"sent\"") && is(&a, id[1], "attempts", "1"), "the one that ended is completed");
+    CHECK(is(&a, id[2], "status", "dead") && is(&a, id[2], "last_error", "no paper"), "the one that failed for the last time has failed");
+    lyn_free(theirs);
+    for (int i = 0; i < 3; i++) lyn_free(job[i]);
+    lyn_free(result);
+    lyn_queue_free(&a);
+    lyn_queue_free(&b);
+    lyn_db_close(db);
+}
+
 /* A worker whose lease is over has nothing to say any more, whatever it tries */
 static void test_lease(LynQueue *a, LynQueue *b, const char *where) {
     printf("  a lease that ran out (%s)\n", where);
@@ -978,6 +1020,7 @@ int main(void) {
     cob_init(0, NULL);
     lyn_mkdir_p("build/tmp");
     test_queue();
+    test_unsaved();
     test_mail();
     test_cache();
     test_rules();

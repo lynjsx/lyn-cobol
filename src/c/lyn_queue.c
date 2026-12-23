@@ -56,6 +56,7 @@ void lyn_queue_init(LynQueue *q, LynDb *db, LynLive *live) {
     q->live = live;
     if (live) { live->queue = q; live->job_owner = job_owner; }
     q->mem_jobs = lyn_arr();
+    q->unsaved = lyn_arr();
     q->next_id = 1;
     pthread_mutex_init(&q->mu, NULL);
     if (db && db->sqlite_handle && !db->bad_file) lyn_queue_ensure_schema(db);
@@ -83,6 +84,7 @@ void lyn_queue_free(LynQueue *q) {
     if (q->live && q->live->queue == q) { q->live->queue = NULL; q->live->job_owner = NULL; }
     pthread_mutex_destroy(&q->mu);
     lyn_free(q->mem_jobs);
+    lyn_free(q->unsaved);
     memset(q, 0, sizeof(*q));
 }
 
@@ -158,6 +160,16 @@ int64_t lyn_queue_push(LynQueue *q, const char *job_type, const LynVal *payload,
     return id;
 }
 
+/* " AND id NOT IN (7, 9)": the jobs that have ended here, which their rows don't say yet; "" for none */
+static char *not_unsaved(const LynQueue *q) {
+    LynBuf b;
+    lynbuf_init(&b);
+    for (size_t i = 0; i < lyn_arr_len(q->unsaved); i++)
+        lynbuf_appendf(&b, "%s%lld", i ? ", " : " AND id NOT IN (", (long long)lyn_obj_get_int(lyn_arr_get(q->unsaved, i), "id", 0));
+    if (b.len) lynbuf_putc(&b, ')');
+    return b.len ? lynbuf_steal(&b) : lyn_strdup("");
+}
+
 LynVal *lyn_queue_pop(LynQueue *q, int lease_seconds) {
     if (!q) return NULL;
     char *lease = lyn_random_hex(16);
@@ -165,12 +177,19 @@ LynVal *lyn_queue_pop(LynQueue *q, int lease_seconds) {
     LynVal *job = NULL;
     pthread_mutex_lock(&q->mu);
     if (q->db) {
+        char *skip = not_unsaved(q), sql[2][4096];
+        bool few = snprintf(sql[0], sizeof(sql[0]), "UPDATE lyn_jobs SET status='dead', lease='', last_error='the worker stopped before the job was done', public_error='', updated_at=? "
+                                                    "WHERE status='running' AND lease_until<=? AND attempts>=max_attempts%s", skip) < (int)sizeof(sql[0]) &&
+                   snprintf(sql[1], sizeof(sql[1]), "UPDATE lyn_jobs SET status='running', attempts=attempts+1, lease=?, lease_until=?, updated_at=? WHERE id=("
+                                                    "SELECT id FROM lyn_jobs WHERE ((status='pending' AND available_at<=?) OR (status='running' AND lease_until<=?))%s "
+                                                    "ORDER BY priority DESC, id LIMIT 1) RETURNING *", skip) < (int)sizeof(sql[1]);
+        free(skip);
+        if (!few) { pthread_mutex_unlock(&q->mu); free(lease); return NULL; } /* hundreds that can't be written: no more until they are */
         /* Workers that died, and no attempts left */
         LynVal *a = lyn_arr();
         lyn_arr_push(a, lyn_int(now));
         lyn_arr_push(a, lyn_int(now));
-        lyn_db_exec(q->db, "UPDATE lyn_jobs SET status='dead', lease='', last_error='the worker stopped before the job was done', public_error='', updated_at=? "
-                           "WHERE status='running' AND lease_until<=? AND attempts>=max_attempts", a);
+        lyn_db_exec(q->db, sql[0], a);
         lyn_free(a);
         a = lyn_arr();
         lyn_arr_push(a, lyn_str(lease));
@@ -178,10 +197,7 @@ LynVal *lyn_queue_pop(LynQueue *q, int lease_seconds) {
         lyn_arr_push(a, lyn_int(now));
         lyn_arr_push(a, lyn_int(now));
         lyn_arr_push(a, lyn_int(now));
-        job = lyn_db_query_one(q->db,
-            "UPDATE lyn_jobs SET status='running', attempts=attempts+1, lease=?, lease_until=?, updated_at=? WHERE id=("
-            "SELECT id FROM lyn_jobs WHERE (status='pending' AND available_at<=?) OR (status='running' AND lease_until<=?) "
-            "ORDER BY priority DESC, id LIMIT 1) RETURNING *", a);
+        job = lyn_db_query_one(q->db, sql[1], a);
         lyn_free(a);
     } else {
         LynVal *best = NULL;
@@ -223,13 +239,69 @@ static LynVal *leased(LynQueue *q, int64_t id, const char *lease) {
     return NULL;
 }
 
-/* sql ends in "... WHERE id=? AND lease=? AND status='running'": true when that was still so */
-static bool while_leased(LynQueue *q, const char *sql, LynVal *args, int64_t id, const char *lease) {
+/* sql ends in "... WHERE id=? AND lease=? AND status='running'": 1 when that was still so, 0 when it wasn't, -1 when the
+ * database can't be written */
+static int64_t while_leased(LynQueue *q, const char *sql, LynVal *args, int64_t id, const char *lease) {
     lyn_arr_push(args, lyn_int(id));
     lyn_arr_push(args, lyn_str(lease));
-    bool ok = lease && *lease && lyn_db_exec(q->db, sql, args) == 1;
+    int64_t n = lease && *lease ? lyn_db_exec(q->db, sql, args) : 0;
     lyn_free(args);
-    return ok;
+    return n;
+}
+
+/* With the queue's lock: how a job ended goes into its row (an answer like while_leased) */
+static int64_t store_end(LynQueue *q, int64_t id, const char *lease, bool done, const char *result, const char *why, const char *for_visitors) {
+    int64_t now = now_s();
+    LynVal *a = lyn_arr();
+    if (done) {
+        lyn_arr_push(a, lyn_str(result));
+        lyn_arr_push(a, lyn_int(now));
+        return while_leased(q, "UPDATE lyn_jobs SET status='completed', progress=100, result=?, lease='', updated_at=? "
+                               "WHERE id=? AND lease=? AND status='running'", a, id, lease);
+    }
+    lyn_arr_push(a, lyn_str(why));
+    lyn_arr_push(a, lyn_str(for_visitors));
+    lyn_arr_push(a, lyn_int(now));
+    lyn_arr_push(a, lyn_int(now));
+    return while_leased(q, "UPDATE lyn_jobs SET status=CASE WHEN attempts>=max_attempts THEN 'dead' ELSE 'pending' END, "
+                           "last_error=?, public_error=?, lease='', available_at=?+(5<<min(attempts,10)), updated_at=? "
+                           "WHERE id=? AND lease=? AND status='running'", a, id, lease);
+}
+
+/* The same; and when the database can't be written, it is kept until it can: the job would run a second time when its lease is over,
+ * though it has sent its mails already. True unless another worker has the job. */
+static bool end_job(LynQueue *q, int64_t id, const char *lease, bool done, const char *result, const char *why, const char *for_visitors) {
+    int64_t n = store_end(q, id, lease, done, result, why, for_visitors);
+    if (n >= 0) return n == 1;
+    LynVal *u = lyn_obj();
+    lyn_obj_set_int(u, "id", id);
+    lyn_obj_set_str(u, "lease", lease);
+    lyn_obj_set_bool(u, "done", done);
+    lyn_obj_set_str(u, "result", result);
+    lyn_obj_set_str(u, "error", why);
+    lyn_obj_set_str(u, "visitors", for_visitors);
+    lyn_arr_push(q->unsaved, u);
+    fprintf(stderr, "[lyn] job %lld has %s, and the database can't be told now: it is told as soon as it can be written\n", (long long)id, done ? "ended" : "failed");
+    return true;
+}
+
+bool lyn_queue_catch_up(LynQueue *q) {
+    if (!q || !q->db) return true;
+    pthread_mutex_lock(&q->mu);
+    LynVal *all = q->unsaved;
+    size_t kept = 0;
+    for (size_t i = 0; i < lyn_arr_len(all); i++) {
+        LynVal *u = all->u.a.items[i];
+        int64_t id = lyn_obj_get_int(u, "id", 0);
+        int64_t n = store_end(q, id, lyn_obj_get_str(u, "lease", ""), lyn_obj_get_bool(u, "done", false), lyn_obj_get_str(u, "result", ""),
+                              lyn_obj_get_str(u, "error", ""), lyn_obj_get_str(u, "visitors", ""));
+        if (n < 0) { all->u.a.items[kept++] = u; continue; }
+        if (n == 0) fprintf(stderr, "[lyn] job %lld ended while the database was away, and it isn't this worker's any more: its end is dropped\n", (long long)id);
+        lyn_free(u);
+    }
+    all->u.a.len = kept;
+    pthread_mutex_unlock(&q->mu);
+    return kept == 0;
 }
 
 bool lyn_queue_progress(LynQueue *q, int64_t job_id, const char *lease, int pct, const char *message) {
@@ -247,7 +319,7 @@ bool lyn_queue_progress(LynQueue *q, int64_t job_id, const char *lease, int pct,
         lyn_arr_push(a, lyn_int(until));
         lyn_arr_push(a, lyn_int(now));
         ok = while_leased(q, "UPDATE lyn_jobs SET progress=?, progress_msg=?, lease_until=?, updated_at=? "
-                             "WHERE id=? AND lease=? AND status='running'", a, job_id, lease);
+                             "WHERE id=? AND lease=? AND status='running'", a, job_id, lease) == 1;
     } else {
         LynVal *j = leased(q, job_id, lease);
         if (j) {
@@ -276,13 +348,8 @@ bool lyn_queue_complete(LynQueue *q, int64_t job_id, const char *lease, const Ly
     char *rjson = result ? lyn_json_stringify(result) : lyn_strdup("{}");
     bool ok;
     pthread_mutex_lock(&q->mu);
-    if (q->db) {
-        LynVal *a = lyn_arr();
-        lyn_arr_push(a, lyn_str(rjson));
-        lyn_arr_push(a, lyn_int(now_s()));
-        ok = while_leased(q, "UPDATE lyn_jobs SET status='completed', progress=100, result=?, lease='', updated_at=? "
-                             "WHERE id=? AND lease=? AND status='running'", a, job_id, lease);
-    } else {
+    if (q->db) ok = end_job(q, job_id, lease, true, rjson, "", "");
+    else {
         LynVal *j = leased(q, job_id, lease);
         if (j) {
             lyn_obj_set_str(j, "status", "completed");
@@ -297,7 +364,6 @@ bool lyn_queue_complete(LynQueue *q, int64_t job_id, const char *lease, const Ly
     return ok;
 }
 
-/* Tries again after 10, 20, 40 ... seconds; after the last attempt the job is "dead" and stays for a look */
 /* What a page may show of a job. Why it failed (a table, a path, an address) is for Studio and the log, unless the program said it
  * with LYN-RPC-THROW: that text is written for whoever asked for the job. */
 static void for_pages(LynVal *job) {
@@ -307,22 +373,15 @@ static void for_pages(LynVal *job) {
     lyn_obj_del(job, "lease"); /* the worker's, nobody else's */
 }
 
+/* Tries again after 10, 20, 40 ... seconds; after the last attempt the job is "dead" and stays for a look */
 bool lyn_queue_fail(LynQueue *q, int64_t job_id, const char *lease, const char *error, bool for_visitors) {
     if (!q) return false;
     const char *why = error && *error ? error : "failed";
     int64_t now = now_s();
     bool ok;
     pthread_mutex_lock(&q->mu);
-    if (q->db) {
-        LynVal *a = lyn_arr();
-        lyn_arr_push(a, lyn_str(why));
-        lyn_arr_push(a, lyn_str(for_visitors ? why : ""));
-        lyn_arr_push(a, lyn_int(now));
-        lyn_arr_push(a, lyn_int(now));
-        ok = while_leased(q, "UPDATE lyn_jobs SET status=CASE WHEN attempts>=max_attempts THEN 'dead' ELSE 'pending' END, "
-                             "last_error=?, public_error=?, lease='', available_at=?+(5<<min(attempts,10)), updated_at=? "
-                             "WHERE id=? AND lease=? AND status='running'", a, job_id, lease);
-    } else {
+    if (q->db) ok = end_job(q, job_id, lease, false, "", why, for_visitors ? why : "");
+    else {
         LynVal *j = leased(q, job_id, lease);
         if (j) {
             int64_t att = lyn_obj_get_int(j, "attempts", 1);

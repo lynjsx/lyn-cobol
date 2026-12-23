@@ -135,6 +135,7 @@ static int worker(const char *dir, int listen_fd, int ready, int alive, bool aga
     lyn_studio_stop();
     lyn_worker_stop(jobs);
     lyn_server_stop(srv);
+    if (jobs) lyn_work_ends(app);
     lyn_cobol_lock(); /* nothing runs any more when the database closes */
     lyn_db_close(app->db);
     fflush(NULL);
@@ -256,6 +257,8 @@ int lyn_queue_work(const char *dir, bool once) {
         if (once) break;
         nap_ms(500);
     }
+    for (int i = 0; i < 60 && !g_stop && !lyn_work_catch_up(app); i++) nap_ms(500); /* a database that is away for a moment */
+    lyn_work_ends(app);
     bool readable = app->db_ready; /* (at the start it was said why it isn't) */
     if (readable) printf("%d job%s done\n", done, done == 1 ? "" : "s");
     else fprintf(stderr, "The database can't be read, so its jobs didn't run\n");

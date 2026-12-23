@@ -424,7 +424,9 @@ LynVal *lyn_run_job(LynReqCtx *rc, const LynVal *job, int *status, char *err, si
     const LynVal *fn = lyn_obj_get(rc->app->functions, lyn_obj_get_str(rc->app->jobs, type, ""));
     if (!fn) { *status = 500; snprintf(err, cap, "No program has *> @Job(\"%s\")", type); return NULL; }
     /* a list gives the program its items, anything else is its one argument */
-    LynVal *args = lyn_json_parse(lyn_obj_get_str(job, "payload", ""), NULL, 0);
+    const char *payload = lyn_obj_get_str(job, "payload", "");
+    LynVal *args = lyn_json_parse(payload, NULL, 0);
+    if (!args && *payload) { *status = 500; snprintf(err, cap, "The values of this job aren't JSON, so its program didn't run"); return NULL; }
     if (!args || args->type != LYN_ARR) {
         LynVal *one = lyn_arr();
         lyn_arr_push(one, args ? args : lyn_obj());

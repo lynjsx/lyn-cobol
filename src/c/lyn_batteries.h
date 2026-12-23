@@ -168,6 +168,7 @@ typedef struct {
     LynVal         *mem_jobs;
     int64_t         next_id;
     LynLive        *live;     /* progress goes to the channel job:<id> */
+    LynVal         *unsaved;         /* how jobs ended that the database couldn't be told: [{id, lease, ok, result, error, visitors}] */
     pthread_mutex_t mu;
 } LynQueue;
 
@@ -183,6 +184,9 @@ int64_t lyn_queue_push(LynQueue *q, const char *job_type, const LynVal *payload,
 LynVal *lyn_queue_pop(LynQueue *q, int lease_seconds);
 bool    lyn_queue_progress(LynQueue *q, int64_t job_id, const char *lease, int pct, const char *message);
 bool    lyn_queue_complete(LynQueue *q, int64_t job_id, const char *lease, const LynVal *result);
+/* complete and fail keep what the database can't take now; this writes it, as long as the job is still this worker's. Before a job is
+ * taken, and at the end. false: something is left */
+bool    lyn_queue_catch_up(LynQueue *q);
 /* for_visitors: the program wrote the text for them (LYN-RPC-THROW); else pages read "The job failed" */
 bool    lyn_queue_fail(LynQueue *q, int64_t job_id, const char *lease, const char *error, bool for_visitors);
 LynVal *lyn_queue_get_job(LynQueue *q, int64_t job_id, const char *requester_id, bool is_admin);

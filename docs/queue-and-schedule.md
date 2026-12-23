@@ -50,7 +50,10 @@ Put a job into the queue, and answer the visitor at once:
 - `LYN-RPC-THROW` makes the job fail. It is tried 3 times, with 10 and then 20 seconds between. After that it is `dead`.
 - `RETURN-CODE` doesn't: after `LYN-DB-EXEC` it is how many rows changed, so a job may well end with one that isn't 0.
 - A job can run twice, for example after a crash. Write it so that this does no harm.
+- When the database is away at the moment a job ends, the worker writes the end down as soon as it is back, and doesn't
+  run the job again. A worker that stops before that can't: the job runs once more later.
 - Values that aren't whole JSON, such as a list that is longer than its field, aren't queued: the job's number is -1.
+  A job that is in the table with such values fails, and its program doesn't run.
 - A job has 300 seconds; every `LYN-JOB-PROGRESS` starts them anew.
 
 ## What is in the queue
