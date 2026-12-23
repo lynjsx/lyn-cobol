@@ -123,7 +123,7 @@ typedef struct {
     bool        dev;          /* this page reloads itself when the source changes */
     bool        inline_js;    /* the runtime's scripts stand in the page itself (Studio's demos: a frame without an address) */
     bool        threw;        /* a component stopped with CALL "LYN-RPC-THROW": the page is without it */
-    char        threw_at[PATH_MAX + 32]; /* "ui/Card.lyncb:12: ", where a program said so last, for the terminal */
+    char        threw_at[4096 + 32]; /* "ui/Card.lyncb:12: ", where a program said so last, for the terminal */
     int         retry_after;  /* seconds, after lyn_guard said 429 */
     LynVal     *route_info;   /* for Studio's profiler: {kind, pattern, handler, params} of what answered */
 } LynReqCtx;

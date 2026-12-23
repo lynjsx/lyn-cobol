@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { LYNCB, app, ask, check, done, hub, program, rpc, run, same, serve, sleep } from './lib.mjs';
+import { LYNCB, app, ask, check, done, hub, program, run, same, serve, sleep } from './lib.mjs';
 
 const PORT = Number(process.env.LYN_TEST_PORT || 4994);
 const none = '       01 WS-N               PIC 9(6)    VALUE 0.', text = '       01 WS-TEXT            PIC X(40)   VALUE SPACES.';
@@ -40,9 +40,13 @@ const generated = () => list(dir, '.lyn-cache/gen').filter(f => /^\.lyn-cache\/g
 same(generated().filter(f => f.endsWith('.cob')).map(f => f.replace(/^\d+_/, '')), ['api.cob', 'Fresh.cob', 'Old.cob', 'Index.cob', 'Layout.cob', 'NotFound.cob', 'Sale.cob', 'Post.cob'], 'one generated file for each source file');
 
 const s = await serve(dir, PORT, { env: { LYN_JOBS: 'off' } });
-const get = async (url, headers = {}) => { try { return await ask(s, url, { headers }); } catch { return { status: 0, text: '' }; } };
+const get = async (url, headers = {}) => { for (let i = 0; ; i++) try { return await ask(s, url, { headers }); } catch (e) { if (i > 600) throw e; await sleep(50); } };
 const until = async (url, want, what) => { let last; for (let i = 0; i < 600; i++) { last = await get(url); if (want(last)) return check(true, what); await sleep(50); } return check(false, what, `${last.status} ${last.text.slice(0, 500)}\n${s.log.slice(-500)}`); };
-const studio = async (action, body) => (await ask(s, `/_lyn/studio/api/${action}`, { method: body ? 'POST' : 'GET', headers: { 'X-Lyn-Studio': '1', ...(body ? { 'Content-Type': 'application/json' } : {}) }, ...(body ? { body: JSON.stringify(body) } : {}) }));
+// (after a change the server starts again, and a request that comes just then is cut)
+const studio = async (action, body, server = s) => {
+  const options = { method: body ? 'POST' : 'GET', headers: { 'X-Lyn-Studio': '1', ...(body ? { 'Content-Type': 'application/json' } : {}) }, ...(body ? { body: JSON.stringify(body) } : {}) };
+  for (let i = 0; ; i++) try { return await ask(server, `/_lyn/studio/api/${action}`, options); } catch (e) { if (i > 600) throw e; await sleep(50); }
+};
 try {
   const home = plain((await get('/')).text);
   check(home.includes('<main id="own">') && home.includes('Fresh: from lyncb'), 'a .lcob layout around a .lyncb page with a .lcob component', home);
@@ -67,7 +71,7 @@ try {
 
   // a change and a rename reach the server and the page that is open
   const stream = [];
-  const reload = http.get(`${s.base}/_lyn/hmr`, x => x.on('data', d => stream.push(String(d))));
+  const reload = http.get(`${s.base}/_lyn/hmr`, x => { x.on('data', d => stream.push(String(d))); x.on('error', () => {}); });
   reload.on('error', () => {});
   for (let i = 0; i < 100 && !stream.length; i++) await sleep(50);
   const fresh = path.join(dir, 'ui/components/Fresh.lcob'), was = fs.readFileSync(fresh, 'utf8');
@@ -136,11 +140,7 @@ for (const [n, [setting, ext, other]] of [[{ extension: 'lcob' }, 'lcob', 'lyncb
   r = await run(['ui:add', 'Badge', made]);
   check(r.code !== 0 && r.out.includes(`Badge.${other} is already there`), `and refuses a component that is there as .${other}`, r.out);
   const w = await serve(made, PORT + 1 + n, { env: { ...github.env, LYN_JOBS: 'off' } });
-  const post = async (action, body) => { // (after a new file the server starts again)
-    for (let i = 0; i < 600; i++) {
-      try { return (await ask(w, `/_lyn/studio/api/${action}`, body ? { method: 'POST', headers: { 'X-Lyn-Studio': '1', 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : { headers: { 'X-Lyn-Studio': '1' } })).json; } catch { await sleep(50); }
-    }
-  };
+  const post = async (action, body) => (await studio(action, body, w)).json;
   try {
     same((await post('overview')).framework.fileExt, `.${ext}`, `Studio says .${ext}`);
     const installed = async name => (await post('ui/catalog')).catalog.find(c => c.name === name)?.installed;
