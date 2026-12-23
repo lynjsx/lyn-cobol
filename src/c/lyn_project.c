@@ -945,6 +945,9 @@ static LynApp *load(const char *root_dir, bool check, LynVal **errors_out) {
             ok = false;
         }
         free(raw);
+    } else if (access(path, F_OK) == 0) { /* not as if it weren't there: who may use the console stands in it */
+        add_error(errors, "CONFIG", path, 1, "This file can't be read");
+        ok = false;
     }
     if (!app->config || app->config->type != LYN_OBJ) {
         lyn_free(app->config);
@@ -965,6 +968,11 @@ static LynApp *load(const char *root_dir, bool check, LynVal **errors_out) {
     app->paths = malloc(sizeof(LynPaths));
     lyn_paths_resolve(dir, app->config, app->paths, !check);
     lyn_env_init_in(&app->env, dir, app->paths->cache);
+    if (app->env.unreadable) {
+        snprintf(path, sizeof(path), "%s/.env", dir);
+        add_error(errors, "ENV", path, 1, "This file can't be read, so nobody knows whether this is production. Does it belong to the account that runs this?");
+        ok = false;
+    }
     if (!check && !lyn_env_validate_app_key(&app->env, key_err, sizeof(key_err))) {
         add_error(errors, "H-05", NULL, 0, key_err);
         ok = false;

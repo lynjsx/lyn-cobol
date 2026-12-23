@@ -354,7 +354,13 @@ static void test_rules(void) {
         {"{\"a\":\"1e5\"}", "{\"a\":\"numeric\"}", false}, {"{\"a\":\"nan\"}", "{\"a\":\"numeric\"}", false}, {"{\"a\":\"0x1\"}", "{\"a\":\"numeric\"}", false}, {"{\"a\":\"-3.5\"}", "{\"a\":\"numeric\"}", true},
         {"{\"a\":\"ñañañ\"}", "{\"a\":\"max:5\"}", true}, {"{\"a\":\"abcdef\"}", "{\"a\":\"max:5\"}", false}, {"{\"a\":[1,2]}", "{\"a\":\"min:3\"}", false}, {"{\"a\":[]}", "{\"a\":\"required\"}", false},
         {"{\"a\":\"b\"}", "{\"a\":\"in:a,b\"}", true}, {"{\"a\":\"a,b\"}", "{\"a\":\"in:a,b\"}", false}, {"{\"a\":\"x\"}", "{\"a\":\"requird\"}", false}, {"{\"a\":\"x\"}", "{\"a\":\"min:abc\"}", false},
-        {"{\"a\":\"https://example.com/x\"}", "{\"a\":\"url\"}", true}, {"{\"a\":\"javascript:alert(1)\"}", "{\"a\":\"url\"}", false}, {"{\"a\":\"http://\"}", "{\"a\":\"url\"}", false}};
+        {"{\"a\":\"https://example.com/x\"}", "{\"a\":\"url\"}", true}, {"{\"a\":\"javascript:alert(1)\"}", "{\"a\":\"url\"}", false}, {"{\"a\":\"http://\"}", "{\"a\":\"url\"}", false},
+        /* a line break at the end, a blank or a NUL isn't part of any of them */
+        {"{\"a\":\"ann@example.com\\n\"}", "{\"a\":\"email\"}", false}, {"{\"a\":\"ann@example.com\\r\\nBcc: x@example.com\"}", "{\"a\":\"email\"}", false}, {"{\"a\":\"ann@example.com \"}", "{\"a\":\"email\"}", false},
+        {"{\"a\":\"an n@example.com\"}", "{\"a\":\"email\"}", false}, {"{\"a\":\"ann@exam\\tple.com\"}", "{\"a\":\"email\"}", false}, {"{\"a\":\"añn@example.com\"}", "{\"a\":\"email\"}", true},
+        {"{\"a\":\"12\\n\"}", "{\"a\":\"numeric\"}", false}, {"{\"a\":\"12\\n\"}", "{\"a\":\"integer\"}", false}, {"{\"a\":\"b\\n\"}", "{\"a\":\"in:a,b\"}", false},
+        {"{\"a\":\"https://example.com/x\\n\"}", "{\"a\":\"url\"}", false}, {"{\"a\":\"https://example.com/\\tx\"}", "{\"a\":\"url\"}", false}, {"{\"a\":\"two\\nlines\"}", "{\"a\":\"required|max:9\"}", true},
+        {"{\"a\":\"b\\u0000c\"}", "{\"a\":\"in:a,b\"}", false}, {"{\"a\":\"abc\\u0000defghi\"}", "{\"a\":\"max:5\"}", false}, {"{\"a\":\"ann@example.com\\u0000\"}", "{\"a\":\"email\"}", false}, {"{\"a\":\"\\u0000\"}", "{\"a\":\"max:5\"}", false}};
     for (size_t i = 0; i < sizeof(V) / sizeof(*V); i++) {
         LynVal *d = lyn_json_parse(V[i].data, NULL, 0), *r = lyn_json_parse(V[i].rules, NULL, 0), *res = lyn_validate(d, r);
         char what[200];
@@ -502,6 +508,35 @@ static void test_shared(void) {
     LynVal *none = lyn_perms_effective_set(perms, "12"), *ghosts = lyn_perms_effective_set(perms, "11");
     CHECK(lyn_arr_len(none) == 0 && lyn_arr_len(ghosts) == 0, "The lists say so too");
     lyn_free(none); lyn_free(ghosts);
+    /* What can't be read isn't "nothing": it may be what denies it. Each of these has posts.*, and is denied one of them in
+     * another table: the table is away, or its rows can be read as far as the denial */
+    static const struct { const char *user, *role, *denied, *table, *rows; } DENIED[] = {
+        {"13", NULL, "posts.publish", "lyn_user_permissions", "effect = 'allow'"}, {"14", "editor", "posts.delete", "lyn_role_permissions", "effect = 'allow'"},
+        {"15", NULL, "posts.delete", "lyn_user_roles", "0"}, {"16", NULL, "posts.delete", "lyn_user_group_members", "0"}};
+    static const char *const OWN[] = {
+        "INSERT INTO lyn_user_permissions VALUES ('13', 'posts.read', 'allow'), ('13', 'posts.publish', 'deny'), ('14', 'posts.*', 'allow'), ('15', 'posts.*', 'allow'), ('16', 'posts.*', 'allow')",
+        "INSERT INTO lyn_user_roles VALUES ('15', 'editor')", "INSERT INTO lyn_user_group_members VALUES (5, '16')", NULL};
+    for (int i = 0; OWN[i]; i++) CHECK(lyn_db_exec(db, OWN[i], NULL) >= 0, OWN[i]);
+    db->quiet = true;
+    for (size_t i = 0; i < 2 * sizeof(DENIED) / sizeof(*DENIED); i++) {
+        const char *user = DENIED[i / 2].user, *role = DENIED[i / 2].role, *denied = DENIED[i / 2].denied, *table = DENIED[i / 2].table;
+        char sql[400];
+        bool before = lyn_perms_can_as(perms, user, role, "posts.edit") && !lyn_perms_can_as(perms, user, role, denied);
+        snprintf(sql, sizeof(sql), "ALTER TABLE %s RENAME TO kept", table);
+        bool made = lyn_db_exec(db, sql, NULL) >= 0;
+        snprintf(sql, sizeof(sql), "CREATE VIEW %s AS SELECT * FROM kept WHERE %s UNION ALL SELECT * FROM kept WHERE NOT (%s) AND abs(-9223372036854775807 - (rowid > 0)) > 0", table, DENIED[i / 2].rows, DENIED[i / 2].rows);
+        if (i % 2) made = made && lyn_db_exec(db, sql, NULL) >= 0;
+        LynVal *said = lyn_perms_inspect_as(perms, user, role, denied), *other = lyn_perms_inspect_as(perms, user, role, "posts.edit");
+        bool refused = !lyn_obj_get_bool(said, "allowed", true) && !lyn_obj_get_bool(other, "allowed", true) && !lyn_perms_can_as(perms, user, role, "none|posts.*");
+        if (!made || !before || !refused || strcmp(lyn_obj_get_str(said, "reason", ""), "UNREADABLE") != 0)
+            fprintf(stderr, "  %s %s: made %d, before %d, refused %d: %s\n", table, i % 2 ? "halfway" : "away", made, before, refused, lyn_obj_get_str(said, "reason", ""));
+        CHECK(made && before && refused && strcmp(lyn_obj_get_str(said, "reason", ""), "UNREADABLE") == 0, "A denial that can't be read isn't none");
+        lyn_free(said); lyn_free(other);
+        if (i % 2) { snprintf(sql, sizeof(sql), "DROP VIEW %s", table); lyn_db_exec(db, sql, NULL); }
+        snprintf(sql, sizeof(sql), "ALTER TABLE kept RENAME TO %s", table);
+        CHECK(lyn_db_exec(db, sql, NULL) >= 0 && lyn_perms_can_as(perms, user, role, "posts.edit") && !lyn_perms_can_as(perms, user, role, denied), "And it is as before when it can be read again");
+    }
+    db->quiet = false;
     lyn_perms_free(perms);
     /* Several statements in one text: with a list of values, also an empty one, none of them runs */
     static const struct { const char *sql, *values; int64_t gives; const char *rows; } EXEC[] = {
@@ -716,12 +751,45 @@ static void test_shared(void) {
     {
         static const char *const T[][4] = {
             {"203.0.113.5", "10.0.0.1", "", "203.0.113.5"}, {"127.0.0.1", "203.0.113.5, 10.0.0.2", "127.0.0.1, 10.0.0.2", "203.0.113.5"},
-            {"127.0.0.1", NULL, "127.0.0.1", "127.0.0.1"}, {"", "127.0.0.1", "127.0.0.1", ""}, {NULL, NULL, "", ""}, {"", "203.0.113.5", "*", ""}};
+            {"127.0.0.1", NULL, "127.0.0.1", "127.0.0.1"}, {"", "127.0.0.1", "127.0.0.1", ""}, {NULL, NULL, "", ""}, {"", "203.0.113.5", "*", ""},
+            /* what stands left of the visitor's address the visitor may have written; "*" trusts who connected, nobody else */
+            {"10.0.0.1", "1.2.3.4, 203.0.113.5", "*", "203.0.113.5"}, {"10.0.0.1", "203.0.113.5", " 10.9.9.9 , * ", "203.0.113.5"}, {"127.0.0.1", "1.2.3.4, 203.0.113.5", "127.0.0.1", "203.0.113.5"},
+            {"127.0.0.1", "10.0.0.3, 10.0.0.2", "127.0.0.1,10.0.0.2,10.0.0.3", "10.0.0.3"}, {"203.0.113.9", "1.2.3.4", "127.0.0.1", "203.0.113.9"}, {"10.0.0.1", "203.0.113.5", "10.0.0.11", "10.0.0.1"},
+            /* with a port, in brackets, and an IPv4 address written as one of IPv6 */
+            {"127.0.0.1", "203.0.113.5:4711", "127.0.0.1", "203.0.113.5"}, {"127.0.0.1", "[2001:db8::7]:443", "127.0.0.1", "2001:db8::7"}, {"127.0.0.1", "[2001:DB8:0::7]", "127.0.0.1", "2001:db8::7"},
+            {"::ffff:127.0.0.1", "203.0.113.5", "127.0.0.1", "203.0.113.5"}, {"0:0::1", "203.0.113.5", "::1", "203.0.113.5"}, {"127.0.0.1", "::ffff:203.0.113.5", "127.0.0.1", "203.0.113.5"},
+            /* what is no address says nothing, and neither does what stands before it */
+            {"127.0.0.1", "203.0.113.5, unknown", "127.0.0.1", "127.0.0.1"}, {"127.0.0.1", "1.2.3.4, _hidden, 10.0.0.2", "127.0.0.1,10.0.0.2", "10.0.0.2"}, {"127.0.0.1", "203.0.113.5,", "127.0.0.1", "127.0.0.1"},
+            {"127.0.0.1", ",,,", "127.0.0.1", "127.0.0.1"}, {"127.0.0.1", "203.0.113.5:x", "127.0.0.1", "127.0.0.1"}, {"127.0.0.1", "203.0.113.5:", "127.0.0.1", "127.0.0.1"}, {"127.0.0.1", "[2001:db8::7", "127.0.0.1", "127.0.0.1"},
+            {"127.0.0.1", "[2001:db8::7]x", "127.0.0.1", "127.0.0.1"}, {"127.0.0.1", "203.0.113.5 203.0.113.6", "127.0.0.1", "127.0.0.1"}, {"127.0.0.1", "*", "*", "127.0.0.1"}};
         for (size_t i = 0; i < sizeof(T) / sizeof(*T); i++) {
             char *ip = lyn_resolve_client_ip(T[i][0], T[i][1], T[i][2]);
             CHECK(strcmp(ip, T[i][3]) == 0, ip);
             free(ip);
         }
+        /* however many addresses the visitor writes before their own */
+        LynBuf hops;
+        lynbuf_init(&hops);
+        for (int i = 0; i < 300; i++) lynbuf_appendf(&hops, "198.51.100.%d, ", i % 250 + 1);
+        lynbuf_puts(&hops, "203.0.113.5, 10.0.0.2");
+        char *ip = lyn_resolve_client_ip("127.0.0.1", hops.data, "127.0.0.1, 10.0.0.2");
+        CHECK(strcmp(ip, "203.0.113.5") == 0, ip);
+        free(ip);
+        lynbuf_free(&hops);
+        /* An IPv6 visitor can take another of their 2^64 addresses for each request, so their network counts */
+        static const char *const KEYS[][2] = {
+            {"203.0.113.5", "203.0.113.5"}, {"::ffff:203.0.113.5", "203.0.113.5"}, {"::ffff:203.0.113.6", "203.0.113.6"}, {"2001:db8:1:2:3:4:5:6", "2001:db8:1:2::/64"}, {"2001:db8:1:2:ffff::1", "2001:db8:1:2::/64"},
+            {"2001:db8:1:3::1", "2001:db8:1:3::/64"}, {"::1", "::1"}, {"127.0.0.1", "127.0.0.1"}, {"fe80::1%en0", "fe80::/64"}, {"ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", "ffff:ffff:ffff:ffff::/64"}, {"?", "?"}, {"", ""}, {NULL, "?"}};
+        for (size_t i = 0; i < sizeof(KEYS) / sizeof(*KEYS); i++) {
+            char key[64];
+            lyn_address_key(KEYS[i][0], key);
+            CHECK(strcmp(key, KEYS[i][1]) == 0, key);
+        }
+        char longer[200], key[64];
+        memset(longer, 'x', sizeof(longer) - 1);
+        longer[sizeof(longer) - 1] = '\0';
+        lyn_address_key(longer, key);
+        CHECK(strlen(key) == 63, "what is no address is cut, not written past the end");
     }
 
     /* A page that follows a table hears of what is written in it */
@@ -739,6 +807,15 @@ static void test_shared(void) {
         lyn_free(seen);
     }
 
+}
+
+/* A request that emits 120 events */
+typedef struct { LynLive *hub; int64_t ids[120]; } Emits;
+
+static void *emit_many(void *arg) {
+    Emits *e = arg;
+    for (int i = 0; i < 120; i++) e->ids[i] = lyn_live_emit(e->hub, "orders", NULL);
+    return NULL;
 }
 
 /* An open page keeps the last number it saw while the server starts again: the numbers of the new hub are higher */
@@ -771,6 +848,30 @@ static void test_live(void) {
     hub.cursor = INT64_C(9000000000000000);
     CHECK(lyn_live_emit(&hub, "orders", NULL) == INT64_C(9000000000000001), "a clock that was set back gives no number twice");
     lyn_live_free(&hub);
+
+    /* From eight requests at once: the hub's list goes up, and each request finds its own events in it, in its order */
+    int wrong = 0;
+    for (int round = 0; round < 20; round++) {
+        lyn_live_init(&hub);
+        static Emits e[8];
+        pthread_t th[8];
+        for (int t = 0; t < 8; t++) { e[t].hub = &hub; pthread_create(&th[t], NULL, emit_many, &e[t]); }
+        for (int t = 0; t < 8; t++) pthread_join(th[t], NULL);
+        LynVal *all = lyn_live_since(&hub, "orders", 0, &latest);
+        size_t at[8] = {0};
+        int64_t last = 0;
+        for (size_t i = 0; i < lyn_arr_len(all); i++) {
+            int64_t n = lyn_obj_get_int(lyn_arr_get(all, i), "cursor", 0);
+            wrong += n <= last;
+            last = n;
+            for (int t = 0; t < 8; t++) if (at[t] < 120 && e[t].ids[at[t]] == n) at[t]++;
+        }
+        wrong += lyn_arr_len(all) != 960 || latest != last;
+        for (int t = 0; t < 8; t++) wrong += at[t] != 120;
+        lyn_free(all);
+        lyn_live_free(&hub);
+    }
+    CHECK(wrong == 0, "events of several requests at once: each has a number of its own, and none is lost");
 }
 
 int main(void) {

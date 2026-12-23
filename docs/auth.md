@@ -187,6 +187,7 @@ second field first: 0 is a guest.
 
 - `members.*` is every permission that starts with `members.`, and `*` is all of them.
 - The first value of `LYN-PERM-ASSIGN` is the account's `id`, as text.
+- While the tables with the permissions can't be read nobody has any: the server's log says why.
 - `permission="..."` on a tag leaves it out of the page. The function still needs its own guard.
 
 ## A new password

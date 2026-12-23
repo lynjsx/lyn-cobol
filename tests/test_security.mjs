@@ -375,6 +375,18 @@ try { same([isLogin(await ask(s, '/_lyn/admin')), (await enter(s, { username: 'a
 const short = await serve(dir, PORT, { env: { ...PROD, APP_KEY: 'k'.repeat(48), LYN_ADMIN_TOKEN: 'short' } });
 try { check(isLogin(await ask(short, '/_lyn/admin', { headers: { 'X-Lyn-Admin-Token': 'short' } })), 'S8: a short token never opens it'); } finally { await short.stop(); }
 
+// Behind a web server of its own the visitor's address counts, not that server's. Whoever has a network of IPv6 addresses
+// counts once, and what the visitor writes into the header themselves is nobody's address (S5)
+s = await serve(dir, PORT, { env: { TRUSTED_PROXIES: '127.0.0.1' } });
+try {
+  const from = async (...hops) => (await ask(s, '/busy', { headers: { 'X-Forwarded-For': hops.join(', ') } })).status;
+  const four = async f => { const got = []; for (let i = 1; i < 5; i++) got.push(await f(i)); return got; };
+  same([await four(() => from('203.0.113.7')), await from('203.0.113.8')], [[200, 200, 200, 429], 200], 'S5: each visitor behind the web server has a count');
+  same([await four(i => from(`2001:db8:0:1:${i}::1`)), await from('2001:db8:0:2::1')], [[200, 200, 200, 429], 200], 'S5: other addresses of one IPv6 network are the same visitor');
+  same(await four(i => from(`198.51.100.${i}`, '203.0.113.9')), [200, 200, 200, 429], 'S5: made-up addresses before the real one start no new count');
+  same(await four(i => from(`203.0.113.10:${4000 + i}`)), [200, 200, 200, 429], 'S5: nor does another port');
+} finally { await s.stop(); }
+
 // ---- files that may not be served ----
 fs.mkdirSync(path.join(dir, 'public'), { recursive: true });
 fs.writeFileSync(path.join(dir, '.env'), 'SECRET_IN_ENV=1\n');

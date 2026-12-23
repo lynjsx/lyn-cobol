@@ -68,8 +68,8 @@ location / {
 }
 ```
 
-`TRUSTED_PROXIES` has the address of that server. Without it every visitor seems to come from there, and `@RateLimit`
-counts them together.
+`TRUSTED_PROXIES` has the address of that server; with several in front, all of them, separated by commas. Without it
+every visitor seems to come from there, and `@RateLimit` counts them together.
 
 ## 5. A new version
 

@@ -119,6 +119,7 @@ static LynVal *params1(LynVal *v) { LynVal *a = lyn_arr(); lyn_arr_push(a, v); r
 
 static __thread bool change_failed;
 static __thread char change_error[512];
+static __thread unsigned failures_before;
 
 /* A statement of the change; the first one that fails is remembered, and nothing of the change stays */
 static int64_t run(LynDb *db, const char *sql, const LynVal *args) {
@@ -133,16 +134,25 @@ static int64_t run(LynDb *db, const char *sql, const LynVal *args) {
 bool lyn_rbac_begin(LynDb *db) {
     change_failed = false;
     change_error[0] = '\0';
+    failures_before = lyn_db_read_failures(NULL);
     if (lyn_db_begin(db)) return true;
     change_failed = true;
     snprintf(change_error, sizeof(change_error), "%s", db->last_err);
     return false;
 }
 
-const char *lyn_rbac_error(void) { return change_failed ? change_error : NULL; }
+/* Also a read that failed: what the change was checked with isn't all there is */
+const char *lyn_rbac_error(void) {
+    const char *why;
+    if (!change_failed && lyn_db_read_failures(&why) != failures_before) {
+        change_failed = true;
+        snprintf(change_error, sizeof(change_error), "%s", why);
+    }
+    return change_failed ? change_error : NULL;
+}
 
 bool lyn_rbac_end(LynDb *db, bool keep) {
-    if (keep && !change_failed) {
+    if (keep && !lyn_rbac_error()) {
         if (lyn_db_commit(db)) return true;
         change_failed = true;
         snprintf(change_error, sizeof(change_error), "%s", db->last_err);
@@ -799,6 +809,7 @@ static LynVal *rules_of(LynDb *db, const char *uid, const char *role) {
  * tasks.delete gives away neither tasks.delete nor tasks.* */
 bool lyn_rbac_holds(LynDb *db, const char *uid, const char *role, const char *key) {
     char *k = norm_key(key);
+    unsigned failures = lyn_db_read_failures(NULL);
     bool given = false, denied = !valid_key(k);
     LynVal *rows = denied ? NULL : rules_of(db, uid, role);
     for (size_t i = 0; i < lyn_arr_len(rows) && !denied; i++) {
@@ -810,7 +821,7 @@ bool lyn_rbac_holds(LynDb *db, const char *uid, const char *role, const char *ke
     }
     lyn_free(rows);
     free(k);
-    return given && !denied;
+    return given && !denied && lyn_db_read_failures(NULL) == failures; /* the denials come last */
 }
 
 /* All that a role says: what it gives and what it denies */

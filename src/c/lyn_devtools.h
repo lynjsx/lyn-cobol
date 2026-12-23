@@ -94,8 +94,11 @@ LynVal *lyn_profile_headers(const LynVal *secrets, const LynVal *headers);
 LynVal *lyn_profile_query(const LynVal *secrets, LynDb *db, const LynVal *query); /* {connection, sql, bindings} */
 void    lyn_profile_mask(const LynApp *app, LynVal *v, size_t *left); /* the passwords of addresses in its texts */
 
-/* The table of the app's accounts: lyn.json's auth.table, else "users" when there is one; false when none */
-bool lyn_accounts_table(const LynApp *app, char out[97]);
+/* The table of the app's accounts: lyn.json's auth.table, else "users". 1: it is there, 0: the app has none, -1: the
+ * database can't say, or the name is none (who asks whether to let somebody in takes that for "there are accounts") */
+int  lyn_accounts_known(const LynApp *app, char out[97]);
+bool lyn_accounts_table(const LynApp *app, char out[97]);           /* true when it is there */
+const char *lyn_accounts_id(const LynApp *app);                     /* the column with an account's id: auth.id, else "id" */
 /* Up to limit accounts, without secrets; [] without a table */
 LynVal *lyn_accounts_list(const LynApp *app, int limit);
 
@@ -118,8 +121,8 @@ bool    lyn_rbac_matches(const char *grant, const char *needed);
 bool    lyn_rbac_holds(LynDb *db, const char *uid, const char *role, const char *key); /* so may hand it out: nothing of it is denied to them */
 void    lyn_rbac_role_keys(LynDb *db, int64_t id, LynVal *keys);     /* adds what the role gives and what it denies */
 void    lyn_rbac_audit(LynDb *db, const char *actor, const char *action, const char *target, const char *detail);
-/* A change of the console: all of it or nothing. end(db, true) is false when a statement (or the commit) failed; error()
- * then says why, NULL without one */
+/* A change of the console: all of it or nothing. end(db, true) is false when a statement, a read it was checked with or the
+ * commit failed; error() then says why, NULL without one */
 bool        lyn_rbac_begin(LynDb *db);
 bool        lyn_rbac_end(LynDb *db, bool keep);
 const char *lyn_rbac_error(void);

@@ -10,7 +10,7 @@ and functions. One that is misspelled, in the wrong place or in another kind of 
 | `*> @Auth` | signed in |
 | `*> @Auth("admin", "staff")` | with one of these roles |
 | `*> @Permission("loans.approve")` | with this permission |
-| `*> @RateLimit(10, 60)` | 10 times in 60 seconds from one address |
+| `*> @RateLimit(10, 60)` | 10 times in 60 seconds from one address; an IPv6 visitor's network (/64) is one |
 | `*> @Public` | everybody |
 
 ```cobol

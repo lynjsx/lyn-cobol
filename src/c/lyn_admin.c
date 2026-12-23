@@ -83,6 +83,14 @@ static bool database_down(const LynApp *app, LynHttpResponse *resp) {
     return true;
 }
 
+/* A list that is short of what couldn't be read isn't shown: the page would save it like that. failures: the number before */
+static bool reads_failed(const LynApp *app, LynHttpResponse *resp, unsigned failures) {
+    const char *why;
+    if (lyn_db_read_failures(&why) == failures) return false;
+    fail_db(app, resp, "The database can't be read", why);
+    return true;
+}
+
 static void not_allowed(LynHttpResponse *resp, const char *allow) {
     lyn_obj_set_str(resp->headers, "Allow", allow);
     fail(resp, 405, "Method Not Allowed");
@@ -164,9 +172,11 @@ static bool guarded(const LynApp *app) { return env_credentials(app) || token_co
 /* Development on this computer: no settings say who may come in, so only this computer may */
 static bool loopback_dev(const LynApp *app) { return !lyn_env_is_prod(&app->env) && !guarded(app); }
 
+/* Has the app accounts? Only the database knows. One that can't be read may have some, so it doesn't open the console to
+ * everybody at this computer */
 static bool users_table(const LynApp *app) {
     char t[97];
-    return lyn_accounts_table(app, t);
+    return lyn_accounts_known(app, t) != 0;
 }
 
 static bool login_required(const LynApp *app) { return env_credentials(app) || ability_of(app) || users_table(app); }
@@ -195,17 +205,11 @@ static const char *password_column(const LynVal *row) {
     return NULL;
 }
 
-static const char *id_column(const LynApp *app) {
-    const char *idc = lyn_obj_get_str(lyn_obj_get(app->config, "auth"), "id", "id");
-    for (const char *p = idc; *p; p++) if (!isalnum((unsigned char)*p) && *p != '_') return "id";
-    return *idc ? idc : "id";
-}
-
 /* The row of the accounts table with this id, password included; NULL without one */
 static LynVal *account_row(const LynApp *app, const LynVal *id) {
     char tbl[97];
     if (!id || id->type == LYN_NULL || !lyn_accounts_table(app, tbl)) return NULL;
-    const char *idc = id_column(app);
+    const char *idc = lyn_accounts_id(app);
     char sql[256];
     snprintf(sql, sizeof(sql), "SELECT * FROM \"%s\" WHERE \"%s\" = ?", tbl, idc);
     LynVal *a = lyn_arr();
@@ -536,7 +540,7 @@ static LynVal *find_account(const LynApp *app, const char *identity) {
         row = lyn_db_query_one(app->db, sql, a);
         lyn_free(a);
     }
-    const char *idc = id_column(app);
+    const char *idc = lyn_accounts_id(app);
     if (row && strcmp(idc, "id") != 0 && lyn_obj_has(row, idc)) lyn_obj_set(row, "id", lyn_clone(lyn_obj_get(row, idc))); /* also over a column "id", which isn't theirs */
     return row;
 }
@@ -553,9 +557,9 @@ static bool wrong_type(LynHttpResponse *resp, const LynVal *b, const char *name,
 
 static void api_login(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
     if (!is_method(rc, "POST")) { not_allowed(resp, "POST"); return; }
-    const char *ip = lyn_obj_get_str(rc->req, "ip", "?");
-    char bucket[200];
-    snprintf(bucket, sizeof(bucket), "lyn_admin_login:%.150s", ip);
+    char ip[64], bucket[200];
+    lyn_address_key(lyn_obj_get_str(rc->req, "ip", "?"), ip);
+    snprintf(bucket, sizeof(bucket), "lyn_admin_login:%s", ip);
     int retry = 0;
     if (!lyn_rl_allow(&app->rl, bucket, 10, 60, &retry)) { too_many(resp, retry); return; }
 
@@ -582,7 +586,7 @@ static void api_login(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
     lyn_sha256_hex((const uint8_t *)lower, strlen(lower), account);
     free(lower);
     snprintf(acct_bucket, sizeof(acct_bucket), "lyn_admin_login_account:%s", account);
-    snprintf(known_key, sizeof(known_key), "keep|lyn_admin_known:%s:%.150s", account, ip);
+    snprintf(known_key, sizeof(known_key), "keep|lyn_admin_known:%s:%s", account, ip);
     if (!lyn_rl_hits(&app->rl, known_key, KNOWN_ADDRESS_SECONDS) && !lyn_rl_allow(&app->rl, acct_bucket, ACCOUNT_ATTEMPTS, ACCOUNT_WINDOW, &retry)) {
         free(identity);
         too_many(resp, retry);
@@ -1306,7 +1310,7 @@ static bool grantable(LynApp *app, LynReqCtx *rc, const LynVal *keys, LynHttpRes
         free(k);
     }
     free(uid);
-    return ok;
+    return ok; /* (keys may be short of what couldn't be read: then lyn_rbac_end keeps nothing) */
 }
 
 static bool need_db(LynApp *app, LynHttpResponse *resp) {
@@ -1370,7 +1374,8 @@ static void end_change(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp, const 
 
 static void api_rbac(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
     if (!is_method(rc, "GET")) { not_allowed(resp, "GET"); return; }
-    if (app->db && !need_db(app, resp)) return; /* no empty lists for a database that can't be read */
+    if (app->db && !need_db(app, resp)) return;
+    unsigned failures = lyn_db_read_failures(NULL);
     LynVal *o = lyn_obj();
     lyn_obj_set_bool(o, "ok", true);
     lyn_obj_set_bool(o, "dbAvailable", app->db != NULL);
@@ -1378,7 +1383,8 @@ static void api_rbac(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
     lyn_obj_set(o, "roles", lyn_rbac_roles(app->db));
     lyn_obj_set(o, "groups", lyn_rbac_groups(app->db));
     lyn_obj_set(o, "users", lyn_rbac_users(app));
-    reply(resp, 200, o);
+    if (reads_failed(app, resp, failures)) lyn_free(o);
+    else reply(resp, 200, o);
 }
 
 /* The id of a DELETE: in the JSON body, else the query; 0 for what is none ("7x", -1) */
@@ -1469,8 +1475,10 @@ static void api_rbac_inspect(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) 
     if (!*uid) { free(uid); fail(resp, 400, "Specify userId"); return; }
     if (app->db && !need_db(app, resp)) { free(uid); return; }
     char *check = lyn_trim_alloc(lyn_obj_get_str(q, "check", ""));
+    unsigned failures = lyn_db_read_failures(NULL);
     LynVal *o = lyn_rbac_inspect(app, uid, check);
-    if (o) reply(resp, 200, o);
+    if (reads_failed(app, resp, failures)) lyn_free(o);
+    else if (o) reply(resp, 200, o);
     else {
         char msg[300];
         snprintf(msg, sizeof(msg), "No user has the id %.200s", uid);
@@ -1499,7 +1507,9 @@ static void api_export_csv(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
     if (!known) { fail(resp, 404, "Unknown table"); return; }
     char sql[128];
     snprintf(sql, sizeof(sql), "SELECT * FROM \"%s\" LIMIT 5000", t);
+    unsigned failures = lyn_db_read_failures(NULL);
     LynVal *rows = lyn_db_query(app->db, sql, NULL);
+    if (reads_failed(app, resp, failures)) { lyn_free(rows); return; }
     lyn_db_drop_secrets(rows);
     char *csv = lyn_csv_from_rows(rows);
     lyn_free(rows);

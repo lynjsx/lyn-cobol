@@ -2342,6 +2342,16 @@ static void test_admin_signin(LynApp *app) {
         done(&r);
     }
     CHECK(last == 429, "more than 20 tries at one account, from many addresses: 429");
+    /* an IPv6 visitor has a network of addresses: another one of it isn't somebody else */
+    app->env.is_prod = true; /* (in development only this computer gets this far) */
+    for (int i = 0; i < 12; i++) {
+        char ip[64], who[120];
+        snprintf(ip, sizeof(ip), i == 11 ? "2001:db8:0:8::%x" : "2001:db8:0:7:%x::1", i + 1);
+        snprintf(who, sizeof(who), "{\"email\":\"ghost%d@example.com\",\"password\":\"nope-nope-nope\"}", i);
+        int got = status_of(app, "POST", "/_lyn/admin/api/login", who, NULL, ADMIN_IP(ip));
+        CHECK(got == (i == 10 ? 429 : 401), "try %d, from %s: %d", i + 1, ip, got);
+    }
+    app->env.is_prod = false;
     r = go(app, "POST", "/_lyn/admin/api/login", "{\"email\":\"ann@example.com\",\"password\":\"ann-password-1\"}", NULL, ADMIN_IP("127.0.4.1"));
     CHECK(r.status == 200, "another account isn't held up");
     done(&r);
@@ -3006,6 +3016,43 @@ static void test_admin_rbac(LynApp *app, const char *cookie) {
     done(&r);
 }
 
+/* Sam may hand out what Sam holds. What can't be read isn't "nothing": Sam doesn't take away a group whose roles nobody can
+ * name now, no list is short of what is missing (it would be saved like that), and no change goes half on */
+static void test_admin_rbac_unreadable(LynApp *app, const char *sam) {
+    char group[100], role[200];
+    lyn_db_exec_script(app->db, "INSERT INTO lyn_user_groups (name, slug) VALUES ('Above', 'above'); INSERT INTO lyn_user_group_roles (group_id, role_name) SELECT id, 'gods' FROM lyn_user_groups WHERE slug = 'above'");
+    LynVal *g = lyn_db_query_one(app->db, "SELECT id, (SELECT rid FROM lyn_roles WHERE name = 'viewers') AS rid FROM lyn_user_groups WHERE slug = 'above'", NULL);
+    snprintf(group, sizeof(group), "/_lyn/admin/api/rbac/groups?id=%lld", (long long)lyn_obj_get_int(g, "id", 0));
+    snprintf(role, sizeof(role), "{\"id\":%lld,\"name\":\"Viewers\",\"permissions\":[\"reports.see\"]}", (long long)lyn_obj_get_int(g, "rid", 0));
+    lyn_free(g);
+    CHECK(status_of(app, "DELETE", group, NULL, sam, ADMIN) == 403, "a group of a role with more isn't Sam's to delete: 403");
+    const struct { const char *method, *url, *body, *said; } ASK[] = {
+        {"DELETE", group, NULL, "Nothing was saved: integer overflow"}, {"POST", "/_lyn/admin/api/rbac/roles", role, "Nothing was saved: integer overflow"},
+        {"GET", "/_lyn/admin/api/rbac", NULL, "The database can't be read: integer overflow"}, {"GET", "/_lyn/admin/api/rbac/inspect?userId=2", NULL, "The database can't be read: integer overflow"},
+        {"GET", "/_lyn/admin/api/rbac/inspect?userId=2&check=reports.see", NULL, "The database can't be read: integer overflow"},
+        {"GET", "/_lyn/admin/api/export.csv?table=lyn_roles", NULL, "The database can't be read: integer overflow"}};
+    for (int prod = 0; prod < 2; prod++) {
+        lyn_db_exec_script(app->db, "ALTER TABLE lyn_roles RENAME TO roles_kept; CREATE VIEW lyn_roles AS SELECT name, label, description, abs(-9223372036854775807 - (rid > 0)) AS rid FROM roles_kept");
+        app->db->quiet = true;
+        app->env.is_prod = prod;
+        for (size_t i = 0; i < sizeof(ASK) / sizeof(*ASK); i++) {
+            R r = go(app, ASK[i].method, ASK[i].url, ASK[i].body, sam, ADMIN);
+            char want[80];
+            snprintf(want, sizeof(want), "%s", ASK[i].said);
+            if (prod) *strchr(want, ':') = '\0';
+            CHECK(r.status == 500 && strcmp(err_of(&r), want) == 0, "roles that can't be read%s: %s %s: 500, %s: %d %.300s", prod ? ", in production" : "", ASK[i].method, ASK[i].url, want, r.status, r.body);
+            done(&r);
+        }
+        app->env.is_prod = false;
+        app->db->quiet = false;
+        lyn_db_exec_script(app->db, "DROP VIEW lyn_roles; ALTER TABLE roles_kept RENAME TO lyn_roles");
+    }
+    CHECK(rows_in(app->db, "SELECT 1 FROM lyn_user_group_roles r JOIN lyn_user_groups g ON g.id = r.group_id WHERE g.slug = 'above' AND r.role_name = 'gods'") == 1, "the group is still there, with its role");
+    CHECK(status_of(app, "DELETE", group, NULL, sam, ADMIN) == 403 && status_of(app, "POST", "/_lyn/admin/api/rbac/roles", role, sam, ADMIN) == 200 && status_of(app, "GET", "/_lyn/admin/api/rbac", NULL, sam, ADMIN) == 200,
+          "and as before when they can be read again");
+    lyn_db_exec_script(app->db, "DELETE FROM lyn_user_group_roles WHERE group_id = (SELECT id FROM lyn_user_groups WHERE slug = 'above'); DELETE FROM lyn_user_groups WHERE slug = 'above'");
+}
+
 static void test_admin_ability(LynApp *app) {
     printf("[19] Admin: lyn.json \"admin\": {\"ability\"} and Access Control for others\n");
     LynVal *cfg = lyn_obj_get(app->config, "admin");
@@ -3054,6 +3101,13 @@ static void test_admin_ability(LynApp *app) {
         CHECK(status_of(app, "POST", "/_lyn/admin/api/rbac/roles", give, sam, ADMIN) == GIVE[i].status, "Sam has tasks.* without tasks.delete, and gives %s: %d", GIVE[i].perms, GIVE[i].status);
     }
     CHECK(rows_in(app->db, "SELECT 1 FROM lyn_roles WHERE name LIKE 'give%'") == 1, "only the first one was made");
+    CHECK(lyn_rbac_holds(app->db, "2", "staff", "tasks.edit") && !lyn_rbac_holds(app->db, "2", "staff", "tasks.delete"), "Sam holds one and not the other");
+    lyn_db_exec_script(app->db, "ALTER TABLE lyn_user_permissions RENAME TO kept; CREATE VIEW lyn_user_permissions AS SELECT * FROM kept WHERE abs(-9223372036854775807 - (rowid > 0)) > 0");
+    app->db->quiet = true;
+    CHECK(!lyn_rbac_holds(app->db, "2", "staff", "tasks.delete") && !lyn_rbac_holds(app->db, "2", "staff", "tasks.edit"), "with a denial that can't be read Sam holds neither");
+    app->db->quiet = false;
+    lyn_db_exec_script(app->db, "DROP VIEW lyn_user_permissions; ALTER TABLE kept RENAME TO lyn_user_permissions");
+    CHECK(lyn_rbac_holds(app->db, "2", "staff", "tasks.edit"), "and as before when it can be read again");
     lyn_db_exec_script(app->db, "DELETE FROM lyn_role_permissions WHERE role_name = 'staff' AND permission_name = 'tasks.*'; DELETE FROM lyn_user_permissions WHERE user_id = '2';");
     char body[200];
     snprintf(body, sizeof(body), "{\"name\":\"Mine\",\"roleIds\":[%lld]}", (long long)vid);
@@ -3069,6 +3123,7 @@ static void test_admin_ability(LynApp *app) {
     CHECK(status_of(app, "DELETE", body, NULL, sam, ADMIN) == 403, "deleting a role with more: 403");
     snprintf(body, sizeof(body), "{\"id\":%lld,\"name\":\"Gods\",\"permissions\":[]}", (long long)gid);
     CHECK(status_of(app, "POST", "/_lyn/admin/api/rbac/roles", body, sam, ADMIN) == 403, "emptying a role with more: 403");
+    test_admin_rbac_unreadable(app, sam);
     /* Mia, signed in to the app (not the console), may not even look */
     R mia = go(app, "POST", "/_lyn/studio/api/impersonation/start", "{\"id\":3}", NULL, STUDIO);
     r = go(app, "GET", "/_lyn/admin/api/schema", NULL, mia.cookie, ADMIN);
@@ -3154,12 +3209,12 @@ static void test_admin_production(LynApp *app) {
     LynVal *auth = lyn_obj_get(app->config, "auth");
     lyn_obj_set_str(auth, "table", "bad name;");
     r = go(app, "GET", "/_lyn/admin/api/schema", NULL, NULL, ADMIN);
-    CHECK(r.status == 200 && !lyn_obj_get_bool(r.json, "loginAvailable", true), "an auth table that isn't a name: as none");
+    CHECK(r.status == 200 && !lyn_obj_get_bool(r.json, "loginAvailable", true), "an auth table that isn't there: as none");
     done(&r);
     lyn_obj_set_str(auth, "table", "users");
     lyn_obj_set_str(auth, "id", "id; DROP");
     r = dev_login(app, "1");
-    CHECK(r.status == 200, "an auth id column that isn't a name: id");
+    CHECK(r.status == 403, "an auth id column that isn't there: nobody has that id, and the column id isn't taken instead");
     done(&r);
     lyn_obj_del(auth, "id");
 }
@@ -3325,6 +3380,42 @@ static void test_small_apps(void) {
     CHECK(status_of(b, "GET", "/_lyn/studio/api/overview", NULL, NULL, NULL) == 404, "and no Studio in production, also when broken");
     lyn_app_free(b);
     lyn_free(errs);
+    /* LYN_ENV, else APP_ENV: one that is set to nothing says nothing */
+    static const struct { const char *dotenv; bool prod; } ENVS[] = {
+        {"LYN_ENV=\nAPP_ENV=production\n", true}, {"APP_ENV=Prod\r\nLYN_ENV=\"\"\r\n", true}, {"LYN_ENV=\"  \"\nAPP_ENV=production\n", true}, {"LYN_ENV=development\nAPP_ENV=production\n", false},
+        {"LYN_ENV=production\nAPP_ENV=local\n", true}, {"LYN_ENV=\" production \"\n", true}, {"LYN_ENV=\nAPP_ENV=\n", false}, {"LYN_ENV=productive\n", false}, {"# LYN_ENV=production\n", false}};
+    for (size_t i = 0; i < sizeof(ENVS) / sizeof(*ENVS); i++) {
+        LynEnv e;
+        put(TMP "/noenv/.env", ENVS[i].dotenv);
+        lyn_env_init(&e, TMP "/noenv");
+        CHECK(lyn_env_is_prod(&e) == ENVS[i].prod && !e.unreadable, "%s: %s", ENVS[i].dotenv, ENVS[i].prod ? "production" : "development");
+        lyn_env_free(&e);
+    }
+    /* A setting that can't be read isn't one that isn't there: without .env a production server would run in development,
+     * and without lyn.json the console would forget who may use it. So the app doesn't start (a folder with the name, as
+     * Docker makes one for a file that is missing; or a file of another account) */
+    static const char *const NAMES[] = {".env", "lyn.json"};
+    for (int i = 0; i < 8; i++) {
+        const char *name = NAMES[i % 2], *how = i % 4 < 2 ? "a folder" : "a file of somebody else";
+        bool folder = i % 4 < 2, only_check = i >= 4;
+        char p[300];
+        snprintf(p, sizeof(p), TMP "/noenv/%s", name);
+        put(TMP "/noenv/.env", "LYN_ENV=development\n");
+        rm_rf(p);
+        if (folder) lyn_mkdir_p(p);
+        else { put(p, i % 2 ? "{}" : "LYN_ENV=development\n"); chmod(p, 0); }
+        errs = NULL;
+        a = only_check ? NULL : lyn_app_load(TMP "/noenv", &errs);
+        bool fine = only_check ? lyn_app_build(TMP "/noenv", &errs) : a != NULL;
+        const LynVal *said = lyn_arr_get(errs, 0);
+        const char *file = lyn_obj_get_str(said, "file", "");
+        if (folder || geteuid() != 0) /* (root reads everything) */
+            CHECK(!fine && strstr(lyn_obj_get_str(said, "message", ""), "can't be read") && strlen(file) > strlen(name) && strcmp(file + strlen(file) - strlen(name), name) == 0,
+                  "%s is %s%s: %s", name, how, only_check ? ", lyncb check" : "", errs ? lyn_json_stringify(errs) : "");
+        if (a) lyn_app_free(a);
+        lyn_free(errs);
+        rm_rf(p);
+    }
     rm_rf(TMP "/bare");
     rm_rf(TMP "/noenv");
 }

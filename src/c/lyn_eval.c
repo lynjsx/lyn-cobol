@@ -184,7 +184,9 @@ int lyn_guard(LynReqCtx *rc, const LynVal *anns, const char *what, char *err, si
         int max = (int)lyn_as_int(lyn_arr_get(a, 0), 0), win = (int)lyn_as_int(lyn_arr_get(a, 1), 60);
         char *key = NULL;
         LynBuf b; lynbuf_init(&b);
-        lynbuf_appendf(&b, "%s|%s", what ? what : "", lyn_obj_get_str(rc->req, "ip", "?"));
+        char from[64];
+        lyn_address_key(lyn_obj_get_str(rc->req, "ip", "?"), from);
+        lynbuf_appendf(&b, "%s|%s", what ? what : "", from);
         key = b.data;
         int retry = 0;
         bool ok = max > 0 && win > 0 && lyn_rl_allow(&rc->app->rl, key, max, win, &retry);

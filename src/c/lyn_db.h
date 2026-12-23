@@ -51,6 +51,10 @@ LynVal *lyn_db_tables(LynDb *db);
 #define LYN_SQL_SHOWN 100000
 /* The bytes that the first so many characters of a text have */
 size_t  lyn_utf8_bytes(const char *s, size_t len, size_t characters);
+/* How many reads have failed in this thread, and why the last one did. A read that fails gives the rows it has got so
+ * far, or none: where that would mean "nobody forbids it", or a list gets saved again, compare the number before and
+ * after. */
+unsigned lyn_db_read_failures(const char **why);
 /* No file of SQLite, a schema with a mistake, a disk that fails: db->last_err says why. An empty database can be read. */
 bool    lyn_db_unreadable(LynDb *db);
 LynVal *lyn_db_table_info(LynDb *db, const char *table);

@@ -67,13 +67,14 @@ When one file fails, nothing of the run stays, and it ends with status 1. Two at
 
 ## .env
 
-Settings and secrets, one `NAME=value` on a line. What is set in the environment wins.
+Settings and secrets, one `NAME=value` on a line. What is set in the environment wins. An `.env` or `lyn.json` that is
+there but can't be read stops the start.
 
 | | |
 |---|---|
-| `LYN_ENV` | `production` or `development` (the default); `APP_ENV` when it isn't set |
+| `LYN_ENV` | `production` or `development` (the default); `APP_ENV` when it is empty or not set |
 | `APP_KEY` | signs sessions and addresses; 32 characters or more |
-| `TRUSTED_PROXIES` | addresses of your own web servers in front |
+| `TRUSTED_PROXIES` | addresses of your own web servers in front, separated by commas |
 | `LYN_JOBS` | `off`: this server runs no jobs and no schedule |
 | `LYN_ADMIN_PASSWORD_HASH`, `LYN_ADMIN_PASSWORD` | the [Admin Console](admin.md)'s own account: a hash from `lyncb admin:hash`, or the password, 10 characters or more |
 | `LYN_ADMIN_USER`, `LYN_ADMIN_EMAIL` | its name; `admin` when none is set |

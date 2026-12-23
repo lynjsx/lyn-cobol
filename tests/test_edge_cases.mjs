@@ -340,16 +340,16 @@ try {
   const taken = await run(['serve', bare, '--port', String(PORT)], { timeout: 20000 });
   check(taken.code !== 0 && taken.out.includes(String(PORT)), 'a port in use is named', taken.out);
 } finally { await s.stop(); }
-/* The console of an app that asks for a permission, or a password, while the database can't be read: nobody comes in */
-for (const [name, config, env, open] of [['ability', { admin: { ability: 'console' } }, {}, false], ['password', {}, { LYN_ADMIN_PASSWORD: 'long-enough-pw' }, false], ['none', {}, {}, true]]) {
+/* The console of an app with accounts, whatever it asks for, while the database can't be read: nobody comes in */
+for (const [name, config, env, quick] of [['ability', { admin: { ability: 'console' } }, {}, false], ['password', {}, { LYN_ADMIN_PASSWORD: 'long-enough-pw' }, false], ['none', {}, {}, true]]) {
   const dir = app(`edge-down-${name}`, { 'ui/pages/Index.lyncb': INDEX }, { ...DATABASE, ...config });
   s = await serve(dir, PORT, { env: { ...OFFLINE, ...env } });
   try {
     await run(['-batch', path.join(dir, 'database/app.sqlite'), '.timeout 5000', '.dbconfig defensive off', "CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT, role TEXT); PRAGMA writable_schema = ON; INSERT INTO sqlite_master (type, name, tbl_name, rootpage, sql) VALUES ('table', 'half', 'half', 0, 'CREATE TABLE half ('); PRAGMA schema_version = 4242;"], { bin: 'sqlite3' });
     const answers = [];
-    for (const [a, body] of [['rbac'], ['rbac/roles', { name: 'x' }], ['rbac/inspect?userId=1'], ['login', { email: 'admin', password: 'long-enough-pw' }], ...open ? [['dev-login', { id: 1 }]] : []]) answers.push(await admin(a, body));
+    for (const [a, body] of [['rbac'], ['rbac/roles', { name: 'x' }], ['rbac/inspect?userId=1'], ['login', { email: 'admin', password: 'long-enough-pw' }], ...quick ? [['dev-login', { id: 1 }]] : []]) answers.push(await admin(a, body));
     same(answers.map(r => [r.status, /^The database can't be read: malformed/.test(r.json?.error)]), answers.map(() => [500, true]), `the database is down, ${name}: 500 as JSON, with the reason`);
-    same([(await admin('schema')).status, (await admin('invoke', { id: 'x' })).status], open ? [200, 404] : [500, 500], `the database is down, ${name}: ${open ? 'this computer still sees the console' : 'nobody comes in'}`);
+    same([(await admin('schema')).status, (await admin('invoke', { id: 'x' })).status], [500, 500], `the database is down, ${name}: nobody comes in`);
   } finally { await s.stop(); }
 }
 

@@ -483,36 +483,36 @@ int64_t lyn_body_int(const LynVal *body, const char *key, int64_t fallback, int6
 }
 
 /* =========================================================================
- * The app's accounts
+ * The app's accounts, found as its own sign-in finds them: a table or a view, in any case, with any name that fits in quotes
  * ========================================================================= */
 
-static bool table_exists(LynDb *db, const char *name) {
-    if (!db) return false;
-    LynVal *p = lyn_arr();
-    lyn_arr_push(p, lyn_str(name));
-    LynVal *row = lyn_db_query_one(db, "SELECT name FROM sqlite_master WHERE type='table' AND name=?", p);
-    lyn_free(p);
-    bool there = row != NULL;
-    lyn_free(row);
-    return there;
-}
-
-bool lyn_accounts_table(const LynApp *app, char out[97]) {
+int lyn_accounts_known(const LynApp *app, char out[97]) {
     out[0] = '\0';
-    if (!app || !app->db) return false;
+    if (!app || !app->db) return 0;
     const char *t = lyn_obj_get_str(lyn_obj_get(app->config, "auth"), "table", "");
     if (!*t) t = "users";
-    for (const char *p = t; *p; p++) if (!isalnum((unsigned char)*p) && *p != '_') return false;
-    if (strlen(t) > 96 || !table_exists(app->db, t)) return false;
-    snprintf(out, 97, "%s", t);
-    return true;
+    if (strlen(t) > 96 || strchr(t, '"')) return -1;
+    LynVal *p = lyn_arr();
+    lyn_arr_push(p, lyn_str(t));
+    LynVal *row = lyn_db_query_one(app->db, "SELECT COUNT(*) AS n FROM sqlite_master WHERE type IN ('table', 'view') AND name = ? COLLATE NOCASE", p);
+    lyn_free(p);
+    int known = !row ? -1 : lyn_obj_get_int(row, "n", 0) > 0;
+    lyn_free(row);
+    if (known > 0) snprintf(out, 97, "%s", t);
+    return known;
+}
+
+bool lyn_accounts_table(const LynApp *app, char out[97]) { return lyn_accounts_known(app, out) > 0; }
+
+const char *lyn_accounts_id(const LynApp *app) {
+    const char *col = lyn_obj_get_str(lyn_obj_get(app->config, "auth"), "id", "id");
+    return *col ? col : "id";
 }
 
 LynVal *lyn_accounts_list(const LynApp *app, int limit) {
     char tbl[97];
     if (!lyn_accounts_table(app, tbl)) return lyn_arr();
-    const char *idc = lyn_obj_get_str(lyn_obj_get(app->config, "auth"), "id", "id");
-    for (const char *p = idc; *p; p++) if (!isalnum((unsigned char)*p) && *p != '_') idc = "id";
+    const char *idc = lyn_accounts_id(app);
     char sql[320];
     snprintf(sql, sizeof(sql), "SELECT * FROM \"%s\" ORDER BY \"%s\" ASC LIMIT %d", tbl, idc, limit > 0 ? limit : 50);
     LynVal *rows = lyn_db_query(app->db, sql, NULL);

@@ -70,8 +70,14 @@ char *lyn_csv_from_rows(const LynVal *rows) {
  * Validator
  * ========================================================================= */
 
+/* A blank, a line break ("a@b.example\n") or another control character */
+static bool has_space(const char *s) {
+    for (; *s; s++) if ((unsigned char)*s <= ' ' || *s == 0x7f) return true;
+    return false;
+}
+
 static bool is_valid_email(const char *s) {
-    if (!s || !*s) return false;
+    if (!s || !*s || has_space(s)) return false;
     const char *at = strchr(s, '@');
     if (!at || at == s || strchr(at + 1, '@')) return false;
     const char *dot = strchr(at + 1, '.');
@@ -122,7 +128,7 @@ static void check_rule(LynVal *errors, const char *field, const char *rule, cons
     else if (RULE("integer")) {
         if (!empty && (!is_numeric_str(sval) || strchr(sval, '.'))) add_verr(errors, field, "Must be a whole number.");
     } else if (RULE("url")) {
-        if (!empty && ((lyn_strncasecmp(sval, "http://", 7) && lyn_strncasecmp(sval, "https://", 8)) || !strstr(sval, "://")[3] || strpbrk(sval, " \"<>\r\n")))
+        if (!empty && ((lyn_strncasecmp(sval, "http://", 7) && lyn_strncasecmp(sval, "https://", 8)) || !strstr(sval, "://")[3] || strpbrk(sval, "\"<>") || has_space(sval)))
             add_verr(errors, field, "Must be a valid http(s) URL.");
     } else if ((RULE("min") || RULE("max")) && arg && is_numeric_str(arg + 1)) {
         /* of a number its size, of text its length, of a list how many are in it */
@@ -152,7 +158,10 @@ LynVal *lyn_validate(const LynVal *data, const LynVal *rules) {
         if (fv && (fv->type == LYN_ARR || fv->type == LYN_OBJ) && !(fv->type == LYN_ARR ? lyn_arr_len(fv) : fv->u.o.len)) *sval = '\0';
         char *copy = lyn_strdup(lyn_as_str(rules->u.o.entries[i].val, ""));
         bool number = (fv && (fv->type == LYN_INT || fv->type == LYN_DOUBLE)) || strstr(copy, "numeric") || strstr(copy, "integer");
-        for (char *tok = copy; tok;) {
+        /* What stands behind a NUL no rule would see */
+        bool hidden = fv && fv->type == LYN_STR && strlen(sval) != fv->u.s.len;
+        if (hidden) add_verr(errors, field, "Must not contain a NUL character.");
+        for (char *tok = hidden ? NULL : copy; tok;) {
             char *bar = strchr(tok, '|');
             if (bar) *bar = '\0';
             char *rule = lyn_trim_alloc(tok);
@@ -254,52 +263,85 @@ void lyn_rl_clear(LynRateLimiter *rl, const char *key) {
     pthread_mutex_unlock(&rl->mu);
 }
 
-static bool ip_in_csv(const char *ip, const char *csv) {
-    if (!ip || !csv || !*csv) return false;
-    char *cp = lyn_strdup(csv);
-    char *tok = cp;
-    bool match = false;
-    while (tok) {
-        char *cm = strchr(tok, ',');
-        if (cm) *cm = '\0';
-        char *t = lyn_trim_alloc(tok);
-        if (strcmp(t, "*") == 0 || strcmp(t, ip) == 0) { match = true; free(t); break; }
-        free(t);
-        tok = cm ? cm + 1 : NULL;
+static const unsigned char IPV4_IN_IPV6[12] = {[10] = 0xff, [11] = 0xff};
+
+/* An address as 16 bytes, one of IPv4 as ::ffff:1.2.3.4. A proxy may write a port behind it: 1.2.3.4:5678, [2001:db8::1]:443 */
+static bool ip_bytes(const char *s, unsigned char out[16]) {
+    char text[80], *a = text, *end, *port = NULL;
+    if (snprintf(text, sizeof(text), "%s", s) >= (int)sizeof(text)) return false;
+    if (*a == '[') {
+        if (!(end = strchr(++a, ']')) || (end[1] && end[1] != ':')) return false;
+        port = end[1] ? end + 2 : NULL;
+        *end = '\0';
+    } else if ((end = strchr(a, ':')) && !strchr(end + 1, ':')) {
+        port = end + 1;
+        *end = '\0';
     }
-    free(cp);
-    return match;
+    if (port && (!*port || port[strspn(port, "0123456789")])) return false;
+    if ((end = strchr(a, '%'))) *end = '\0'; /* fe80::1%en0 */
+    if (inet_pton(AF_INET6, a, out) == 1) return true;
+    memcpy(out, IPV4_IN_IPV6, 12);
+    return inet_pton(AF_INET, a, out + 12) == 1;
+}
+
+static void ip_text(const unsigned char ip[16], char out[INET6_ADDRSTRLEN]) {
+    bool four = memcmp(ip, IPV4_IN_IPV6, 12) == 0;
+    if (!inet_ntop(four ? AF_INET : AF_INET6, four ? ip + 12 : ip, out, INET6_ADDRSTRLEN)) out[0] = '\0';
+}
+
+static bool ip_in_csv(const unsigned char ip[16], const char *csv) {
+    bool found = false;
+    for (const char *p = csv; p && *p && !found;) {
+        size_t n = strcspn(p, ",");
+        char *raw = lyn_strndup(p, n), *one = lyn_trim_alloc(raw);
+        unsigned char b[16];
+        found = ip_bytes(one, b) && memcmp(b, ip, 16) == 0;
+        free(raw); free(one);
+        p += n + (p[n] == ',');
+    }
+    return found;
+}
+
+static bool trusts_everybody(const char *csv) {
+    for (const char *p = csv; p && *p; p += strcspn(p, ","), p += *p == ',') {
+        p += strspn(p, " \t");
+        if (*p == '*' && strspn(p + 1, " \t") == strcspn(p + 1, ",")) return true;
+    }
+    return false;
 }
 
 char *lyn_resolve_client_ip(const char *remote_addr, const char *xff_hdr, const char *trusted_proxies_csv) {
-    const char *rem = remote_addr ? remote_addr : "";
-    if (!*rem) return lyn_strdup(""); /* nobody knows who it is: not this computer, and no proxy that somebody trusts */
-    /* H-07: Only honor X-Forwarded-For when direct peer is an explicitly trusted proxy */
-    if (!xff_hdr || !*xff_hdr || !ip_in_csv(rem, trusted_proxies_csv)) {
-        return lyn_strdup(rem);
+    unsigned char ip[16];
+    if (!remote_addr || !*remote_addr) return lyn_strdup(""); /* nobody knows who it is: not this computer, and no proxy that somebody trusts */
+    /* H-07: anybody can send X-Forwarded-For, so it counts only from a proxy that the app trusts */
+    if (!xff_hdr || !*xff_hdr || !(trusts_everybody(trusted_proxies_csv) || (ip_bytes(remote_addr, ip) && ip_in_csv(ip, trusted_proxies_csv))))
+        return lyn_strdup(remote_addr);
+    /* Each proxy adds at the end whom it was connected from. So from the right: the first who isn't one of ours is the
+     * visitor. What stands left of that, or of something that is no address, the visitor may have written. */
+    char client[INET6_ADDRSTRLEN] = "", *list = lyn_strdup(xff_hdr);
+    for (char *comma = list; comma;) {
+        comma = strrchr(list, ',');
+        char *hop = lyn_trim_alloc(comma ? comma + 1 : list);
+        bool good = ip_bytes(hop, ip);
+        free(hop);
+        if (!good) break;
+        ip_text(ip, client);
+        if (!ip_in_csv(ip, trusted_proxies_csv)) break;
+        if (comma) *comma = '\0';
     }
-    /* Right-to-left scan: pick rightmost IP not in trusted proxies */
-    char *cp = lyn_strdup(xff_hdr);
-    char *parts[64];
-    int n = 0;
-    char *tok = cp;
-    while (tok && n < 64) {
-        char *cm = strchr(tok, ',');
-        if (cm) *cm = '\0';
-        parts[n++] = lyn_trim_alloc(tok);
-        tok = cm ? cm + 1 : NULL;
-    }
-    free(cp);
-    char *chosen = NULL;
-    for (int i = n - 1; i >= 0; i--) {
-        if (parts[i][0] && !ip_in_csv(parts[i], trusted_proxies_csv)) {
-            chosen = lyn_strdup(parts[i]);
-            break;
-        }
-    }
-    if (!chosen && n > 0 && parts[0][0]) chosen = lyn_strdup(parts[0]);
-    for (int i = 0; i < n; i++) free(parts[i]);
-    return chosen ? chosen : lyn_strdup(rem);
+    free(list);
+    return lyn_strdup(*client ? client : remote_addr);
+}
+
+void lyn_address_key(const char *ip, char out[64]) {
+    static const unsigned char SELF[16] = {[15] = 1};
+    unsigned char b[16];
+    char text[INET6_ADDRSTRLEN];
+    if (!ip || !ip_bytes(ip, b)) { snprintf(out, 64, "%s", ip ? ip : "?"); return; }
+    bool network = memcmp(b, IPV4_IN_IPV6, 12) != 0 && memcmp(b, SELF, 16) != 0;
+    if (network) memset(b + 8, 0, 8);
+    ip_text(b, text);
+    snprintf(out, 64, "%s%s", text, network ? "/64" : "");
 }
 
 /* =========================================================================

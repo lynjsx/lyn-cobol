@@ -37,7 +37,11 @@ bool  lyn_rl_allow(LynRateLimiter *rl, const char *key, int max_hits, int window
  * "keep|" stays for 30 days when others are cleared away. */
 int   lyn_rl_hits(LynRateLimiter *rl, const char *key, int window_sec);
 void  lyn_rl_clear(LynRateLimiter *rl, const char *key);
+/* The visitor's address: who connected, or, when that is one of the trusted proxies, whom X-Forwarded-For says it connected
+ * for. "*" trusts whoever connected, and nobody that the header names. */
 char *lyn_resolve_client_ip(const char *remote_addr, const char *xff_hdr, const char *trusted_proxies_csv);
+/* What to count an address by: an IPv6 visitor has a network of 2^64 of them ("2001:db8:1:2::/64"), an IPv4 one has one */
+void  lyn_address_key(const char *ip, char out[64]);
 
 /* ---------------- Cache (Memory / File / Redis RESP2) ---------------- */
 typedef enum { LYN_CACHE_MEM = 0, LYN_CACHE_FILE, LYN_CACHE_REDIS } LynCacheKind;

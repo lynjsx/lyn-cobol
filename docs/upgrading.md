@@ -35,6 +35,12 @@
 - **Prefilled fields:** a `<textarea value={...}>` in a condition or a row was empty as soon as the page had loaded; it keeps its
   text now. What a visitor typed before the page's JavaScript ran [stays](forms.md), in an `<input>` too.
 - **JSON** with half of a surrogate pair (`"\ud800"`) is answered with 400: it is no character.
+- **`.env` and `lyn.json`** that are there but can't be read stop the start. Such an `.env` counted as missing, so the
+  app ran in development. An empty `LYN_ENV` doesn't hide `APP_ENV` any more.
+- **`@RateLimit`** counts an IPv6 visitor by their network (/64). Behind your own web servers the last address in
+  `X-Forwarded-For` that isn't one of theirs counts, also with a port behind it.
+- **`LYN-VALIDATE`:** `email` and `url` refuse blanks and line breaks, and no text with a NUL in it is right.
+- **Permissions:** while their tables can't be read nobody has any. A denial that couldn't be read counted as none.
 - **Cache in Redis:** keys start with `lyn:cache:`, and emptying the cache deletes only those. What was cached before
   isn't found any more, and stays in Redis until it expires or you delete it.
 - **Schedules:** a program that ended the server's process isn't started again in the same minute.

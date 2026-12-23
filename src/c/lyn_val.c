@@ -1204,7 +1204,9 @@ char *lyn_read_file_alloc(const char *path, size_t *out_len) {
     if (!buf) { fclose(f); return NULL; }
     size_t n = fread(buf, 1, (size_t)sz, f);
     buf[n] = '\0';
+    bool failed = ferror(f) != 0; /* a folder (macOS opens it), a disk that fails: not an empty file, nor half of one */
     fclose(f);
+    if (failed) { free(buf); return NULL; }
     if (out_len) *out_len = n;
     return buf;
 }

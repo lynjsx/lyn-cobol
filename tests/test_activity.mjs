@@ -464,7 +464,7 @@ try {
 // ---------------------------------------------------------------------------------------------------------------------
 // A database that can't be read
 // ---------------------------------------------------------------------------------------------------------------------
-const damage = text => run(['-batch', path.join(dir, 'database/app.sqlite'), '.timeout 5000', '.dbconfig defensive off', `PRAGMA writable_schema = ON; ${text}`], { bin: 'sqlite3' });
+const damage = (text, of = dir) => run(['-batch', path.join(of, 'database/app.sqlite'), '.timeout 5000', '.dbconfig defensive off', `PRAGMA writable_schema = ON; ${text}`], { bin: 'sqlite3' });
 await damage(`INSERT INTO sqlite_master (type, name, tbl_name, rootpage, sql) VALUES ('table', 'ghost', 'ghost', 0, 'CREATE VIRTUAL TABLE ghost USING "${TOKEN}"(a)');`);
 s = await serve(dir, PORT, { env: { LYN_JOBS: 'off' } });
 try {
@@ -485,6 +485,51 @@ try {
   await damage("DELETE FROM sqlite_master WHERE name = 'half'; PRAGMA schema_version = 4243;");
   same([(await get('overview')).json.dbConnected, (await get('queue')).status, (await ask(s, '/_lyn/admin/api/rbac', { headers: { 'X-Lyn-Admin': '1' } })).status], [true, 200, 200], 'when it is well again, so is all of that, without a restart');
 } finally { await s.stop(); }
+
+// The console of an app with accounts asks for a sign-in. A database that can't say whether there are any is no app without:
+// the console stays shut, also for the developer at this computer, and says why.
+{
+  const own = app('activity-accounts', { '.env': 'APP_KEY=0123456789abcdef0123456789abcdef\n', 'ui/pages/Index.lyncb': FILES['ui/pages/Index.lyncb'] }, DATABASE);
+  fs.mkdirSync(path.join(own, 'database'));
+  await sql(own, "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, email TEXT, role TEXT, password_hash TEXT); INSERT INTO users VALUES (1, 'Ada', 'ada@example.com', 'admin', '')");
+  const console_ = (a, body, cookie = '') => ask(s, `/_lyn/admin${a}`, { method: body ? 'POST' : 'GET', headers: { 'X-Lyn-Admin': '1', 'Content-Type': 'application/json', ...(cookie && { Cookie: cookie }) }, body: body && JSON.stringify(body) });
+  const each = async cookie => { const out = []; for (const [a, body] of [['schema'], ['docs'], ['invoke', { id: 'x' }], ['rbac']]) { const r = await console_(`/api/${a}`, body, cookie); out.push([r.status, r.json.error]); } return out; };
+  const title = async () => /<title>(.*?) —/.exec((await console_('')).text)?.[1];
+  const all4 = (...x) => [x, x, x, x];
+  for (const production of [false, true]) {
+    const where = production ? 'on a server' : 'in development';
+    s = await serve(own, PORT, { env: { LYN_JOBS: 'off', ...(production && { APP_ENV: 'production' }) } });
+    try {
+      const cookie = production ? '' : (await console_('/api/dev-login', { id: 1 })).cookie, open = [[200, undefined], [200, undefined], [404, "Unknown admin action 'x'"], [200, undefined]];
+      same([await title(), await each()], ['Sign In', all4(401, 'Unauthenticated')], `${where}: an app with accounts asks for a sign-in`);
+      if (cookie) same(await each(cookie), open, 'and lets in who has signed in');
+      await damage("INSERT INTO sqlite_master (type, name, tbl_name, rootpage, sql) VALUES ('table', 'half', 'half', 0, 'CREATE TABLE half ('); PRAGMA schema_version = 4242;", own);
+      const why = production ? "The database can't be read" : "The database can't be read: malformed database schema (half) - incomplete input";
+      same([await title(), await each()], ['Sign In', all4(500, why)], `${where}: a database that can't be read lets nobody in`);
+      if (cookie) same(await each(cookie), all4(500, why), 'nor who has signed in');
+      await damage("DELETE FROM sqlite_master WHERE name = 'half'; PRAGMA schema_version = 4243;", own);
+      same([await title(), await each()], ['Sign In', all4(401, 'Unauthenticated')], `${where}: as before when it is well again`);
+      if (cookie) same(await each(cookie), open, 'the sign-in from before too');
+    } finally { await s.stop(); }
+  }
+  // Accounts that the app's own sign-in finds: a view, a name in another case, one with a hyphen, and an id of another name
+  for (const [what, auth, make] of [
+    ['a view', undefined, 'CREATE VIEW users AS SELECT * FROM people'],
+    ['a name in another case', undefined, 'CREATE TABLE Users AS SELECT * FROM people'],
+    ['a name with a hyphen', { table: 'my-users', id: 'user-id' }, 'CREATE TABLE "my-users" AS SELECT 70 AS id, id AS "user-id", name, email, role, password_hash FROM people'],
+  ]) {
+    const named = app('activity-named', { '.env': 'APP_KEY=0123456789abcdef0123456789abcdef\n', 'ui/pages/Index.lyncb': FILES['ui/pages/Index.lyncb'] }, { ...DATABASE, ...(auth && { auth }) });
+    fs.mkdirSync(path.join(named, 'database'));
+    await sql(named, `CREATE TABLE people (id INTEGER PRIMARY KEY, name TEXT, email TEXT, role TEXT, password_hash TEXT); INSERT INTO people VALUES (7, 'Ada', 'ada@example.com', 'admin', ''); ${make}`);
+    s = await serve(named, PORT, { env: { LYN_JOBS: 'off' } });
+    try {
+      const r = await console_('/api/dev-login', { id: 7 });
+      same([await title(), (await console_('/api/schema')).status, r.status, r.json.user?.id, (await console_('/api/schema', undefined, r.cookie)).status], ['Sign In', 401, 200, 7, 200], `accounts in ${what} are accounts`);
+    } finally { await s.stop(); }
+  }
+  s = await serve(app('activity-named', { '.env': 'APP_KEY=0123456789abcdef0123456789abcdef\n', 'ui/pages/Index.lyncb': FILES['ui/pages/Index.lyncb'] }, { ...DATABASE, auth: { table: 'a"b' } }), PORT, { env: { LYN_JOBS: 'off' } });
+  try { same([await title(), (await console_('/api/schema')).status], ['Sign In', 401], 'a name that no table can be read by is not an app without accounts'); } finally { await s.stop(); }
+}
 
 // The process of Run now, when the app was broken meanwhile
 {

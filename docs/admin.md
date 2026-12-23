@@ -171,9 +171,9 @@ browser reads the file; no upload reaches the server. The Docs tab has a whole i
 
 In production with none of them, `/_lyn/admin` answers 403.
 
-The users table is lyn.json's `auth.table`, else a table named `users`, with an `email` or `username` column and a
-column whose name starts with `password`, made with `LYN-AUTH-HASH`. Signing in to the console with it signs in to
-the app too, so `@Auth` programs run. The `.env` account isn't one of the app's: programs with `@Auth` or
+The users table is lyn.json's `auth.table`, else a table named `users` (a view will do), with an `email` or `username`
+column and a column whose name starts with `password`, made with `LYN-AUTH-HASH`. Signing in to the console with it
+signs in to the app too, so `@Auth` programs run. The `.env` account isn't one of the app's: programs with `@Auth` or
 `@Permission` answer 401 to it. When both are there, only the `.env` account signs in.
 
 A password of its own for the console, kept as a hash ([`lyncb admin:hash`](cli.md#adminhash) prints the line):
@@ -202,7 +202,8 @@ a spreadsheet would read as a formula (`=`, `+`, `-`, `@`) starts with `'`.
 - In development the console only answers to `localhost`, `*.localhost` and IP addresses, also when a password is set.
   `LYN_ADMIN_HOSTS` adds names, separated by commas. With an ability, for a script with the token, and in production,
   `LYN_ADMIN_HOSTS`, when it is set, is the list, and otherwise any name will do.
-- While the database can't be read nobody can sign in: calls answer 500 and say why.
+- While the database can't be read nobody gets in but a script with the token, also not at this computer in
+  development: calls answer 500, in development with the reason.
 - Without a password, a token or an ability, it also answers only to this computer, not through a tunnel, and the
   quick sign-in works only at `localhost`: see [In development](security.md#in-development).
 - Every call of the page carries `X-Lyn-Admin: 1` and is refused from other sites. No answer of the console may be
@@ -231,4 +232,5 @@ Roles, permissions and user groups, with names people read, kept in the same tab
 permissions, and whether one key is allowed.
 
 Changes need a database. Access Control is for administrators and accounts with the permission `admin.rbac`; such an
-account may only hand out the permissions it has, and none that is denied to it. A change is made whole or not at all.
+account may only hand out the permissions it has, and none that is denied to it. A change is made whole or not at all,
+and not at all when something it is checked with can't be read.

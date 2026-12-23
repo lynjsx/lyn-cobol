@@ -8,14 +8,16 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 /* =========================================================================
  * LynEnv & H-05 APP_KEY Enforcement
  * ========================================================================= */
 
-static void parse_dotenv(LynVal *vars, const char *path) {
+/* False when the file is there, but can't be read */
+static bool parse_dotenv(LynVal *vars, const char *path) {
     char *txt = lyn_read_file_alloc(path, NULL);
-    if (!txt) return;
+    if (!txt) return access(path, F_OK) != 0;
     char *line = txt;
     while (line && *line) {
         char *nl = strchr(line, '\n');
@@ -41,6 +43,16 @@ static void parse_dotenv(LynVal *vars, const char *path) {
         line = nl ? nl + 1 : NULL;
     }
     free(txt);
+    return true;
+}
+
+/* LYN_ENV, else APP_ENV; one that is set to nothing says nothing */
+static bool says_production(const LynEnv *e) {
+    char *v = lyn_trim_alloc(lyn_env_get(e, "LYN_ENV", ""));
+    if (!*v) { free(v); v = lyn_trim_alloc(lyn_env_get(e, "APP_ENV", "")); }
+    bool yes = lyn_strcasecmp(v, "production") == 0 || lyn_strcasecmp(v, "prod") == 0;
+    free(v);
+    return yes;
 }
 
 void lyn_env_init(LynEnv *e, const char *project_dir) { lyn_env_init_in(e, project_dir, NULL); }
@@ -51,10 +63,9 @@ void lyn_env_init_in(LynEnv *e, const char *project_dir, const char *cache_dir) 
     if (project_dir && *project_dir) {
         char p[4200];
         snprintf(p, sizeof(p), "%s/.env", project_dir);
-        parse_dotenv(e->vars, p);
+        e->unreadable = !parse_dotenv(e->vars, p);
     }
-    const char *app_env = lyn_env_get(e, "LYN_ENV", lyn_env_get(e, "APP_ENV", "development"));
-    e->is_prod = (lyn_strcasecmp(app_env, "production") == 0 || lyn_strcasecmp(app_env, "prod") == 0);
+    e->is_prod = says_production(e);
     const char *key = lyn_env_get(e, "APP_KEY", "");
     if (key && *key) {
         e->app_key = lyn_strdup(key);
@@ -861,6 +872,7 @@ static bool eval_single_perm(LynPermissions *p, const char *user_id, const char 
                              LynVal *trace, char *matched_src, size_t mcap) {
     bool allowed = false;
     bool denied = false;
+    unsigned failures = lyn_db_read_failures(NULL);
     char allow_src[128] = "";
     char deny_src[128] = "";
 
@@ -974,6 +986,10 @@ static bool eval_single_perm(LynPermissions *p, const char *user_id, const char 
     /* Deny always takes precedence (H-13) */
     if (denied) {
         if (matched_src) snprintf(matched_src, mcap, "DENY (%s)", deny_src);
+        return false;
+    }
+    if (lyn_db_read_failures(NULL) != failures) { /* what couldn't be read may deny it */
+        if (matched_src) snprintf(matched_src, mcap, "UNREADABLE");
         return false;
     }
     if (allowed) {
