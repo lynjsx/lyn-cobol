@@ -16,6 +16,9 @@
 - **Project layout:** nothing has to change; `src/` and `data/` still work, with a one-line notice. To move:
   `git mv src ui`, the database to `database/app.sqlite` (set `"database"` to it), `data/storage` to `storage/`, then
   delete `data/`, and the notices go away. See [Project structure](project-structure.md#upgrading-an-existing-project).
+- **A second extension:** files that end in `.lcob` are source files too, like those in `.lyncb`. They were ignored
+  before: rename one in `ui/` that isn't Lyn. New components end in `.lyncb` unless lyn.json says
+  [`"extension": "lcob"`](project-structure.md#file-extensions).
 - **Admin Console:** new pages, the same in every Lyn port: a tab for each group, Access Control and Docs. With a
   users table it asks for a sign-in, of administrators only. `api/call` and `api/rbac/mutate` are gone: the page calls
   `api/invoke` and the new Access Control actions. `api/export.csv?table=` still gives a table as CSV, for scripts,

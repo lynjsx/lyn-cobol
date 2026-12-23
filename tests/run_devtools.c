@@ -762,20 +762,21 @@ static void test_scaffold(void) {
     char err[600] = "";
     rm_rf(TMP "/new");
     lyn_mkdir_p(TMP "/new");
-    CHECK(!lyn_app_scaffold_new("", err, sizeof(err)) && strstr(err, "Where to?"), "no folder: %s", err);
-    CHECK(!lyn_app_scaffold_new(NULL, err, sizeof(err)), "NULL folder");
+    CHECK(!lyn_app_scaffold_new("", NULL, err, sizeof(err)) && strstr(err, "Where to?"), "no folder: %s", err);
+    CHECK(!lyn_app_scaffold_new(NULL, NULL, err, sizeof(err)), "NULL folder");
 
     /* a new folder whose name has a space */
     const char *dir = TMP "/new/my shop_v2";
-    CHECK(lyn_app_scaffold_new(dir, err, sizeof(err)), "a new app in a folder with a space: %s", err);
+    CHECK(lyn_app_scaffold_new(dir, NULL, err, sizeof(err)), "a new app in a folder with a space: %s", err);
     char *cfg = slurp(TMP "/new/my shop_v2/lyn.json"), *env = slurp(TMP "/new/my shop_v2/.env");
     LynVal *j = cfg ? json_of(cfg) : NULL;
-    static const char *const KEYS[] = {"name", "sources", "pages", "components", "public", "cache", "navigation", "database", "migrations", "port", NULL};
-    bool keys = j && j->type == LYN_OBJ && j->u.o.len == 10;
+    static const char *const KEYS[] = {"name", "sources", "pages", "components", "extension", "public", "cache", "navigation", "database", "migrations", "port", NULL};
+    bool keys = j && j->type == LYN_OBJ && j->u.o.len == 11;
     for (int i = 0; KEYS[i] && keys; i++) keys = strcmp(j->u.o.entries[i].key, KEYS[i]) == 0;
     CHECK(keys, "lyn.json has the standard keys, in order: %s", cfg ? cfg : "(none)");
     CHECK(strcmp(lyn_obj_get_str(j, "name", ""), "My Shop V2") == 0 && strcmp(lyn_obj_get_str(j, "database", ""), "database/app.sqlite") == 0 &&
           lyn_obj_get_int(j, "port", 0) == 8080, "the name from the folder, the database in database/");
+    CHECK(strcmp(lyn_obj_get_str(j, "extension", ""), "lyncb") == 0 && exists(TMP "/new/my shop_v2/ui/pages/Index.lyncb") && exists(TMP "/new/my shop_v2/ui/components/Tickets.lyncb"), "and its files end in .lyncb");
     const char *k = env ? strstr(env, "APP_KEY=") : NULL;
     size_t hex = 0;
     while (k && isxdigit((unsigned char)k[8 + hex])) hex++;
@@ -793,17 +794,40 @@ static void test_scaffold(void) {
     }
     lyn_free(j);
     /* a second app has another key */
-    CHECK(lyn_app_scaffold_new(TMP "/new/second", err, sizeof(err)), "a second app: %s", err);
+    CHECK(lyn_app_scaffold_new(TMP "/new/second", NULL, err, sizeof(err)), "a second app: %s", err);
     char *env2 = slurp(TMP "/new/second/.env");
     CHECK(env2 && k && strncmp(strstr(env2, "APP_KEY="), k, 72) != 0, "with another APP_KEY");
     free(cfg); free(env); free(env2);
 
+    /* the other extension: every file, and what the first page says of itself */
+    CHECK(lyn_app_scaffold_new(TMP "/new/lcob", "lcob", err, sizeof(err)), "a new app of .lcob files: %s", err);
+    cfg = slurp(TMP "/new/lcob/lyn.json");
+    char *home = slurp(TMP "/new/lcob/ui/pages/Index.lcob");
+    CHECK(cfg && strstr(cfg, "\"extension\": \"lcob\"") && home && strstr(home, "ui/pages/Index.lcob") && !strstr(home, ".lyncb") && !exists(TMP "/new/lcob/ui/pages/Index.lyncb"),
+          "lyn.json says so, and Index.lcob: %s", home ? home : "");
+    free(home); free(cfg);
+    LynVal *found = lyn_arr();
+    lyn_source_files(TMP "/new/lcob/ui", found);
+    bool all = lyn_arr_len(found) > 0;
+    for (size_t i = 0; i < lyn_arr_len(found); i++) all = all && lyn_ext_len(lyn_arr_get(found, i)->u.s.ptr) == 5;
+    CHECK(all, "every source file is .lcob");
+    lyn_free(found);
+    static const char *const NO_EXT[] = {"php", ".lcob", "LCOB", "", "../lcob", "lcob ", "cob", NULL};
+    for (int i = 0; NO_EXT[i]; i++) CHECK(!lyn_app_scaffold_new(TMP "/new/wrong", NO_EXT[i], err, sizeof(err)) && strstr(err, ".lyncb or .lcob") && !exists(TMP "/new/wrong"),
+                                          "'%s' is refused before anything is written: %s", NO_EXT[i], err);
+
+    static const struct { const char *name; size_t ext; } NAMES[] = {
+        {"Card.lyncb", 6}, {"ui/Card.lcob", 5}, {"a.lcob.lyncb", 6}, {"C.lcob", 5}, {"ui.lcob/Card.lcob", 5}, {".lcob", 0}, {"ui/.lyncb", 0}, {"lcob", 0}, {"Cardlcob", 0},
+        {"Card.LCOB", 0}, {"Card.Lyncb", 0}, {"Card.lcob.txt", 0}, {"Card.lcob~", 0}, {"Card.lcob ", 0}, {"ui.lcob/Card", 0}, {"Card.lyn-ui.json", 0}, {"", 0}, {NULL, 0},
+    };
+    for (size_t i = 0; i < sizeof(NAMES) / sizeof(NAMES[0]); i++) CHECK(lyn_ext_len(NAMES[i].name) == NAMES[i].ext, "%s has an extension of %zu", NAMES[i].name ? NAMES[i].name : "(nothing)", NAMES[i].ext);
+
     /* into the same folder again, a file, a folder that isn't empty */
-    CHECK(!lyn_app_scaffold_new(dir, err, sizeof(err)) && strstr(err, "not empty"), "the same folder again: %s", err);
+    CHECK(!lyn_app_scaffold_new(dir, NULL, err, sizeof(err)) && strstr(err, "not empty"), "the same folder again: %s", err);
     put(TMP "/new/file", "x");
-    CHECK(!lyn_app_scaffold_new(TMP "/new/file", err, sizeof(err)) && strstr(err, "is a file"), "a file: %s", err);
+    CHECK(!lyn_app_scaffold_new(TMP "/new/file", NULL, err, sizeof(err)) && strstr(err, "is a file"), "a file: %s", err);
     put(TMP "/new/busy/notes.txt", "mine");
-    CHECK(!lyn_app_scaffold_new(TMP "/new/busy", err, sizeof(err)) && strstr(err, "not empty (notes.txt)"), "a folder with a file of its own: %s", err);
+    CHECK(!lyn_app_scaffold_new(TMP "/new/busy", NULL, err, sizeof(err)) && strstr(err, "not empty (notes.txt)"), "a folder with a file of its own: %s", err);
     CHECK(!exists(TMP "/new/busy/lyn.json") && !exists(TMP "/new/busy/.env"), "and nothing was written there");
 
     /* what a repository starts with is fine, and its .gitignore stays */
@@ -811,20 +835,20 @@ static void test_scaffold(void) {
     put(TMP "/new/repo/README.md", "# repo\n");
     put(TMP "/new/repo/LICENSE", "MIT\n");
     put(TMP "/new/repo/.gitignore", "my-own\r\n");
-    CHECK(lyn_app_scaffold_new(TMP "/new/repo", err, sizeof(err)), "a fresh repository (.git, README.md, LICENSE, .gitignore): %s", err);
+    CHECK(lyn_app_scaffold_new(TMP "/new/repo", NULL, err, sizeof(err)), "a fresh repository (.git, README.md, LICENSE, .gitignore): %s", err);
     char *gi = slurp(TMP "/new/repo/.gitignore"), *readme = slurp(TMP "/new/repo/README.md");
     CHECK(gi && strcmp(gi, "my-own\r\n") == 0 && readme && strcmp(readme, "# repo\n") == 0, "its .gitignore and README stay as they were");
     free(gi); free(readme);
 
     /* names with quotes and dots; a name of nothing but dashes */
-    CHECK(lyn_app_scaffold_new(TMP "/new/quo\"te.app", err, sizeof(err)), "a folder name with a quote: %s", err);
+    CHECK(lyn_app_scaffold_new(TMP "/new/quo\"te.app", NULL, err, sizeof(err)), "a folder name with a quote: %s", err);
     cfg = slurp(TMP "/new/quo\"te.app/lyn.json");
     env = slurp(TMP "/new/quo\"te.app/.env");
     j = cfg ? json_of(cfg) : NULL;
     CHECK(j && strcmp(lyn_obj_get_str(j, "name", ""), "Quo\"te App") == 0 && env && strstr(env, "APP_NAME=\"Quo te App\""),
           "the quote is JSON in lyn.json and gone from .env: %s", env ? env : "");
     lyn_free(j); free(cfg); free(env);
-    CHECK(lyn_app_scaffold_new(TMP "/new/---/", err, sizeof(err)), "a folder of dashes: %s", err);
+    CHECK(lyn_app_scaffold_new(TMP "/new/---/", NULL, err, sizeof(err)), "a folder of dashes: %s", err);
     cfg = slurp(TMP "/new/---/lyn.json");
     CHECK(cfg && strstr(cfg, "\"My App\""), "is My App");
     free(cfg);
@@ -833,7 +857,7 @@ static void test_scaffold(void) {
     lyn_mkdir_p(TMP "/new/locked");
     chmod(TMP "/new/locked", 0555);
     if (geteuid() != 0) {
-        CHECK(!lyn_app_scaffold_new(TMP "/new/locked", err, sizeof(err)) && strstr(err, "can't be written"), "a read-only folder: %s", err);
+        CHECK(!lyn_app_scaffold_new(TMP "/new/locked", NULL, err, sizeof(err)) && strstr(err, "can't be written"), "a read-only folder: %s", err);
     } else printf("  (running as root: the read-only folder can't be tested)\n");
     chmod(TMP "/new/locked", 0755);
     /* a path that is too long */
@@ -841,7 +865,7 @@ static void test_scaffold(void) {
     memset(longp, 'a', sizeof(longp) - 1);
     longp[sizeof(longp) - 1] = '\0';
     memcpy(longp, TMP "/new/", strlen(TMP "/new/"));
-    CHECK(!lyn_app_scaffold_new(longp, err, sizeof(err)), "a path that is too long: %s", err);
+    CHECK(!lyn_app_scaffold_new(longp, NULL, err, sizeof(err)), "a path that is too long: %s", err);
     rm_rf(TMP "/new");
 }
 
@@ -1666,7 +1690,7 @@ static void test_studio_ui(LynApp *app) {
     CHECK(r.status == 422 && strstr(err_of(&r), "no columns to edit"), "a table with nothing to edit: 422: %s", r.body);
     done(&r);
     r = go(app, "POST", "/_lyn/studio/api/ui/crud", "{\"model\":\"Tea\"}", NULL, STUDIO);
-    CHECK(r.status == 409 && strstr(err_of(&r), "Teas is already there"), "model Tea is the table teas (its page is there: 409): %s", r.body);
+    CHECK(r.status == 409 && strstr(err_of(&r), "ui/pages/Teas.lyncb is already there"), "model Tea is the table teas (its page is there: 409): %s", r.body);
     done(&r);
     /* lyn.json "pages": false */
     LynPaths *paths = app->paths;
@@ -1774,6 +1798,8 @@ static int fake_fetch(const char *url, LynBuf *out) {
         {"https://raw.githubusercontent.com/t/reg/" SHA "/demo/Broken.lyncb", 200, "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. Index.\n       PROCEDURE DIVISION.\n           RETURN ( <p>x</b> ).\n       END PROGRAM Index.\n"},
         {"https://raw.githubusercontent.com/t/reg/" SHA "/demo/Env.lyncb", 200, DEMO_ENV},
         {"https://raw.githubusercontent.com/t/reg/" SHA "/demo/Loop.lyncb", 200, DEMO_LOOP},
+        {"https://raw.githubusercontent.com/t/reg/" SHA "/Torn.lcob", 200, "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. Torn.\n       PROCEDURE DIVISION.\n           MOVE 1 TO WS-TORN\n"
+         "           RETURN ( <p>x</p> ).\n       END PROGRAM Torn.\n"},
         {"https://raw.githubusercontent.com/t/reg/" SHA "/demo/Loud.lyncb", 200, DEMO_LOUD},
         {"https://raw.githubusercontent.com/t/reg/" SHA "/demo/Quit.lyncb", 200, DEMO_QUIT},
         {"https://raw.githubusercontent.com/t/reg/" SHA "/demo/Crash.lyncb", 200, DEMO_CRASH},
@@ -1802,7 +1828,9 @@ static int fake_fetch(const char *url, LynBuf *out) {
          "{\"type\":\"blob\",\"path\":\"components/forms/fancy-input/faq/FAQ.md\"},{\"type\":\"blob\",\"path\":\"components/forms/fancy-input/preview/shot.png\"},"
          "{\"type\":\"blob\",\"path\":\"components/forms/fancy-input/preview/notes.txt\"},{\"type\":\"blob\",\"path\":\"Chip/component/Chip.lyn-ui.json\"},"
          "{\"type\":\"blob\",\"path\":\"Docs-Only/docs/README.md\"},{\"type\":\"blob\",\"path\":\"misc/lone.lyncb\"},{\"type\":\"tree\",\"path\":\"misc\"},"
-         "{\"type\":\"blob\",\"path\":\"README.md\"},{\"type\":\"blob\",\"path\":\"../up/component/X.lyncb\"},{\"type\":\"blob\",\"path\":\"Top.lyncb\"}]}"},
+         "{\"type\":\"blob\",\"path\":\"README.md\"},{\"type\":\"blob\",\"path\":\"../up/component/X.lyncb\"},{\"type\":\"blob\",\"path\":\"Top.lyncb\"},"
+         "{\"type\":\"blob\",\"path\":\"Slab/component/Slab.lcob\"},{\"type\":\"blob\",\"path\":\"Slab/demo/Demo.lcob\"},{\"type\":\"blob\",\"path\":\"misc/solo.lcob\"},"
+         "{\"type\":\"blob\",\"path\":\"misc/not.lcob.txt\"}]}"},
         {"https://api.github.com/repos/t/empty-tree/commits/main", 200, "{\"sha\":\"" SHA "\"}"},
         {"https://raw.githubusercontent.com/t/empty-tree/" SHA "/registry.json", 200, "\"just a string\""},
         {"https://api.github.com/repos/t/empty-tree/git/trees/" SHA "?recursive=1", 409, "{\"message\":\"Git Repository is empty.\"}"},
@@ -1861,6 +1889,9 @@ static void test_demos(LynApp *app) {
     unsetenv("APP_KEY");
     r = demo_of(app, "demo/Broken.lyncb");
     CHECK(r.status == 500 && strstr(r.body, "doesn't compile") && demo_headers_ok(&r), "a demo that doesn't compile: 500, with why: %.200s", r.body);
+    done(&r);
+    r = go(app, "GET", "/_lyn/studio/api/ui/remote/demo?repo=t/reg&file=Torn.lcob&demo=demo/Plain.lyncb", NULL, NULL, HDR("Sec-Fetch-Site", "same-origin"));
+    CHECK(r.status == 500 && strstr(r.body, "ui/components/Torn.lcob:") && strstr(r.body, "WS-TORN"), "a mistake in the component names its own file: %.900s", r.body);
     done(&r);
     /* the end of the COBOL run is the end of the demo's process, not of the server */
     r = demo_of(app, "demo/Quit.lyncb");
@@ -2020,12 +2051,15 @@ static void test_studio_remote(LynApp *app) {
     r = go(app, "GET", "/_lyn/studio/api/ui/remote?repo=t/tree", NULL, NULL, STUDIO);
     items = lyn_obj_get(r.json, "items");
     const LynVal *fancy = find_by(items, "name", "fancy-input"), *tchip = find_by(items, "name", "Chip"), *lone = find_by(items, "name", "lone"), *top = find_by(items, "name", "Top");
-    CHECK(r.status == 200 && strcmp(lyn_obj_get_str(r.json, "source", ""), "github-tree") == 0 && lyn_arr_len(items) == 4, "ui/remote from the tree: %.600s", r.body);
+    CHECK(r.status == 200 && strcmp(lyn_obj_get_str(r.json, "source", ""), "github-tree") == 0 && lyn_arr_len(items) == 6, "ui/remote from the tree: %.600s", r.body);
     CHECK(fancy && strcmp(lyn_obj_get_str(fancy, "category", ""), "Forms") == 0 && strcmp(lyn_obj_get_str(fancy, "demo", ""), "components/forms/fancy-input/demo/Demo.lyncb") == 0 &&
           strcmp(lyn_obj_get_str(fancy, "docs", ""), "components/forms/fancy-input/docs/README.md") == 0 && strcmp(lyn_obj_get_str(fancy, "faq", ""), "components/forms/fancy-input/faq/FAQ.md") == 0 &&
           strcmp(lyn_obj_get_str(fancy, "image", ""), "components/forms/fancy-input/preview/shot.png") == 0, "components/<Category>/<Name>/<part>: %s", fancy ? lyn_json_stringify(fancy) : "");
     CHECK(tchip && strstr(lyn_json_stringify(lyn_obj_get(tchip, "tags")), "bundle") && lone && strcmp(lyn_obj_get_str(lone, "category", ""), "Misc") == 0 && top &&
           strcmp(lyn_obj_get_str(top, "category", ""), "General") == 0, "<Name>/component/ and files of their own");
+    const LynVal *slab = find_by(items, "name", "Slab"), *solo = find_by(items, "name", "solo");
+    CHECK(slab && strcmp(lyn_obj_get_str(slab, "file", ""), "Slab/component/Slab.lcob") == 0 && strcmp(lyn_obj_get_str(slab, "demo", ""), "Slab/demo/Demo.lcob") == 0 &&
+          solo && strcmp(lyn_obj_get_str(solo, "file", ""), "misc/solo.lcob") == 0, "and those in .lcob files");
     CHECK(!find_by(items, "name", "Docs-Only") && !strstr(r.body, "../up"), "a folder without a component, a path with ..: left out");
     done(&r);
     r = go(app, "GET", "/_lyn/studio/api/ui/remote?repo=t/empty-tree", NULL, NULL, STUDIO);
@@ -3297,7 +3331,7 @@ static void test_small_apps(void) {
     LynVal *errs = NULL;
     LynApp *a = lyn_app_load(TMP "/bare", &errs);
     const LynVal *e = lyn_arr_get(errs, 0);
-    CHECK(!a && strcmp(lyn_obj_get_str(e, "code", ""), "FILE") == 0 && strstr(lyn_obj_get_str(e, "message", ""), "no .lyncb files in ui") &&
+    CHECK(!a && strcmp(lyn_obj_get_str(e, "code", ""), "FILE") == 0 && strstr(lyn_obj_get_str(e, "message", ""), "no .lyncb or .lcob files in ui") &&
           strstr(lyn_obj_get_str(e, "message", ""), "lyncb new"), "no ui/ folder at all: not an app, and the error says what to do: %s", errs ? lyn_json_stringify(errs) : "");
     if (a) lyn_app_free(a);
     lyn_free(errs);
@@ -4608,7 +4642,7 @@ static void test_wrong_keys(void) {
         "{\"pages\": false, \"navigation\": \"ssr\", \"sources\": {\"ui\": \"App.Ui\"}, \"port\": 0, \"database\": \":memory:\", \"sessionCookie\": \"club_session\","
         " \"auth\": {\"table\": \"users\"}, \"admin\": {\"title\": \"T\"}, \"lang\": \"fr\"}",
         "{\"sources\": \"ui\", \"navigation\": \"spa\", \"name\": null, \"port\": 65535}",
-        "{}", "[1]", "{\"unknown\": [1, 2]}",
+        "{}", "[1]", "{\"unknown\": [1, 2]}", "{\"extension\": \"lcob\"}", "{\"extension\": \"lyncb\"}",
     };
     for (size_t i = 0; i < sizeof(RIGHT) / sizeof(RIGHT[0]); i++) {
         LynVal *c = lyn_json_parse(RIGHT[i], NULL, 0), *p = lyn_config_problems(c);
@@ -4620,7 +4654,8 @@ static void test_wrong_keys(void) {
     CHECK(lyn_arr_len(p) == 0, "no lyn.json: nothing wrong");
     lyn_free(p);
     static const char *const WRONG[] = {"{\"port\": 70000}", "{\"port\": -1}", "{\"port\": 80.5}", "{\"sources\": []}", "{\"sources\": [\"\"]}",
-                                        "{\"pages\": true}", "{\"sessionCookie\": \"a;b\"}", "{\"sessionCookie\": \"\"}", "{\"database\": false}", NULL};
+                                        "{\"pages\": true}", "{\"sessionCookie\": \"a;b\"}", "{\"sessionCookie\": \"\"}", "{\"database\": false}",
+                                        "{\"extension\": \"cob\"}", "{\"extension\": \".lcob\"}", "{\"extension\": \"\"}", "{\"extension\": 7}", NULL};
     for (int i = 0; WRONG[i]; i++) {
         LynVal *c = lyn_json_parse(WRONG[i], NULL, 0);
         p = lyn_config_problems(c);

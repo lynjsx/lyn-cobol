@@ -17,17 +17,17 @@ static void print_help(void) {
     printf("%s\n\n"
            "Usage: lyncb <command> [args...]\n\n"
            "Commands:\n"
-           "  new <dir>                 Scaffold a new .lyncb project\n"
+           "  new <dir> [--ext=lcob]    Scaffold a new project; its files end in .lyncb, or in .lcob\n"
            "  serve [dir] [--port N] [--host A]\n"
            "                            Run the app; the port is lyn.json's \"port\", else 8080\n"
-           "  check [dir]               Compile every .lyncb file with cobc and report what is wrong\n"
+           "  check [dir]               Compile every .lyncb and .lcob file with cobc and report what is wrong\n"
            "  build [dir]               The same; the .cob, the .js and the library are in .lyn-cache/\n"
            "  list [dir]                Pages, endpoints, functions the browser calls, admin views, schedule\n"
            "  queue:work [dir] [--once] Run the jobs of the queue in this process\n"
            "  queue:stats [dir]         How many jobs wait, run, are done or dead\n"
            "  schedule:list [dir]       Programs with @Scheduled\n"
            "  ui:list                   List built-in UiKit components\n"
-           "  ui:add <Name> [dir]       Scaffold a UiKit .lyncb component\n"
+           "  ui:add <Name> [dir]       Copy a UiKit component into the app\n"
            "  service:keygen            Generate RFC 8032 Ed25519 keypair + HMAC service secret\n"
            "  migrate [dir] [--rollback] [--status]  Apply the migrations folder (or undo the last batch)\n"
            "  admin:hash                Read a password from stdin, print LYN_ADMIN_PASSWORD_HASH for .env\n"
@@ -65,10 +65,11 @@ static int ui_add(int nargs, char **argv) {
     char path[4200];
     LynPaths *pp = malloc(sizeof(LynPaths));
     lyn_paths_resolve(dir, NULL, pp, true);
-    int n = snprintf(path, sizeof(path), "%s/%s.lyncb", pp->components, name), rc = 0;
+    bool fits, there = lyn_source_target(pp->components, name, pp->ext, path, sizeof(path), &fits);
+    int rc = 0;
     free(pp);
-    if (n >= (int)sizeof(path)) { fprintf(stderr, "The path is too long\n"); rc = 1; }
-    else if (access(path, F_OK) == 0) { fprintf(stderr, "%s is already there\n", path); rc = 1; }
+    if (!fits) { fprintf(stderr, "The path is too long\n"); rc = 1; }
+    else if (there) { fprintf(stderr, "%s is already there\n", path); rc = 1; }
     else if (!lyn_mkdir_p_parent(path)) { fprintf(stderr, "%s can't be written\n", path); rc = 1; }
     else if (!lyn_write_file_atomic(path, code, strlen(code), 0644)) { fprintf(stderr, "%s can't be written\n", path); rc = 1; }
     else printf("Added %s\nWrite *> @Use(\"App.Components\") above the first program of a page to use it there.\n", path);
@@ -180,10 +181,18 @@ int32_t lyn_c_cli_main(int32_t *argc_ptr, char *cmdline, int32_t *cmdlen_ptr) {
     } else if (strcmp(cmd, "--help") == 0 || strcmp(cmd, "-h") == 0 || strcmp(cmd, "help") == 0) {
         print_help();
     } else if (strcmp(cmd, "new") == 0) {
-        if (nargs < 2) { fprintf(stderr, "Usage: lyncb new <dir>\n"); rc = 1; }
+        const char *dir = NULL, *ext = NULL;
+        for (int i = 1; i < nargs && !rc; i++) {
+            if (strncmp(argv[i], "--ext=", 6) == 0) ext = argv[i] + 6;
+            else if (strcmp(argv[i], "--ext") == 0) ext = i + 1 < nargs ? argv[++i] : "";
+            else if (argv[i][0] == '-' && argv[i][1] == '-' && argv[i][2]) { fprintf(stderr, "new doesn't know %s. Usage: lyncb new <dir> [--ext=lyncb|lcob]\n", argv[i]); rc = 1; }
+            else if (!dir) dir = argv[i];
+        }
+        if (rc) { }
+        else if (!dir) { fprintf(stderr, "Usage: lyncb new <dir> [--ext=lyncb|lcob]\n"); rc = 1; }
         else {
             char err[4300];
-            if (lyn_app_scaffold_new(argv[1], err, sizeof(err))) printf("Made a new project in %s. Start it: lyncb serve %s\n", argv[1], argv[1]);
+            if (lyn_app_scaffold_new(dir, ext, err, sizeof(err))) printf("Made a new project in %s. Start it: lyncb serve %s\n", dir, dir);
             else { fprintf(stderr, "%s\n", err); rc = 1; }
         }
     } else if (strcmp(cmd, "check") == 0 || strcmp(cmd, "build") == 0) {

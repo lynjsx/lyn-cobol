@@ -220,7 +220,7 @@ static void api_overview(LynApp *app, LynHttpResponse *resp) {
     lyn_obj_set_int(o, "recentErrors", (int64_t)errs);
     lyn_obj_set(o, "lastCompile", app->last_compile ? lyn_clone(app->last_compile) : lyn_null());
     lyn_obj_set(o, "env", partly_masked_env(&app->env));
-    lyn_obj_set(o, "framework", lyn_port_framework());
+    lyn_obj_set(o, "framework", lyn_port_framework(app));
     lyn_obj_set(o, "features", lyn_port_studio_features());
     lyn_obj_set(o, "text", lyn_port_studio_text());
     lyn_obj_set_double(o, "refreshMs", ms_since(&t0));

@@ -195,11 +195,12 @@ static char *missing_from(LynApp *app, const LynVal *requires) {
     return lynbuf_steal(&b);
 }
 
-/* Writes dir/<name>.lyncb; status 409 when it is there and force isn't set */
-static bool write_new(const char *dir, const char *name, const char *src, bool force, char *path, size_t pcap, int *status, char *err, size_t cap) {
+/* Writes dir/<name>.lyncb, or .lcob if the project says so or has it already; status 409 when it is there and force isn't set */
+static bool write_new(const LynApp *app, const char *dir, const char *name, const char *src, bool force, char *path, size_t pcap, int *status, char *err, size_t cap) {
     if (!safe_name(name)) { *status = 422; snprintf(err, cap, "\"%s\" isn't a component name: letters, digits, _ and -", name); return false; }
-    if ((size_t)snprintf(path, pcap, "%s/%s" LYN_EXT, dir, name) >= pcap) { *status = 422; snprintf(err, cap, "The path is too long"); return false; }
-    if (!force && access(path, F_OK) == 0) { *status = 409; snprintf(err, cap, "%s is already there: tick Overwrite to replace it", name); return false; }
+    bool fits, there = lyn_source_target(dir, name, app->paths->ext, path, pcap, &fits);
+    if (!fits) { *status = 422; snprintf(err, cap, "The path is too long"); return false; }
+    if (!force && there) { *status = 409; snprintf(err, cap, "%s is already there: tick Overwrite to replace it", lyn_paths_rel(app->paths, path)); return false; }
     if (!lyn_mkdir_p(dir) || !lyn_write_file_atomic(path, src, strlen(src), 0644)) { *status = 500; snprintf(err, cap, "%s can't be written", path); return false; }
     return true;
 }
@@ -208,14 +209,14 @@ static bool write_new(const char *dir, const char *name, const char *src, bool f
  * needs, or NULL */
 static char *install_source(LynApp *app, const char *name, const char *src, const LynVal *requires, bool force, int *status, char *err, size_t cap) {
     char file[96], path[PATH_MAX];
-    snprintf(file, sizeof(file), "%.64s" LYN_EXT, name);
+    snprintf(file, sizeof(file), "%.64s%s", name, app->paths->ext);
     LynVal *comps = components_of(src, file, err, cap); /* first as it is: then an error has the line of its author */
     char *final = comps ? with_namespace(src, LYN_COMPONENTS_NAMESPACE) : NULL;
     if (!final) { lyn_free(comps); *status = 422; return NULL; }
     lyn_free(comps);
-    snprintf(path, sizeof(path), "%s/%s" LYN_EXT, components_dir(app), name);
+    bool there = lyn_source_target(components_dir(app), name, app->paths->ext, path, sizeof(path), NULL);
     char why[400] = "";
-    if (safe_name(name) && (force || access(path, F_OK) != 0) && !fits_project(app, path, final, why, sizeof(why))) {
+    if (safe_name(name) && (force || !there) && !fits_project(app, path, final, why, sizeof(why))) {
         char *missing = missing_from(app, requires);
         if (*missing) snprintf(err, cap, "%s needs %.300s, which this project doesn't have: install that first (%s)", name, missing, why);
         else snprintf(err, cap, "%s: %s", name, why);
@@ -224,7 +225,7 @@ static char *install_source(LynApp *app, const char *name, const char *src, cons
         *status = 422;
         return NULL;
     }
-    bool ok = write_new(components_dir(app), name, final, force, path, sizeof(path), status, err, cap);
+    bool ok = write_new(app, components_dir(app), name, final, force, path, sizeof(path), status, err, cap);
     free(final);
     return ok ? lyn_strdup(path) : NULL;
 }
@@ -242,12 +243,12 @@ static void installed_answer(LynApp *app, LynHttpResponse *resp, const char *pat
  * ========================================================================= */
 
 static void api_catalog(LynApp *app, LynHttpResponse *resp) {
-    LynVal *kit = lyn_uikit_catalog(), *catalog = lyn_arr(), *fw = lyn_port_framework();
+    LynVal *kit = lyn_uikit_catalog(), *catalog = lyn_arr(), *fw = lyn_port_framework(app);
     for (size_t i = 0; i < lyn_arr_len(kit); i++) {
         const LynVal *k = lyn_arr_get(kit, i);
         const char *name = lyn_obj_get_str(k, "name", "");
         char path[PATH_MAX];
-        snprintf(path, sizeof(path), "%s/%s" LYN_EXT, components_dir(app), name);
+        lyn_source_target(components_dir(app), name, LYN_EXT, path, sizeof(path), NULL);
         LynVal *o = lyn_obj(), *tags = lyn_arr();
         lyn_arr_push(tags, lyn_str(lyn_obj_get_str(k, "category", "")));
         lyn_obj_set_str(o, "name", name);
@@ -312,9 +313,9 @@ static void api_add(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
  * Bundles: export, install (schema lyn-ui/v1, the same as every Lyn port's)
  * ========================================================================= */
 
-/* The project's own .lyncb file at rel, as an absolute real path; NULL when it isn't one */
+/* The project's own source file at rel, as an absolute real path; NULL when it isn't one */
 static char *project_file(LynApp *app, const char *rel) {
-    if (!*rel || strstr(rel, "..") || rel[0] == '/' || !ends_with(rel, LYN_EXT)) return NULL;
+    if (!*rel || strstr(rel, "..") || rel[0] == '/' || !lyn_ext_len(rel)) return NULL;
     char abs[PATH_MAX], real[PATH_MAX], root[PATH_MAX];
     snprintf(abs, sizeof(abs), "%s/%s", app->root_dir, rel);
     if (!realpath(abs, real) || !realpath(app->root_dir, root)) return NULL;
@@ -340,13 +341,13 @@ static void api_export(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
     char *real = project_file(app, rel);
     LynVal *requires = real ? required_by(app, lyn_paths_rel(app->paths, real)) : lyn_arr();
     free(rel);
-    if (!real) { lyn_free(requires); fail(app, resp, 404, "Only " LYN_EXT " files inside the project's source folders can be exported"); return; }
+    if (!real) { lyn_free(requires); fail(app, resp, 404, "Only " LYN_EXTS " files inside the project's source folders can be exported"); return; }
     char *src = lyn_read_file_alloc(real, NULL);
     const char *base = strrchr(real, '/') ? strrchr(real, '/') + 1 : real;
     LynVal *comps = src ? components_of(src, base, err, sizeof(err)) : NULL;
     if (!comps) { lyn_free(requires); free(real); free(src); fail(app, resp, 422, *err ? err : "The file can't be read"); return; }
     char stem[96];
-    snprintf(stem, sizeof(stem), "%.*s", (int)(strlen(base) - LYN_EXT_LEN), base);
+    snprintf(stem, sizeof(stem), "%.*s", (int)(strlen(base) - lyn_ext_len(base)), base);
     char *name = field(b, "name"), *version = field(b, "version"), *author = field(b, "author"), *desc = field(b, "description");
     LynVal *bundle = lyn_obj(), *tags = lyn_arr();
     lyn_obj_set_str(bundle, "schema", "lyn-ui/v1");
@@ -811,7 +812,7 @@ static void crud(LynApp *app, const LynVal *b, const char *model, const char *sp
 
     studly(table, comp, sizeof(comp));
     upper_dash(table, up, sizeof(up));
-    snprintf(path, sizeof(path), "%s/%s" LYN_EXT, app->paths->pages, comp);
+    lyn_source_target(app->paths->pages, comp, app->paths->ext, path, sizeof(path), NULL);
     snprintf(route, sizeof(route), "/");
     for (size_t i = 0, w = 1; comp[i] && w + 1 < sizeof(route); i++, w++) { route[w] = (char)tolower((unsigned char)comp[i]); route[w + 1] = '\0'; }
     for (size_t i = 0; i < lyn_arr_len(app->routes); i++) {
@@ -834,7 +835,7 @@ static void crud(LynApp *app, const LynVal *b, const char *model, const char *sp
     char *src = crud_source(comp, table, fields, nf, virt, auth, &id);
     LynVal *names = components_of(src, "crud" LYN_EXT, err, sizeof(err));
     int status = 500;
-    bool ok = names != NULL && write_new(app->paths->pages, comp, src, force, path, sizeof(path), &status, err, sizeof(err));
+    bool ok = names != NULL && write_new(app, app->paths->pages, comp, src, force, path, sizeof(path), &status, err, sizeof(err));
     lyn_free(names);
     free(src);
     if (!ok) { fail(app, resp, status, err); return; }
@@ -979,7 +980,7 @@ static bool is_sha(const char *s) {
 }
 
 static bool plain_path(const char *f) { return *f && f[0] != '/' && !strstr(f, "..") && !strchr(f, '\\') && strlen(f) < 400; }
-static bool component_file(const char *f) { return plain_path(f) && (ends_with(f, LYN_EXT) || ends_with(f, ".lyn-ui.json")); }
+static bool component_file(const char *f) { return plain_path(f) && (lyn_ext_len(f) || ends_with(f, ".lyn-ui.json")); }
 static bool asset_file(const char *f) { return component_file(f) || (plain_path(f) && ends_with(f, ".md")); }
 static bool image_file(const char *f) {
     if (!plain_path(f)) return false;
@@ -1098,7 +1099,7 @@ static void stem_of(const char *file, char *out, size_t cap) {
     const char *base = strrchr(file, '/') ? strrchr(file, '/') + 1 : file;
     size_t n = strlen(base);
     if (ends_with(base, ".lyn-ui.json")) n -= 12;
-    else if (ends_with(base, LYN_EXT)) n -= LYN_EXT_LEN;
+    else n -= lyn_ext_len(base);
     snprintf(out, cap, "%.*s", (int)n, base);
 }
 
@@ -1430,7 +1431,7 @@ static void api_remote(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
     for (size_t i = 0; i < lyn_arr_len(items); i++) {
         LynVal *it = lyn_arr_get(items, i);
         char path[PATH_MAX];
-        snprintf(path, sizeof(path), "%s/%s" LYN_EXT, components_dir(app), lyn_obj_get_str(it, "name", ""));
+        lyn_source_target(components_dir(app), lyn_obj_get_str(it, "name", ""), LYN_EXT, path, sizeof(path), NULL);
         lyn_obj_set_bool(it, "installed", safe_name(lyn_obj_get_str(it, "name", "")) && is_file(path));
     }
     lyn_obj_set_str(data, "componentsDir", lyn_paths_rel(app->paths, components_dir(app)));
@@ -1466,7 +1467,7 @@ static void api_remote_install(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp
     if (!check_repo_branch(app, repo, branch, resp)) { free(file); free(commit); return; }
     while (*file == '/') memmove(file, file + 1, strlen(file));
     if (!component_file(file)) {
-        snprintf(err, sizeof(err), "Only " LYN_EXT " or .lyn-ui.json component files can be installed: '%.300s'", file);
+        snprintf(err, sizeof(err), "Only " LYN_EXT ", " LYN_EXT_2 " or .lyn-ui.json component files can be installed: '%.300s'", file);
         free(file); free(commit); fail(app, resp, 422, err); return;
     }
     /* the commit the user looked at, not whatever the branch points at by now */
@@ -1839,7 +1840,8 @@ static void run_demo(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
     bool ok = safe_name(stem);
     snprintf(p, sizeof(p), "%s/ui/components", dir);
     ok = ok && lyn_mkdir_p(p);
-    snprintf(p, sizeof(p), "%s/ui/components/%s" LYN_EXT, dir, stem);
+    size_t el = lyn_ext_len(file);
+    snprintf(p, sizeof(p), "%s/ui/components/%s%s", dir, stem, el ? file + strlen(file) - el : LYN_EXT); /* its errors say the file's own name */
     ok = ok && lyn_write_file_atomic(p, comp_src, strlen(comp_src), 0644);
     snprintf(p, sizeof(p), "%s/ui/pages", dir);
     ok = ok && lyn_mkdir_p(p);

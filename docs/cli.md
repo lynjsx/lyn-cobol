@@ -4,7 +4,7 @@
 
 | | |
 |---|---|
-| `lyncb new <dir>` | a new app in the [standard layout](project-structure.md); the folder must be new or empty (a repository's `.git`, `.gitignore`, `README.md`, `LICENSE` may be there) |
+| `lyncb new <dir> [--ext=lcob]` | a new app in the [standard layout](project-structure.md); the folder must be new or empty (a repository's `.git`, `.gitignore`, `README.md`, `LICENSE` may be there). `--ext=lcob`: its source files end in `.lcob` instead of `.lyncb` |
 | `lyncb serve [dir] [--port N] [--host A]` | run it |
 | `lyncb check [dir]` | report mistakes |
 | `lyncb build [dir]` | the same; what was compiled is in `.lyn-cache/` |
@@ -13,7 +13,7 @@
 | `lyncb queue:stats [dir]` | how many jobs wait, run, are done or failed |
 | `lyncb schedule:list [dir]` | programs with `@Scheduled` |
 | `lyncb ui:list` | ready-made components |
-| `lyncb ui:add <Name> [dir]` | copy one into the app |
+| `lyncb ui:add <Name> [dir]` | copy one into the app, unless it is there already (as `.lyncb` or `.lcob`) |
 | `lyncb service:keygen` | keys for signed requests between services |
 | `lyncb admin:hash` | reads a password, prints `LYN_ADMIN_PASSWORD_HASH` for `.env` |
 | `lyncb migrate [dir] [--rollback] [--status]` | run the new files of `database/migrations`, undo the last run, or list them |
@@ -60,6 +60,7 @@ When one file fails, nothing of the run stays, and it ends with status 1. Two at
 | `lang` | the language of the pages: `"en"` |
 | `database` | a file, or `":memory:"`; `lyncb new` writes `database/app.sqlite` |
 | `port` | for `serve` without `--port`; else 8080 |
+| `extension` | what new source files end in: `"lyncb"` (the default) or `"lcob"`, see [File extensions](project-structure.md#file-extensions) |
 | `sources`, `pages`, `components`, `public`, `cache`, `migrations`, `navigation` | the folders, see [Project structure](project-structure.md) |
 | `auth.table`, `auth.id` | the accounts and their key column (`id`), see [Signing in](auth.md) |
 | `sessionCookie` | the name of the cookie |

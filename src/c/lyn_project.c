@@ -4,6 +4,7 @@
 #include "lyn_cobol_abi.h"
 #include "lyn_cobol_rt.h"
 #include "lyn_crypto.h"
+#include "lyn_lang.h"
 #include "lyn_runtime_files.h"
 
 #include <libcob.h>
@@ -20,6 +21,31 @@
 #include <time.h>
 #include <unistd.h>
 
+size_t lyn_ext_len(const char *path) {
+    static const char *const E[] = {LYN_EXT, LYN_EXT_2, NULL};
+    const char *base = path && strrchr(path, '/') ? strrchr(path, '/') + 1 : path ? path : "";
+    size_t n = strlen(base);
+    for (int i = 0; E[i]; i++) {
+        size_t e = strlen(E[i]);
+        if (n > e && strcmp(base + n - e, E[i]) == 0) return e;
+    }
+    return 0;
+}
+
+const char *lyn_ext_named(const char *name) { return !name ? NULL : !strcmp(name, &LYN_EXT[1]) ? LYN_EXT : !strcmp(name, &LYN_EXT_2[1]) ? LYN_EXT_2 : NULL; }
+
+bool lyn_source_target(const char *dir, const char *name, const char *ext, char *out, size_t cap, bool *fits) {
+    const char *const TRY[] = {LYN_EXT, LYN_EXT_2, ext};
+    struct stat st;
+    bool ok = true, there = false;
+    for (int i = 0; i < 3 && ok && !there; i++) {
+        ok = (size_t)snprintf(out, cap, "%s/%s%s", dir, name, TRY[i]) < cap;
+        there = ok && i < 2 && lstat(out, &st) == 0;
+    }
+    if (fits) *fits = ok;
+    return there;
+}
+
 void lyn_source_files(const char *dir, LynVal *out_paths) {
     DIR *dp = opendir(dir);
     if (!dp) return;
@@ -35,10 +61,7 @@ void lyn_source_files(const char *dir, LynVal *out_paths) {
             if (strcmp(de->d_name, "node_modules") == 0 || strcmp(de->d_name, ".lyn-cache") == 0) continue;
             lyn_source_files(full, out_paths);
         } else if (S_ISREG(st.st_mode)) {
-            size_t nl = strlen(de->d_name);
-            if (nl > 6 && strcmp(de->d_name + nl - 6, ".lyncb") == 0) {
-                lyn_arr_push(out_paths, lyn_str(full));
-            }
+            if (lyn_ext_len(de->d_name)) lyn_arr_push(out_paths, lyn_str(full));
         }
     }
     closedir(dp);
@@ -86,12 +109,13 @@ bool lyn_cookie_name_ok(const char *name) {
 }
 
 LynVal *lyn_config_problems(const LynVal *config) {
-    enum { TEXT, PATH, SOURCES, PAGES, NAV, PORT, COOKIE, OBJECT };
+    enum { TEXT, PATH, SOURCES, PAGES, NAV, PORT, COOKIE, OBJECT, EXT };
     static const struct { const char *key, *what; int kind; } K[] = {
         {"name", "the app's name, a string", TEXT},
         {"sources", "a list of folders", SOURCES},
         {"pages", "a folder path, or false for none", PAGES},
         {"components", "the path of a folder", PATH},
+        {"extension", "\"lyncb\" or \"lcob\"", EXT},
         {"public", "the path of a folder", PATH},
         {"cache", "the path of a folder", PATH},
         {"database", "the path of a SQLite file, or \":memory:\"", PATH},
@@ -118,6 +142,7 @@ LynVal *lyn_config_problems(const LynVal *config) {
         else if (K[i].kind == PORT) ok = v->type == LYN_INT && v->u.i >= 0 && v->u.i <= 65535;
         else if (K[i].kind == COOKIE) ok = text && lyn_cookie_name_ok(v->u.s.ptr);
         else if (K[i].kind == OBJECT) ok = v->type == LYN_OBJ;
+        else if (K[i].kind == EXT) ok = text && lyn_ext_named(v->u.s.ptr);
         if (ok) continue;
         LynVal *pr = lyn_obj();
         char msg[160];
@@ -198,6 +223,8 @@ void lyn_paths_resolve(const char *root, const LynVal *config, LynPaths *p, bool
     project_path(root, *(v = lyn_obj_get_str(config, "migrations", "")) ? v : "database/migrations", p->migrations, sizeof(p->migrations));
     v = lyn_obj_get_str(config, "database", "");
     if (*v && strcmp(v, ":memory:") != 0) project_path(root, v, p->database, sizeof(p->database));
+    const char *ext = lyn_ext_named(lyn_obj_get_str(config, "extension", ""));
+    snprintf(p->ext, sizeof(p->ext), "%s", ext ? ext : LYN_EXT);
     v = lyn_obj_get_str(config, "navigation", "mpa");
     if (strcmp(v, "ssr") == 0) v = "mpa";
     snprintf(p->navigation, sizeof(p->navigation), "%s", strcmp(v, "spa") == 0 ? "spa" : "mpa");
@@ -244,7 +271,7 @@ static void file_to_route(const char *pages_dir, const char *filepath, char *out
     char buf[512];
     snprintf(buf, sizeof(buf), "%s", rel);
     size_t bl = strlen(buf);
-    if (bl > 6 && strcmp(buf + bl - 6, ".lyncb") == 0) buf[bl - 6] = '\0';
+    buf[bl - lyn_ext_len(buf)] = '\0';
 
     LynBuf rb; lynbuf_init(&rb);
     char *p = buf;
@@ -393,13 +420,19 @@ static const char *first_arg(const LynVal *anns, const char *name, const char *f
     return lyn_as_str(lyn_arr_get(lyn_obj_get(lyn_obj_get(anns, name), "_args"), 0), fallback);
 }
 
+/* The file that a component comes from, as the project shows it */
+static const char *file_of(const LynApp *app, const char *component) {
+    const LynCompileResult *r = app->files[lyn_obj_get_int(lyn_obj_get(app->components, component), "file_index", 0)];
+    return lyn_paths_rel(app->paths, lyn_obj_get_str(lyn_arr_get(r->line_map, 0), "file", ""));
+}
+
 static void add_route(LynApp *app, LynVal *errors, const char *path, const LynVal *comp, const char *file) {
     const char *name = lyn_obj_get_str(comp, "name", "");
     for (size_t i = 0; i < lyn_arr_len(app->routes); i++) {
         LynVal *r = lyn_arr_get(app->routes, i);
         if (strcmp(lyn_obj_get_str(r, "path", ""), path) != 0) continue;
-        char msg[512];
-        snprintf(msg, sizeof(msg), "%s already has the address %s", lyn_obj_get_str(r, "component", ""), path);
+        char msg[PATH_MAX + 512];
+        snprintf(msg, sizeof(msg), "%s in %s already has the address %s", lyn_obj_get_str(r, "component", ""), file_of(app, lyn_obj_get_str(r, "component", "")), path);
         add_error(errors, "ROUTE", file, 1, msg);
         return;
     }
@@ -443,7 +476,7 @@ static void file_stem(const char *file, char *stem, size_t cap) {
     const char *base = strrchr(file, '/');
     base = base ? base + 1 : file;
     size_t bl = strlen(base);
-    snprintf(stem, cap, "%.*s", (int)(bl > 6 ? bl - 6 : bl), base); /* without .lyncb */
+    snprintf(stem, cap, "%.*s", (int)(bl - lyn_ext_len(base)), base);
 }
 
 /* The page of a file in src/pages: the program named like the file, else the last one without @Route.
@@ -462,6 +495,17 @@ static const LynVal *file_page(const LynVal *comps, const char *stem, bool *name
 static bool any_route(const LynVal *comps) {
     for (size_t j = 0; j < lyn_arr_len(comps); j++) if (lyn_obj_has(lyn_obj_get(lyn_arr_get(comps, j), "annotations"), "Route")) return true;
     return false;
+}
+
+/* The layout and the page for unknown addresses: Layout.lyncb and Layout.lcob side by side would be two */
+static void only_one(const LynApp *app, LynVal *errors, char **is, const char *name, const char *file) {
+    if (*is) {
+        char msg[PATH_MAX + 160];
+        snprintf(msg, sizeof(msg), "%s has the same name and place: keep one of the two files", file_of(app, *is));
+        add_error(errors, "NAME", file, 1, msg);
+    }
+    free(*is);
+    *is = lyn_strdup(name);
 }
 
 static void register_components(LynApp *app, const LynVal *ast, const char *file, size_t index, const char *pages_dir, LynVal *errors) {
@@ -490,8 +534,8 @@ static void register_components(LynApp *app, const LynVal *ast, const char *file
     const LynVal *page = file_page(comps, stem, &named);
     if (!in_pages || !page) return;
     const char *name = lyn_obj_get_str(page, "name", "");
-    if (lyn_strcasecmp(stem, "Layout") == 0 && strrchr(file, '/') == file + pl) { free(app->layout_comp); app->layout_comp = lyn_strdup(name); return; }
-    if (lyn_strcasecmp(stem, "NotFound") == 0 && strrchr(file, '/') == file + pl) { free(app->notfound_comp); app->notfound_comp = lyn_strdup(name); return; }
+    if (lyn_strcasecmp(stem, "Layout") == 0 && strrchr(file, '/') == file + pl) { only_one(app, errors, &app->layout_comp, name, file); return; }
+    if (lyn_strcasecmp(stem, "NotFound") == 0 && strrchr(file, '/') == file + pl) { only_one(app, errors, &app->notfound_comp, name, file); return; }
     if (!named && any_route(comps)) return; /* a file with @Route pages may keep other components beside them */
     char path[512];
     file_to_route(pages_dir, file, path, sizeof(path));
@@ -500,7 +544,26 @@ static void register_components(LynApp *app, const LynVal *ast, const char *file
 
 bool (*lyn_app_before_load)(const char *root_dir, char *why, size_t cap);
 
-/* Reads and compiles every .lyncb file of the app and registers what is in them */
+/* What was generated for a file that has another name now, or is gone */
+static void drop_generated(const char *dir, char *const *cob, LynCompileResult *const *files, size_t n) {
+    DIR *dp = opendir(dir);
+    for (struct dirent *de; dp && (de = readdir(dp)) != NULL;) {
+        const char *dot = strrchr(de->d_name, '.');
+        bool js = dot && strcmp(dot, ".js") == 0, mine = false;
+        char *end, full[PATH_MAX + 300];
+        long i = strtol(de->d_name, &end, 10);
+        if (!isdigit((unsigned char)de->d_name[0]) || *end != '_' || !dot || (!js && strcmp(dot, ".cob") != 0)) continue;
+        if (i >= 0 && (size_t)i < n) {
+            const char *base = strrchr(cob[i], '/') + 1;
+            size_t stem = strlen(base) - 4;
+            mine = (size_t)(dot - de->d_name) == stem && strncmp(base, de->d_name, stem) == 0 && (!js || *files[i]->js_src);
+        }
+        if (!mine && (size_t)snprintf(full, sizeof(full), "%s/%s", dir, de->d_name) < sizeof(full)) unlink(full);
+    }
+    if (dp) closedir(dp);
+}
+
+/* Reads and compiles every source file of the app and registers what is in them */
 static bool compile_app(LynApp *app, LynVal *errors) {
     const char *dir = app->root_dir;
     char gen_dir[PATH_MAX], lib[PATH_MAX];
@@ -522,7 +585,7 @@ static bool compile_app(LynApp *app, LynVal *errors) {
         }
     if (!n) {
         char msg[PATH_MAX + 64];
-        snprintf(msg, sizeof(msg), "There are no .lyncb files in %s. Is this the folder of an app? A new one: lyncb new my-app", lyn_paths_rel(app->paths, app->paths->sources[0]));
+        snprintf(msg, sizeof(msg), "There are no " LYN_EXTS " files in %s. Is this the folder of an app? A new one: lyncb new my-app", lyn_paths_rel(app->paths, app->paths->sources[0]));
         add_error(errors, "FILE", NULL, 0, msg);
         lyn_free(files);
         return false;
@@ -575,6 +638,7 @@ static bool compile_app(LynApp *app, LynVal *errors) {
                 lyn_arr_push(app->endpoints, rec);
             }
         }
+        drop_generated(gen_dir, cob, app->files, n);
         if (!ok) add_error(errors, "FILE", NULL, 0, "The folder .lyn-cache in the app can't be written");
         ok = ok && lyn_arr_len(errors) == before;
         char hash[65], version[65];
@@ -652,7 +716,7 @@ static int cmp_context(const void *a, const void *b) {
     return strcmp(lyn_obj_get_str(*(const LynVal *const *)a, "id", ""), lyn_obj_get_str(*(const LynVal *const *)b, "id", ""));
 }
 
-/* Every .lyncb file of the project, sorted (also those of more than one source folder, once) */
+/* Every source file of the project, sorted (also those of more than one source folder, once) */
 static LynVal *project_files(const char *root_dir) {
     LynPaths *pp = malloc(sizeof(LynPaths));
     lyn_paths_resolve(root_dir, NULL, pp, false);
@@ -1207,11 +1271,25 @@ static void app_name_of(const char *dir, char *out, size_t cap) {
     if (!w) snprintf(out, cap, "My App");
 }
 
+static char *with_ext(const LynRuntimeFile *f, const char *ext) {
+    LynBuf b;
+    lynbuf_init(&b);
+    lynbuf_puts(&b, "");
+    char *all = lyn_strndup((const char *)f->data, f->len);
+    const char *at = all;
+    for (const char *hit; (hit = strstr(at, LYN_EXT)); at = hit + strlen(LYN_EXT)) { lynbuf_append(&b, at, (size_t)(hit - at)); lynbuf_puts(&b, ext); }
+    lynbuf_puts(&b, at);
+    free(all);
+    return lynbuf_steal(&b);
+}
+
 /* The standard layout (docs/project-structure.md): lyn.json with every key, .env with a random APP_KEY,
  * .gitignore, ui/pages, ui/components, public/, database/migrations/, and the files of runtime/new/ */
-bool lyn_app_scaffold_new(const char *target_dir, char *err, size_t cap) {
+bool lyn_app_scaffold_new(const char *target_dir, const char *ext, char *err, size_t cap) {
     char p[PATH_MAX], name[256];
     if (!target_dir || !*target_dir) { snprintf(err, cap, "Where to? lyncb new <dir>"); return false; }
+    const char *dot_ext = lyn_ext_named(ext ? ext : &LYN_EXT[1]);
+    if (!dot_ext) { snprintf(err, cap, "Unknown extension '%.80s': Lyn's source files end in " LYN_EXTS, ext); return false; }
     app_name_of(target_dir, name, sizeof(name));
     LynVal *nm = lyn_str(name);
     char *name_json = lyn_json_stringify(nm);
@@ -1225,13 +1303,14 @@ bool lyn_app_scaffold_new(const char *target_dir, char *err, size_t cap) {
         "    \"sources\": [\"ui\"],\n"
         "    \"pages\": \"ui/pages\",\n"
         "    \"components\": \"ui/components\",\n"
+        "    \"extension\": \"%s\",\n"
         "    \"public\": \"public\",\n"
         "    \"cache\": \".lyn-cache\",\n"
         "    \"navigation\": \"mpa\",\n"
         "    \"database\": \"database/app.sqlite\",\n"
         "    \"migrations\": \"database/migrations\",\n"
         "    \"port\": 8080\n"
-        "}\n", name_json);
+        "}\n", name_json, dot_ext + 1);
     free(name_json);
     char *key = lyn_random_hex(32);
     char *env_name = lyn_strdup(name);
@@ -1269,10 +1348,13 @@ bool lyn_app_scaffold_new(const char *target_dir, char *err, size_t cap) {
             if (strncmp(f->name, "new/", 4) != 0) continue;
             bool gitignore = strcmp(f->name, "new/gitignore") == 0;
             const char *fname = gitignore ? ".gitignore" : f->name + 4;
-            if (snprintf(p, sizeof(p), "%s/%s", target_dir, fname) >= (int)sizeof(p)) { snprintf(err, cap, "The path is too long"); ok = false; break; }
+            size_t el = lyn_ext_len(fname);
+            if (snprintf(p, sizeof(p), "%s/%.*s%s", target_dir, (int)(strlen(fname) - el), fname, el ? dot_ext : "") >= (int)sizeof(p)) { snprintf(err, cap, "The path is too long"); ok = false; break; }
             if (gitignore && access(p, F_OK) == 0) continue; /* the repository's own stays */
             if (!writing && access(p, F_OK) == 0) { snprintf(err, cap, "%s is already there", p); ok = false; break; }
-            if (writing && !lyn_write_file_atomic(p, f->data, f->len, 0644)) { snprintf(err, cap, "%s can't be written", p); ok = false; }
+            char *text = with_ext(f, dot_ext); /* (the first page says its own name) */
+            if (writing && !lyn_write_file_atomic(p, text, strlen(text), 0644)) { snprintf(err, cap, "%s can't be written", p); ok = false; }
+            free(text);
         }
     }
     lynbuf_free(&cfg);

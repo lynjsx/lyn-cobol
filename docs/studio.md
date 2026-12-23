@@ -68,7 +68,7 @@ DROP TABLE suppliers;
   default); else the page makes one: the next number, or 32 random hexadecimal digits. For a table that isn't there
   yet, give its fields (`name:string, price:float`): a migration that makes it is written to lyn.json's `migrations`,
   for **Run**. The name is made plural as in English (`Category`: `categories`, `Box`: `boxes`).
-- **Export** turns a `.lyncb` file of the project into a `lyn-ui/v1` bundle, JSON that **Install** takes in another
+- **Export** turns a source file (`.lyncb` or `.lcob`) of the project into a `lyn-ui/v1` bundle, JSON that **Install** takes in another
   app.
 
 ## Activity
@@ -127,7 +127,7 @@ of your app: it may do what your app may.
 
 ## Components: the component graph
 
-Studio reads the `.lyncb` files as they are now, with the same compiler as `lyncb check` (cobc doesn't run), so the
+Studio reads the source files as they are now, with the same compiler as `lyncb check` (cobc doesn't run), so the
 graph is there also while the app has mistakes.
 
 - Every program with markup is a box: pages (with their address), the layout (`ui/pages/Layout.lyncb`) and

@@ -33,6 +33,7 @@ typedef struct {
     char   cache[4096];
     char   migrations[4096];
     char   database[4096];     /* "" for an in-memory database */
+    char   ext[16];            /* of the source files that generators write: ".lyncb" or ".lcob" */
     char   storage[4096];      /* uploaded files (lyn_disk) */
     char   file_cache[4096];   /* CACHE_DRIVER=file */
     char   mail_log[4096];     /* MAIL_DRIVER=log */

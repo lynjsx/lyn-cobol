@@ -1174,7 +1174,7 @@ static void api_schema(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
     char tb[600];
     lyn_obj_set_str(o, "title", title_of(app, tb, sizeof(tb)));
     lyn_obj_set_str(o, "prefix", PREFIX);
-    lyn_obj_set(o, "framework", lyn_port_framework());
+    lyn_obj_set(o, "framework", lyn_port_framework(app));
     lyn_obj_set(o, "features", lyn_port_admin_features());
     lyn_obj_set(o, "text", lyn_port_admin_text());
     lyn_obj_set_str(o, "rpcPath", "/_lyn/rpc");

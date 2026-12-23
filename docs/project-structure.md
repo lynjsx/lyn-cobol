@@ -28,8 +28,21 @@ While it runs, the app adds `storage/` (the files programs write with `LYN-STORA
 was compiled, the `file` cache in `.lyn-cache/data`, and `.lyn-cache/mail.log` with `MAIL_DRIVER=log`). Both are
 gitignored.
 
-Other folders under `ui/` are yours: `ui/api/` for endpoints, `ui/billing/` for a team's feature. Every `.lyncb`
+Other folders under `ui/` are yours: `ui/api/` for endpoints, `ui/billing/` for a team's feature. Every source
 file under a source folder belongs to the project.
+
+## File extensions
+
+A source file ends in `.lyncb` or in `.lcob`: `Card.lyncb` and `Card.lcob` are the same kind of file. Use the one you
+like, or both in one project; components, pages, layouts and hot reloading work across them. To switch, rename the
+files: nothing in them changes, and addresses stay the same (`ui/pages/About.lcob` is still `/about`).
+
+`"extension"` in lyn.json says which one the generators write (`lyncb ui:add`, Studio's UI kit and its CRUD
+generator). `lyncb new my-app --ext=lcob` starts an app with it. A program can't be in two files, so having both
+`Card.lyncb` and `Card.lcob` declare `Card` is an error that names both files; the generators replace or refuse the
+file that is there, whichever extension it has.
+
+Every Lyn port has two extensions: its own `.lyn…` one, and `l` with the language's (`.lpy`, `.lrs`, `.lgo`).
 
 ## lyn.json
 
@@ -39,6 +52,7 @@ file under a source folder belongs to the project.
     "sources": ["ui"],
     "pages": "ui/pages",
     "components": "ui/components",
+    "extension": "lyncb",
     "public": "public",
     "cache": ".lyn-cache",
     "navigation": "mpa",
@@ -57,6 +71,7 @@ change. Paths are relative to the folder lyn.json is in (absolute paths work too
 | `sources` | The source folders. A list: a COBOL file names its namespace with `*> @Namespace`, not by its folder. `{"ui": "App.Ui"}` is read too; only its folders count | `["ui"]` |
 | `pages` | The pages folder; `false` for none (`@Endpoint` programs still work) | `pages` (or `Pages`) in the first source folder |
 | `components` | The components folder: where `lyncb ui:add` and Studio's UI kit put components | `components` (or `Components`) in the first source folder |
+| `extension` | What the generators name source files: `"lyncb"` or `"lcob"`. Files of both are always read | `"lyncb"` |
 | `public` | Static files, served as they are (never dotfiles) | `public` |
 | `cache` | Compiled files and the cache's data | `.lyn-cache` |
 | `navigation` | `"spa"`: links load the next page in the background and keep shared layouts alive; `"mpa"`: every link loads a whole page | `"mpa"` |
@@ -112,6 +127,7 @@ Projects made before this layout keep working unchanged:
 There are no presets: `lyn.json` with every key above, `.env` with `APP_ENV=development`, a random `APP_KEY` and the
 app's name, `.gitignore`, `ui/pages/Index.lyncb` and `ui/pages/Layout.lyncb`, `ui/components/Tickets.lyncb` (buttons
 that count in the browser and a server function), `public/style.css`, and `database/migrations/` (with a `.gitkeep`).
+With `--ext=lcob` the three source files end in `.lcob`, and `"extension"` says so.
 
 The app's name comes from its folder: `lyncb new my-shop` names it "My Shop" in `lyn.json` and `.env`. The folder
 must be new or empty; only what a repository starts with may be there (`.git`, `.gitignore`, `README.md`, `LICENSE`),

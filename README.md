@@ -59,6 +59,8 @@ make                              # bin/lyncb
 ./bin/lyncb serve my-app          # http://127.0.0.1:8080
 ```
 
+Source files end in `.lyncb` or `.lcob`; [both mean the same](docs/project-structure.md#file-extensions).
+
 `lyncb check my-app` reports mistakes with file and line. `make test` runs all tests; it needs Node 22 or later, the
 `sqlite3` command, `npm ci --ignore-scripts` in `tests/pages` once, and Chrome for the browser tests.
 

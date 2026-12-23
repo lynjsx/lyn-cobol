@@ -1,4 +1,4 @@
-# Lyn COBOL (.lyncb)
+# Lyn COBOL (.lyncb, .lcob)
 
 > Free-format GnuCOBOL 3.2 with JSX in RETURN ( ... )., compiled to machine code on the server and, for state and
 > events, to JavaScript in the browser.
@@ -53,10 +53,12 @@ Check every change with `lyncb check <dir>`: it reports unknown fields, calls, c
 ## Files
 
 ui/pages/Index.lyncb is /, ui/pages/About.lyncb is /about, Layout.lyncb goes around pages ({children}),
-NotFound.lyncb is the 404 page. Components go in ui/components; other .lyncb files in ui/ hold programs. Compile
-errors follow from anything outside this list; there is no other configuration than lyn.json and .env.
+NotFound.lyncb is the 404 page. Components go in ui/components; other source files in ui/ hold programs. A file may end
+in .lcob instead of .lyncb; both mean the same. Compile errors follow from anything outside this list; there is no
+other configuration than lyn.json and .env.
 
-lyn.json: name, sources (["ui"]), pages, components, public, cache (.lyn-cache), navigation, database
+lyn.json: name, sources (["ui"]), pages, components, extension (lyncb or lcob, for new files), public,
+cache (.lyn-cache), navigation, database
 (database/app.sqlite), migrations (database/migrations, .sql files), port, auth.table, admin. Static files are in
 public/, files programs write in storage/. Old projects with src/ and data/ still work, with a one-line notice.
 

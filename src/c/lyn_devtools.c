@@ -21,7 +21,7 @@
  * What differs in this port: docs/studio-api.md, "overview" and "schema"
  * ========================================================================= */
 
-LynVal *lyn_port_framework(void) {
+LynVal *lyn_port_framework(const LynApp *app) {
     char ver[80], num[24] = "";
     lyn_cob_version(ver, sizeof(ver)); /* "lyn-cobol 0.2.0 (GnuCOBOL 3.2 ...)" */
     sscanf(ver, "lyn-cobol %23s", num);
@@ -32,7 +32,7 @@ LynVal *lyn_port_framework(void) {
     lyn_obj_set_str(f, "id", "lyn-cobol");
     lyn_obj_set_str(f, "lang", "cobol");
     lyn_obj_set_str(f, "version", *num ? num : "0.0.0");
-    lyn_obj_set_str(f, "fileExt", ".lyncb");
+    lyn_obj_set_str(f, "fileExt", app && app->paths && app->paths->ext[0] ? app->paths->ext : LYN_EXT);
     lyn_obj_set_str(f, "runtime", "GnuCOBOL");
     lyn_obj_set_str(f, "runtimeVersion", rt);
     lyn_obj_set_str(f, "componentsRepo", LYN_COMPONENTS_REPO);

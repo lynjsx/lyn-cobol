@@ -234,7 +234,7 @@ LynVal *lyn_lsp_handle_message(const LynVal *msg, LynVal **notification_out) {
         LynVal *res = lyn_obj();
         LynVal *cnt = lyn_obj();
         lyn_obj_set_str(cnt, "kind", "markdown");
-        lyn_obj_set_str(cnt, "value", "**Lyn COBOL (`.lyncb`)** — Real GnuCOBOL 3.2 + Fine-Grained Reactive Full-Stack Framework");
+        lyn_obj_set_str(cnt, "value", "**Lyn COBOL (`.lyncb`, `.lcob`)** — Real GnuCOBOL 3.2 + Fine-Grained Reactive Full-Stack Framework");
         lyn_obj_set(res, "contents", cnt);
         lyn_obj_set(resp, "result", res);
         return resp;
