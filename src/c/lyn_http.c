@@ -511,7 +511,8 @@ static void handle_live(LynReqCtx *rc, LynHttpResponse *resp) {
         const char *last = lyn_http_header(hdrs, "Last-Event-ID");
         resp->stream = LYN_STREAM_LIVE;
         resp->stream_channels = lyn_strdup(channels);
-        resp->stream_since = last ? strtoll(last, NULL, 10) : since;
+        int64_t seen = last ? strtoll(last, NULL, 10) : 0;
+        resp->stream_since = seen > since ? seen : since; /* the browser's own address keeps the number that it began with */
         return;
     }
     int64_t latest = 0;

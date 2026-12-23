@@ -1,4 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
+#include "lyn_activity.h"
 #include "lyn_project.h"
 #include "lyn_cobol_abi.h"
 #include "lyn_crypto.h"
@@ -121,7 +122,7 @@ static int migrate(int nargs, char **argv) {
         lyn_free(ls);
     } else {
         LynVal *done = lyn_migrate_dir(app->db, folder, back);
-        if (!done) { fprintf(stderr, "Nothing was changed: %s\n", app->db->last_err); rc = 1; }
+        if (!done) { char *why = lyn_mask_message(&app->env, app->db->last_err); fprintf(stderr, "Nothing was changed: %s\n", why); free(why); rc = 1; }
         else if (!lyn_arr_len(done)) printf(back ? "Nothing to roll back\n" : "Nothing to migrate\n");
         else for (size_t i = 0; i < lyn_arr_len(done); i++) printf("%s %s\n", back ? "Rolled back" : "Migrated", lyn_as_str(lyn_arr_get(done, i), ""));
         lyn_free(done);

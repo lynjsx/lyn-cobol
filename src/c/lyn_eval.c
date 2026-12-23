@@ -469,7 +469,7 @@ static char *render(LynReqCtx *rc, const char *name, const LynVal *props, const 
     lyn_cobrt_invoke(sym);
     lyn_cobrt_leave(prev);
     rc->depth--;
-    if (in.has_error) { rc->threw = true; fprintf(stderr, "[lyn] %s%s: %s\n", rc->threw_at, name, in.error_msg); }
+    if (in.has_error) { rc->threw = true; lyn_log(&rc->app->env, rc->threw_at, "%s: %s", name, in.error_msg); }
     char *html = in.rendered_html ? in.rendered_html : lyn_strdup("");
     lyn_free(in.bindings);
     lyn_free(in.branches);

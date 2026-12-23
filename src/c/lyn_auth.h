@@ -18,6 +18,9 @@ typedef struct {
     bool    unreadable; /* .env is there, but nobody knows what it says: production too, so no app starts */
 } LynEnv;
 
+/* A line in the terminal or the server's log: where ("ui/Card.lyncb:12: ", or ""), then what is said, without the app's secrets.
+ * What a program, the database or another server says may have any of them in it. env: NULL when it isn't known */
+void lyn_log(const LynEnv *env, const char *where, const char *format, ...) __attribute__((format(printf, 3, 4)));
 void        lyn_env_init(LynEnv *e, const char *project_dir);
 /* The same with the key of development kept in cache_dir ("cache" in lyn.json), not in .lyn-cache */
 void        lyn_env_init_in(LynEnv *e, const char *project_dir, const char *cache_dir);

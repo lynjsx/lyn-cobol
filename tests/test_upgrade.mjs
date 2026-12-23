@@ -88,7 +88,7 @@ for (const [name, env] of [['upgrade', {}], ['upgrade-live', { APP_ENV: 'product
     const from = 40;
     await rpc(s, 'note', [], sam.cookie);
     const live = await ask(s, `/_lyn/live?channels=table:notes&since=${from}`);
-    check(live.json?.cursor > from && live.json.events.some(e => e.channel === 'table:notes'), `${name}: a page that was open before hears of changes`, live.text.slice(0, 300));
+    check(live.json?.cursor > from && live.json.events.some(e => e.channel === 'table:notes' && e.payload), `${name}: a page that was open before hears of changes`, live.text.slice(0, 300));
     const signed = await ask(s, '/_lyn/admin/api/rbac', { headers: { ...X, Cookie: sam.cookie } });
     same([signed.status, (await ask(s, '/_lyn/admin/api/rbac', { headers: X })).status], [401, 401], `${name}: the console asks who it is`);
   } finally { await s.stop(); }

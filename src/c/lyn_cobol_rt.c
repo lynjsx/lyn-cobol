@@ -74,7 +74,8 @@ static bool told(const char *why) {
     size_t n = (size_t)snprintf(its_own, sizeof(its_own), "%s:%u: ", gen, gen_line);
     if (strncmp(why, its_own, n) == 0) why += n;
     snprintf(tls_what, sizeof(tls_what), "%s:%lld: %s", file, (long long)line, why);
-    fprintf(stderr, "[lyn] %s\n", tls_what);
+    snprintf(its_own, sizeof(its_own), "%s:%lld: ", file, (long long)line);
+    lyn_log(tls_cob_ctx && tls_cob_ctx->rc && tls_cob_ctx->rc->app ? &tls_cob_ctx->rc->app->env : NULL, its_own, "%s", why);
     return true;
 }
 
@@ -471,7 +472,7 @@ int LYN__DB__EXEC__SCRIPT(const char *sql, int32_t slen) {
 static LynVal *sql_values(const char *json, const char *sql, bool *whole) {
     LynVal *v = *json == '[' || *json == '{' ? lyn_json_parse(json, NULL, 0) : NULL;
     *whole = v || (*json != '[' && *json != '{');
-    if (!*whole) fprintf(stderr, "[lyn] %sThe values of \"%.80s\" aren't whole JSON, so it didn't run. Is their field too short?\n", lyn_cobrt_place(), sql);
+    if (!*whole) lyn_log(NULL, lyn_cobrt_place(), "The values of \"%.80s\" aren't whole JSON, so it didn't run. Is their field too short?", lyn_db_names_a_secret(sql) ? "a statement about a secret" : sql);
     return v;
 }
 

@@ -200,6 +200,15 @@ try {
     await ask(s, '/_lyn/rpc', { method: 'POST', body, headers: { 'Content-Type': type, 'X-Lyn-Rpc': '1' } });
   const seen = await get('profiler');
   same([seen.json.entries.length > 1, seen.text.includes(SECRET), seen.json.entries.some(e => e.uri.includes('q=tea'))], [true, false, true], 'in addresses, headers, arguments and bodies, whole or not');
+  // an address in an address, encoded or not: in the address, a form, JSON, and where somebody comes from
+  await post('profiler/clear');
+  for (const to of [`/reset?token=${SECRET}`, encodeURIComponent(`/reset?token=${SECRET}`), encodeURIComponent(encodeURIComponent(`/reset?a=1&token=${SECRET}`))]) {
+    await ask(s, `/?next=${to}&q=tea`, { headers: { Referer: `http://localhost/login?next=${to}` } });
+    await ask(s, '/_lyn/rpc', { method: 'POST', body: `back=${to}&q=tea`, headers: { 'Content-Type': 'application/x-www-form-urlencoded' } });
+    await ask(s, '/_lyn/rpc', { method: 'POST', body: JSON.stringify({ back: decodeURIComponent(to), note: `it was ${SECRET}` }), headers: { 'Content-Type': 'application/json' } });
+  }
+  const nested = await get('profiler'), first = nested.json.entries.filter(e => e.uri.includes('next='));
+  same([nested.json.entries.length, nested.text.includes(SECRET), first.map(e => /^\/\?next=[^&]*•+&q=tea$/.test(e.uri)), first.every(e => /•/.test(e.params.query.next))], [9, false, [true, true, true], true], 'nor in an address that stands in another one');
   await post('profiler/clear');
   for (const u of ['/reset/link-link-1', '/reset/li%6Ek%2Dlink-2?x=1']) same((await ask(s, u)).status, 200, `${u} is a page`);
   await ask(s, '/?back=1', { headers: { Referer: 'http://localhost/reset/link-link-5?x=2' } });

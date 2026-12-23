@@ -54,7 +54,7 @@ static bool one_job(LynApp *app) {
     memcpy(at, rc.threw_at, sizeof(at));
     end(&rc, req, what);
     bool mine = result ? lyn_queue_complete(&app->queue, id, lease, result) : lyn_queue_fail(&app->queue, id, lease, err, status < 500);
-    if (!result) fprintf(stderr, "[lyn] %s%s: %s\n", at, what, err);
+    if (!result) lyn_log(&app->env, at, "%s: %s", what, err);
     if (!mine) fprintf(stderr, "[lyn] %s took longer than its lease and another worker has it now: this result is dropped\n", what);
     lyn_free(result);
     lyn_free(job);
@@ -106,7 +106,7 @@ bool lyn_run_task(LynApp *app, size_t index, const char *name, double *ms, char 
     *ms = ms_of(&run);
     if (!r && !*err) snprintf(err, cap, "The task failed");
     lyn_activity_run_end(app, mark, *ms, r ? NULL : err);
-    if (!r) fprintf(stderr, "[lyn] %s@Scheduled %s: %s\n", at, name, err);
+    if (!r) lyn_log(&app->env, at, "@Scheduled %s: %s", name, err);
     lyn_free(r);
     return r != NULL;
 }

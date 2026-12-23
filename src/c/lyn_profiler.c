@@ -81,7 +81,7 @@ void lyn_secrets_collect(LynVal *secrets, const LynVal *v, const char *key, int 
         for (size_t i = 0; i < v->u.a.len; i++) lyn_secrets_collect(secrets, v->u.a.items[i], key, depth + 1);
     } else if (key && lyn_sensitive_key(key)) {
         lyn_secrets_remember(secrets, v);
-    }
+    } else if (v->type == LYN_STR) free(lyn_mask_url(v->u.s.ptr, secrets)); /* next=/reset?token=x */
 }
 
 static bool is_secret(const LynVal *secrets, const LynVal *v) {
@@ -266,7 +266,12 @@ static char *mask_key_values(const char *s, size_t n) {
         else if ((strchr("?&;", s[i]) || isspace((unsigned char)s[i])) && kv_at(s, i + 1, &vs, &ve)) { found = true; k = i + 1; }
         if (found) {
             if (key_hides(s + k, vs - 1 - k)) { lynbuf_append(&b, s + i, vs - i); lynbuf_puts(&b, MASK); }
-            else lynbuf_append(&b, s + i, ve - i);
+            else {
+                char *value = lyn_strndup(s + vs, ve - vs), *clean = lyn_mask_url(value, NULL);
+                lynbuf_append(&b, s + i, vs - i);
+                lynbuf_puts(&b, clean);
+                free(value); free(clean);
+            }
             i = ve;
             continue;
         }
@@ -445,7 +450,13 @@ LynVal *lyn_sanitize(const LynVal *v, int depth) {
         }
         return a;
     }
-    if (v->type == LYN_STR) return cut_string(v->u.s.ptr, v->u.s.len, MAX_STRING, "…");
+    if (v->type == LYN_STR) {
+        if (!strpbrk(v->u.s.ptr, "?&;%")) return cut_string(v->u.s.ptr, v->u.s.len, MAX_STRING, "…");
+        char *clean = lyn_mask_url(v->u.s.ptr, NULL);
+        LynVal *cut = strcmp(clean, v->u.s.ptr) == 0 ? cut_string(v->u.s.ptr, v->u.s.len, MAX_STRING, "…") : cut_string(clean, strlen(clean), MAX_STRING, "…");
+        free(clean);
+        return cut;
+    }
     return lyn_clone(v);
 }
 

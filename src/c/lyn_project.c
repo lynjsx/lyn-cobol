@@ -997,7 +997,7 @@ static void run_inits(LynApp *app) {
             lyn_cobrt_enter(&ectx);
             lyn_cobrt_invoke(sym);
             lyn_cobrt_leave(prev);
-            if (ectx.has_error) fprintf(stderr, "[lyn] %s@Init %s: %s\n", rc.threw_at, lyn_as_str(lyn_arr_get(inits, i), ""), ectx.error_msg);
+            if (ectx.has_error) lyn_log(&app->env, rc.threw_at, "@Init %s: %s", lyn_as_str(lyn_arr_get(inits, i), ""), ectx.error_msg);
             lyn_free(ectx.bindings);
             lyn_free(ectx.rpc_result);
             free(ectx.rendered_html);

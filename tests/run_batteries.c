@@ -676,6 +676,16 @@ static void test_shared(void) {
             {"{\"id\":7,\"to\":\"ann@x.example\",\"cc\":[\"bob@x.example\"]}", "{\"id\":7,\"to\":\"ann@x.example\",\"cc\":[\"bob@x.example\"]}"},
             {"{\"id\":7,\"to\":\"app:pw@host\"}", "{\"id\":7,\"to\":\"" M "@host\"}"},
             {"to: ann@x.example, npm:@scope/x, @1:2, 12:30 @ home, a:b", "to: ann@x.example, npm:@scope/x, @1:2, 12:30 @ home, a:b"},
+            /* a quote that opens in front of the colon, and one that closes */
+            {"dsn=\":secretpw@host\" x", "dsn=\"" M "@host\" x"}, {"['app:pw@host']", "['" M "@host']"}, {"{'id':7,'to':'ann@x.example'}", "{'id':7,'to':'ann@x.example'}"},
+            {"{\\\"id\\\":7,\\\"to\\\":\\\"ann@x.example\\\"}", "{\\\"id\\\":7,\\\"to\\\":\\\"ann@x.example\\\"}"},
+            /* an address in an address */
+            {"GET /login?next=/reset?token=abc123&x=1 failed", "GET /login?next=/reset?token=" M "&x=1 failed"},
+            {"GET /login?next=%2Freset%3Ftoken%3Dabc123&x=1 failed", "GET /login?next=" M "&x=1 failed"},
+            {"/login?a=b&next=%252Freset%253Fa%253D1%2526token%253Dabc123", "/login?a=b&next=" M},
+            {"%2Flogin%3Fnext%3D%252Freset%253Ftoken%253Dabc123", M}, {"/x?next=%2Fa%00%3Ftoken%3Dabc123", "/x?next=" M},
+            {"/x?q=%25252525252525&r=100%", "/x?q=" M "&r=100%"}, {"/shop?q=tea%20pot&next=%2Fnotes%3Fpage%3D2", "/shop?q=tea%20pot&next=%2Fnotes%3Fpage%3D2"},
+            {"/x?%74oken=abc123 \"/x?token=abc123\"", "/x?%74oken=" M " \"/x?token=" M "\""},
             {"\xC3( \xFF caf\xC3\xA9", "\xEF\xBF\xBD( \xEF\xBF\xBD caf\xC3\xA9"},
         };
         for (size_t i = 0; i < sizeof(T) / sizeof(*T); i++) CHECK(masks(&env, T[i][0], T[i][1]), "What is masked");
@@ -684,7 +694,7 @@ static void test_shared(void) {
         CHECK(masks(&env, "/srv/shop/a.lyncb, /srv/elsewhere, /run/agent.sock", "/srv/shop/a.lyncb, /srv/elsewhere, /run/agent.sock"), "The folders of the shell");
         CHECK(masks(NULL, "a+b/c d", "a+b/c d") && masks(&env, NULL, ""), "Without an app, and without a text");
         /* Long words take no time */
-        static const char *const ODD[][2] = {{"a:", ""}, {"a-", "@"}, {"\":\"", "@"}, {"@", ""}, {"://", "@"}};
+        static const char *const ODD[][2] = {{"a:", ""}, {"a-", "@"}, {"\":\"", "@"}, {"@", ""}, {"://", "@"}, {"?a=", "?token=x"}, {"?token=", "x"}, {"?a=%3F", "%26token=x"}, {"%3Fa%3D", "%3Ftoken%3Dx"}};
         clock_t t0 = clock();
         for (size_t i = 0; i < sizeof(ODD) / sizeof(*ODD); i++) {
             LynBuf w;
@@ -865,6 +875,12 @@ static void *emit_many(void *arg) {
     return NULL;
 }
 
+/* An event without a payload: "read the value again" */
+static bool is_reread(const LynVal *events, size_t i, const char *channel) {
+    const LynVal *e = lyn_arr_get(events, i), *p = lyn_obj_get(e, "payload");
+    return p && p->type == LYN_NULL && strcmp(lyn_obj_get_str(e, "channel", ""), channel) == 0;
+}
+
 /* An open page keeps the last number it saw while the server starts again: the numbers of the new hub are higher */
 static void test_live(void) {
     printf("[6] Live events\n");
@@ -883,17 +899,53 @@ static void test_live(void) {
     nanosleep(&(struct timespec){ .tv_nsec = 20000000 }, NULL);
     lyn_live_init(&hub);
     LynVal *before = lyn_live_since(&hub, "orders", seen, &latest);
-    CHECK(lyn_arr_len(before) == 0, "a new hub has nothing to tell yet");
+    CHECK(is_reread(before, 0, "orders") && lyn_arr_len(before) == 1, "a page that was open before the start is told to read again: nobody knows what it missed");
+    lyn_free(before);
+    before = lyn_live_since(&hub, "orders", latest, &latest);
+    CHECK(lyn_arr_len(before) == 0, "and once is enough");
     lyn_free(before);
     LynVal *payload = lyn_str("ready");
     lyn_live_emit(&hub, "orders", payload);
     LynVal *after = lyn_live_since(&hub, "orders", seen, &latest);
-    CHECK(lyn_arr_len(after) == 1 && strcmp(lyn_obj_get_str(lyn_arr_get(after, 0), "payload", ""), "ready") == 0, "its first event reaches a page that was open before");
+    CHECK(lyn_arr_len(after) == 2 && strcmp(lyn_obj_get_str(lyn_arr_get(after, 1), "payload", ""), "ready") == 0, "its first event reaches a page that was open before");
     CHECK(latest > seen, "and moves that page's number on");
     lyn_free(after); lyn_free(payload);
 
     hub.cursor = INT64_C(9000000000000000);
     CHECK(lyn_live_emit(&hub, "orders", NULL) == INT64_C(9000000000000001), "a clock that was set back gives no number twice");
+    lyn_live_free(&hub);
+
+    /* More than are kept between two questions */
+    lyn_live_init(&hub);
+    LynVal *points = lyn_int(7);
+    int64_t start = lyn_live_last(&hub), score = lyn_live_emit(&hub, "score", points);
+    lyn_free(points);
+    for (int i = 0; i < 999; i++) lyn_live_emit(&hub, "orders", NULL);
+    after = lyn_live_since(&hub, "score,,orders", start, &latest);
+    CHECK(lyn_arr_len(after) == 1000 && lyn_obj_get_int(lyn_arr_get(after, 0), "cursor", 0) == score, "1,000 events are kept, each of them");
+    lyn_free(after);
+    int64_t middle = lyn_live_last(&hub);
+    for (int i = 0; i < 100; i++) lyn_live_emit(&hub, "orders", NULL);
+    after = lyn_live_since(&hub, "score,,orders", start, &latest);
+    CHECK(is_reread(after, 0, "score") && is_reread(after, 2, "orders") && !is_reread(after, 3, "orders") && lyn_arr_len(after) < 1000, "then a page that slept is told so, on each of its channels");
+    CHECK(strcmp(lyn_obj_get_str(lyn_arr_get(after, 1), "channel", ""), "score") == 0 && lyn_obj_get_int(lyn_arr_get(after, 1), "payload", 0) == 7 &&
+          lyn_obj_get_int(lyn_arr_get(after, 1), "cursor", 0) == lyn_obj_get_int(lyn_arr_get(after, 0), "cursor", 0), "and gets the last value of a channel that is quiet since");
+    lyn_free(after);
+    after = lyn_live_since(&hub, "orders", middle, &latest);
+    CHECK(lyn_arr_len(after) == 100 && !is_reread(after, 0, "orders"), "one that has seen the last of the lost ones isn't");
+    lyn_free(after);
+    after = lyn_live_since(&hub, "orders", latest + 5000, &latest);
+    CHECK(lyn_arr_len(after) == 1 && is_reread(after, 0, "orders") && lyn_obj_get_int(lyn_arr_get(after, 0), "cursor", 0) == latest, "a number that isn't there yet: the clock was set back, read again");
+    lyn_free(after);
+    for (int i = 0; i < 1200; i++) { char name[24]; snprintf(name, sizeof(name), "job:%d", i); lyn_live_emit(&hub, name, NULL); }
+    lyn_live_prune(&hub, 0);
+    CHECK(hub.gone->u.o.len == 1000 && lyn_obj_has(hub.gone, "job:1199") && !lyn_obj_has(hub.gone, "score"), "of 1,000 channels at most: the list doesn't grow for ever");
+    middle = lyn_live_last(&hub);
+    for (int i = 0; i < 9; i++) lyn_live_emit(&hub, "orders", NULL);
+    lyn_live_prune(&hub, 3);
+    after = lyn_live_since(&hub, "orders", middle, &latest);
+    CHECK(lyn_arr_len(after) == 5 && is_reread(after, 0, "orders"), "also when somebody else shortens the list");
+    lyn_free(after);
     lyn_live_free(&hub);
 
     /* From eight requests at once: the hub's list goes up, and each request finds its own events in it, in its order */

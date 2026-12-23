@@ -8,6 +8,7 @@
 #include "lyn_devtools.h"
 #include "lyn_lang.h"
 
+#include <stdarg.h>
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
@@ -98,6 +99,99 @@ static size_t password_at(const char *p, size_t *before) {
     return 0;
 }
 
+/* Do the first n characters of a word end with a quote that closes, as in {"id":7? One at the start, or after a sign as in
+ * dsn=":secret@host", opens. */
+static bool quote_ends(const char *w, size_t n) {
+    if (!n || (w[n - 1] != '"' && w[n - 1] != '\'')) return false;
+    while (n && strchr("\"'\\", w[n - 1])) n--; /* (also \", in JSON that is a text of other JSON) */
+    return n && !strchr("(<[{=,;:`", w[n - 1]);
+}
+
+/* %3F is ?, and a NUL is a blank: it would hide what follows it */
+static char *plain_of(const char *s) {
+    char *out = lyn_strdup(s), *w = out;
+    for (const char *p = s; *p; p++) {
+        char hex[3] = {0};
+        if (*p == '%' && isxdigit((unsigned char)p[1]) && isxdigit((unsigned char)p[2])) {
+            memcpy(hex, p + 1, 2);
+            *w = (char)strtol(hex, NULL, 16);
+            if (!*w) *w = ' ';
+            w++;
+            p += 2;
+        } else *w++ = *p;
+    }
+    *w = '\0';
+    return out;
+}
+
+static bool secret_name(const char *s, size_t len) {
+    char *raw = lyn_strndup(s, len), *name = plain_of(raw);
+    bool yes = lyn_sensitive_key(name) || lyn_db_is_secret_column(name);
+    free(raw);
+    free(name);
+    return yes;
+}
+
+#define VALUE_ENDS "&;# \t\r\n\"'<>"
+
+/* At p, behind one of ?&; : the length of a name with a value behind it; 0: it isn't name=value, or is hidden already. The value
+ * isn't measured here: in ?a=?a=?a=... each one is the rest of the text */
+static size_t name_of(const char *p) {
+    size_t n = strcspn(p, "=&;?# \t\r\n");
+    return n && p[n] == '=' && p[n + 1] && !strchr(VALUE_ENDS, p[n + 1]) && strncmp(p + n + 1, MASK, strlen(MASK)) != 0 ? n : 0;
+}
+
+/* Has it name=value with the name of a secret, in one of its layers? depth: how often it was encoded; more than 4 times is what no
+ * program does, and then what it says isn't known */
+static bool holds_secret(const char *value, LynVal *found, int depth) {
+    bool yes = false;
+    for (const char *p = value; (p = strpbrk(p, "?&;"));) {
+        size_t n = name_of(++p);
+        if (!n || !secret_name(p, n)) continue;
+        yes = true;
+        if (!found) return true;
+        size_t len = strcspn(p + n + 1, VALUE_ENDS);
+        char *raw = lyn_strndup(p + n + 1, len), *plain = plain_of(raw);
+        LynVal *v = lyn_str(plain);
+        lyn_secrets_remember(found, v);
+        lyn_free(v);
+        free(raw);
+        free(plain);
+        p += n + 1 + len;
+    }
+    if (!strchr(value, '%')) return yes;
+    char *plain = plain_of(value);
+    if (strcmp(plain, value) != 0) yes = depth == 4 || holds_secret(plain, found, depth + 1) || yes;
+    free(plain);
+    return yes;
+}
+
+char *lyn_mask_url(const char *value, LynVal *found) {
+    if (!strpbrk(value, "?&;%") || !holds_secret(value, found, 0)) return lyn_strdup(value);
+    LynBuf b;
+    lynbuf_init(&b);
+    for (const char *p = value; *p;) {
+        char c = *p++;
+        lynbuf_putc(&b, c);
+        size_t n = strchr("?&;", c) ? name_of(p) : 0;
+        if (!n) continue;
+        lynbuf_append(&b, p, n + 1);
+        bool secret = secret_name(p, n);
+        p += n + 1;
+        size_t len = secret ? strcspn(p, VALUE_ENDS) : strcspn(p, "?" VALUE_ENDS); /* (an address in it that isn't encoded goes on here) */
+        if (!secret) {
+            char *part = lyn_strndup(p, len);
+            secret = strchr(part, '%') && holds_secret(part, NULL, 0);
+            free(part);
+        }
+        if (secret) lynbuf_puts(&b, MASK);
+        else lynbuf_append(&b, p, len);
+        p += len;
+    }
+    if (holds_secret(b.data, NULL, 0)) { b.len = 0; lynbuf_puts(&b, MASK); } /* all of it is encoded */
+    return lynbuf_steal(&b);
+}
+
 /* A word without what an address in it has before its last @ (S3cr/et@1 is a password somebody has): redis://app:secret@host,
  * and app:secret@host, as many clients are given it. ann@x.example has no password and stays. */
 static void without_password(LynBuf *out, const char *w, size_t len) {
@@ -107,7 +201,7 @@ static void without_password(LynBuf *out, const char *w, size_t len) {
     for (size_t i = 0; i + 3 <= at && from == len; i++) if (memcmp(w + i, "://", 3) == 0) from = i + 3;
     /* else from the user before the first colon with something behind it; not those of {"id":7,"to":"ann@x.example"} */
     for (size_t i = 0; i < at && from == len; i++) {
-        if (w[i] != ':' || i + 1 == at || (i > 0 && w[i - 1] == '"')) continue;
+        if (w[i] != ':' || i + 1 == at || quote_ends(w, i)) continue;
         for (from = i; from > 0 && !strchr("\"'`(<[{=,;", w[from - 1]);) from--;
     }
     if (from == len) { lynbuf_append(out, w, len); return; }
@@ -143,7 +237,13 @@ char *lyn_mask_secrets(const LynEnv *env, const char *text) {
         if (isspace((unsigned char)*p)) { lynbuf_putc(&b, *p++); continue; }
         size_t len = 0;
         while (p[len] && !isspace((unsigned char)p[len])) len++;
-        without_password(&b, p, len);
+        LynBuf w;
+        lynbuf_init(&w);
+        without_password(&w, p, len);
+        char *clean = lyn_mask_url(w.data ? w.data : "", NULL);
+        lynbuf_puts(&b, clean);
+        free(clean);
+        lynbuf_free(&w);
         p += len;
     }
     lynbuf_free(&a);
@@ -154,6 +254,21 @@ char *lyn_mask_secrets(const LynEnv *env, const char *text) {
     }
     lynbuf_free(&b);
     return c.data ? lynbuf_steal(&c) : lyn_strdup("");
+}
+
+void lyn_log(const LynEnv *env, const char *where, const char *format, ...) {
+    va_list ap;
+    va_start(ap, format);
+    int n = vsnprintf(NULL, 0, format, ap);
+    va_end(ap);
+    char *said = calloc(1, (size_t)(n > 0 ? n : 0) + 1);
+    va_start(ap, format);
+    vsnprintf(said, (size_t)(n > 0 ? n : 0) + 1, format, ap);
+    va_end(ap);
+    char *m = lyn_mask_secrets(env, said);
+    fprintf(stderr, "[lyn] %s%s\n", where, m);
+    free(m);
+    free(said);
 }
 
 char *lyn_mask_message(const LynEnv *env, const char *text) {

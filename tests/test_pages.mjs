@@ -359,11 +359,12 @@ if (fs.existsSync(path.join(ROOT, 'tests/pages/node_modules/jsdom'))) {
     same([seen.events.map(e => e.payload), seen.events.at(-1).cursor], [['1', '2', '3', '4', '5'], seen.cursor], 'five events, and the number of the last one');
     await s.stop();
     s = await serve(dir, PORT, env);
-    same((await since(seen.cursor)).events, [], 'after the start there is nothing yet');
+    const anew = await since(seen.cursor);
+    same([anew.events.map(e => [e.channel, e.payload]), (await since(anew.cursor)).events], [[['score', null]], []], 'after the start a page is told once to read again, then there is nothing yet');
     const id = n => ({ 'Last-Event-ID': String(n) }), streams = [next(`&since=${seen.cursor}`), next('', id(seen.cursor))];
     await say('6');
     const now = await since(seen.cursor);
-    same([now.events.map(e => e.payload), now.cursor > seen.cursor], [['6'], true], 'the first event after it is newer than those before');
+    same([now.events.map(e => e.payload), now.cursor > seen.cursor], [[null, '6'], true], 'the first event after it is newer than those before');
     same(await Promise.all(streams), ['6', '6'], 'also in a stream that goes on where it was');
     if (dom) same(await shown('6'), '6', 'and the page that is still open shows it');
     // What changes a value while the page is being made comes after the page's number: the old value doesn't stay on it
