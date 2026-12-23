@@ -149,7 +149,10 @@ try {
   const canSave = async cookie => (await rpc(s, 'saveNote', ['x'], cookie)).status;
   const one = await as(s, 3), other = await as(s, 3);
   check(one !== other, 'S7: every sign-in has its own session');
-  check(!Buffer.from(decodeURIComponent(one), 'utf8').toString().includes('Mia') && !one.split(/[=.]/).some(p => Buffer.from(p, 'base64').toString().includes('Mia')), 'S7: the cookie holds no account');
+  // (what it says, not its signature: that is random, and now and then has any three letters)
+  const says = JSON.parse(Buffer.from(one.split(/[=.]/)[1], 'base64url').toString());
+  same(Object.keys(says).sort().join(), '_exp,_sid', 'S7: the cookie holds a session number and its end, no account');
+  check(/^[0-9a-f]{64}$/.test(says._sid) && Number.isInteger(says._exp), 'S7: and neither tells who it is', JSON.stringify(says));
   same([await canSave(one), await canSave(other)], [200, 200], 'S7: both work');
   await rpc(s, 'signOut', [], one);
   same([await canSave(one), await canSave(other)], [401, 200], 'S7: a copy of the cookie ends with sign-out, the other session does not');
