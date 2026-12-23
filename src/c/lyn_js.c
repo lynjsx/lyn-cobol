@@ -1150,7 +1150,9 @@ LynVal *lyn_emit_component(LynModule *m, const LynVal *p, const LynVal *choices,
     LynVal *res = lyn_obj(), *st = lyn_arr();
     bool any = texts.len || attrs.len || events.len || blocks.len;
     if (any) {
-        lynbuf_puts(&out, "(function(){var c=__cob;\n");
+        lynbuf_puts(&out, "__lyn.guard("); /* an error in it is told with this name, and doesn't stop the components after it */
+        js_str(&out, reg_name);
+        lynbuf_puts(&out, ",function(){var c=__cob;\n");
         for (size_t i = 0; i < e.helpers->u.o.len; i++) lynbuf_puts(&out, lyn_as_str(e.helpers->u.o.entries[i].val, ""));
         if (v.data) lynbuf_puts(&out, v.data);
         lynbuf_puts(&out, "__lyn.register(");
@@ -1168,7 +1170,7 @@ LynVal *lyn_emit_component(LynModule *m, const LynVal *p, const LynVal *choices,
             js_str(&out, STR(f, "key"));
         }
         if (!first) lynbuf_putc(&out, '}');
-        lynbuf_puts(&out, "});})();\n");
+        lynbuf_puts(&out, "});});\n");
         for (size_t i = 0; i < e.state->u.o.len; i++) lyn_arr_push(st, lyn_str(e.state->u.o.entries[i].key));
     }
     lyn_obj_set_str(res, "js", out.data ? out.data : "");

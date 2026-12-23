@@ -2,10 +2,12 @@
 #define _DARWIN_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #include "lyn_http.h"
+#include "lyn_activity.h"
 #include "lyn_devtools.h"
 #include "lyn_cobol_abi.h"
 
 #include "lyn_crypto.h"
+#include "lyn_project.h"
 #include "lyn_runtime_files.h"
 #include "lyn_visitor.h"
 
@@ -579,12 +581,14 @@ static bool is_read_method(const char *m) {
 }
 
 /* A short page for "you may not" and "not found" when the app has none of its own */
-static void plain_page(LynHttpResponse *resp, int status, const char *title) {
-    char html[256];
+static void plain_page_with(LynHttpResponse *resp, int status, const char *title, const char *more) {
+    char html[512];
     int n = snprintf(html, sizeof(html), "<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\" /><title>%s</title></head>"
-                     "<body><h1>%d %s</h1></body></html>\n", title, status, title);
+                     "<body><h1>%d %s</h1>%s</body></html>\n", title, status, title, more);
     lyn_http_resp_set_body(resp, status, "text/html; charset=utf-8", html, (size_t)n);
 }
+
+static void plain_page(LynHttpResponse *resp, int status, const char *title) { plain_page_with(resp, status, title, ""); }
 
 static void page_result(LynReqCtx *rc, LynHttpResponse *resp, char *doc) {
     lyn_http_resp_set_body(resp, rc->page.status, "text/html; charset=utf-8", doc, strlen(doc));
@@ -934,6 +938,34 @@ static void profile_finish(LynApp *app, LynVal *e, LynVal *secrets, const LynHtt
     pthread_mutex_unlock(&app->mu);
 }
 
+/* The app doesn't compile, or one of its programs went wrong. In which file, and why, is for the developer at this computer, by
+ * the rule that Studio has. Everybody else gets what a server gives in production, and the page of a development server says
+ * where the reason is. JSON for a function, an API and the tools, the page for everybody who asks for one */
+static void error_answer(const LynApp *app, const LynVal *req, const char *json_start, const char *text, const char *page, LynHttpResponse *resp) {
+    const char *accept = lyn_http_header(lyn_obj_get(req, "headers"), "Accept"), *path = lyn_obj_get_str(req, "path", "/");
+    bool here = lyn_http_dev_allowed(app, req, NULL, 0), html = accept && strstr(accept, "text/html"), reads = is_read_method(lyn_obj_get_str(req, "method", "GET"));
+    if (!html && (!reads || strncmp(path, "/_lyn/", 6) == 0 || (accept && strstr(accept, "json")))) {
+        LynBuf b;
+        lynbuf_init(&b);
+        lynbuf_appendf(&b, "%s%s", json_start, text);
+        while (b.len && b.data[b.len - 1] == '\n') b.data[--b.len] = '\0';
+        json_error(resp, 500, here ? b.data : "Server error");
+        lynbuf_free(&b);
+    } else if (here) lyn_http_resp_set_body(resp, 500, "text/html; charset=utf-8", page, strlen(page));
+    else plain_page_with(resp, 500, "Server error", lyn_env_is_prod(&app->env) ? "" :
+                         "<p>The developer finds what went wrong in the terminal of this server, or here at localhost in a browser on the same computer.</p>");
+    lyn_obj_set_str(resp->headers, "Cache-Control", "no-store");
+}
+
+void lyn_http_cut_off(LynApp *app, const LynVal *req, const char *what, LynHttpResponse *resp) {
+    char *text = lyn_mask_secrets(&app->env, what), *page = lyn_error_page("The program stopped", text);
+    lyn_http_resp_init(resp);
+    error_answer(app, req, "", text, page, resp);
+    apply_security_headers(app, resp);
+    free(text);
+    free(page);
+}
+
 void lyn_http_handle(LynApp *app, LynVal *req, LynHttpResponse *resp) {
     lyn_http_resp_init(resp);
     struct timespec t0, t1;
@@ -970,7 +1002,7 @@ void lyn_http_handle(LynApp *app, LynVal *req, LynHttpResponse *resp) {
     }
     /* Studio also works while the app doesn't compile: its Diagnostics say why */
     if (app->error_page && strcmp(path, "/_lyn/studio") != 0 && strncmp(path, "/_lyn/studio/", 13) != 0) {
-        lyn_http_resp_set_body(resp, 500, "text/html; charset=utf-8", app->error_page, strlen(app->error_page));
+        error_answer(app, req, "This app doesn't compile: ", app->error_text, app->error_page, resp);
         goto done;
     }
     if (reads && strncmp(path, "/_lyn/", 6) != 0 && strcmp(path, "/") != 0 &&

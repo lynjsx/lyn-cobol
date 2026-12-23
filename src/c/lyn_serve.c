@@ -10,6 +10,7 @@
 #include "lyn_lang.h"
 #include "lyn_activity.h"
 #include "lyn_cobol_abi.h"
+#include "lyn_cobol_rt.h"
 #include "lyn_devtools.h"
 #include "lyn_project.h"
 #include "lyn_worker.h"
@@ -260,37 +261,48 @@ int lyn_queue_work(const char *dir, bool once) {
     return 0;
 }
 
+typedef struct { int out; const char *status; double ms; char err[512]; } Result;
+
+static bool say(const Result *r) {
+    LynVal *said = lyn_obj();
+    lyn_obj_set_str(said, "status", r->status);
+    lyn_obj_set(said, "durationMs", r->ms < 0 ? lyn_null() : lyn_double(r->ms));
+    lyn_obj_set_str(said, "error", r->err);
+    char *js = lyn_json_stringify(said);
+    size_t len = strlen(js), at = 0;
+    for (ssize_t n; at < len && (n = write(r->out, js + at, len - at)) > 0;) at += (size_t)n;
+    free(js);
+    lyn_free(said);
+    close(r->out);
+    return at == len;
+}
+
+static void say_cut_off(void *ctx, const char *what) { (void)what; say(ctx); } /* (lyn_run_task has filled it in) */
+
 int lyn_schedule_run(const char *dir, const char *id, int out) {
-    LynVal *errors = NULL, *said = lyn_obj();
+    LynVal *errors = NULL;
     LynApp *app = lyn_app_load(dir, &errors);
-    char *name = NULL, err[512] = "";
-    const char *status = "failed";
+    char *name = NULL;
+    Result r = {.out = out, .status = "failed", .ms = -1};
     size_t index = 0;
-    double ms = -1;
     fcntl(out, F_SETFD, FD_CLOEXEC); /* not for a program that the task starts */
     if (!app) {
         lyn_print_errors(errors);
-        snprintf(err, sizeof(err), "The app doesn't compile: %.400s", lyn_obj_get_str(lyn_arr_get(errors, 0), "message", ""));
+        snprintf(r.err, sizeof(r.err), "The app doesn't compile: %.400s", lyn_obj_get_str(lyn_arr_get(errors, 0), "message", ""));
     } else {
         lyn_activity_keep(app);
         int lock = -2;
-        if (!lyn_activity_find_task(app, id, &index, &name)) snprintf(err, sizeof(err), "No task has this id");
-        else if ((lock = lyn_activity_run_lock(app, index)) == -1) { status = "skipped"; snprintf(err, sizeof(err), "Not run: it is still running"); }
-        else if (lock == -3) snprintf(err, sizeof(err), "Not run: its lock can't be opened, so it isn't known whether it is still running");
-        else if (lyn_run_task(app, index, name, &ms, err, sizeof(err))) status = "ran";
+        LynAtEnd at_end = {say_cut_off, &r, NULL};
+        lyn_cobrt_at_end(&at_end);
+        if (!lyn_activity_find_task(app, id, &index, &name)) snprintf(r.err, sizeof(r.err), "No task has this id");
+        else if ((lock = lyn_activity_run_lock(app, index)) == -1) { r.status = "skipped"; snprintf(r.err, sizeof(r.err), "Not run: it is still running"); }
+        else if (lock == -3) snprintf(r.err, sizeof(r.err), "Not run: its lock can't be opened, so it isn't known whether it is still running");
+        else if (lyn_run_task(app, index, name, &r.ms, r.err, sizeof(r.err))) r.status = "ran";
+        lyn_cobrt_went_well(&at_end);
         if (lock >= 0) close(lock);
         lyn_app_free(app);
     }
     lyn_free(errors);
     free(name);
-    lyn_obj_set_str(said, "status", status);
-    lyn_obj_set(said, "durationMs", ms < 0 ? lyn_null() : lyn_double(ms));
-    lyn_obj_set_str(said, "error", err);
-    char *js = lyn_json_stringify(said);
-    size_t len = strlen(js), at = 0;
-    for (ssize_t n; at < len && (n = write(out, js + at, len - at)) > 0;) at += (size_t)n;
-    free(js);
-    lyn_free(said);
-    close(out);
-    return at == len ? 0 : 1;
+    return say(&r) ? 0 : 1;
 }

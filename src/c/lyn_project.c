@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "lyn_project.h"
+#include "lyn_activity.h"
 #include "lyn_cobol_abi.h"
 #include "lyn_cobol_rt.h"
 #include "lyn_crypto.h"
@@ -308,6 +309,15 @@ void *lyn_app_find_cobol_fn(const LynApp *app, const char *prog_id) {
     return sym;
 }
 
+/* The generated files are .lyn-cache/gen/<index>_<name>.cob: that index is the file's place in app->files */
+const LynVal *lyn_app_source_line(const LynApp *app, const char *cob, int64_t line) {
+    const char *name = app && cob ? strrchr(cob, '/') : NULL;
+    if (!name || name - cob < 4 || strncmp(name - 4, "/gen", 4) != 0) return NULL;
+    char *end;
+    long i = strtol(name + 1, &end, 10);
+    return end > name + 1 && *end == '_' && i >= 0 && (size_t)i < app->file_count && line > 0 ? lyn_arr_get(app->files[i]->line_map, (size_t)line - 1) : NULL;
+}
+
 static void add_error(LynVal *errors, const char *code, const char *file, int64_t line, const char *msg) {
     if (!errors) return;
     LynVal *e = lyn_obj();
@@ -567,9 +577,16 @@ static bool compile_app(LynApp *app, LynVal *errors) {
         }
         if (!ok) add_error(errors, "FILE", NULL, 0, "The folder .lyn-cache in the app can't be written");
         ok = ok && lyn_arr_len(errors) == before;
-        char hash[65];
-        lyn_sha256_hex((const uint8_t *)all.data, all.len, hash);
-        memcpy(app->code_version, hash, 16);
+        char hash[65], version[65];
+        lyn_sha256_hex((const uint8_t *)all.data, all.len, hash); /* the compiled library's: only of what cobc gets */
+        /* What an open page compares is of all that a page is made of: markup isn't in the COBOL, and lyn.json and .env
+         * can be on a page too. (With the app's key in it nobody can try what stands in .env.) */
+        char *config = lyn_json_stringify(app->config), *vars = lyn_json_stringify(app->env.vars);
+        lynbuf_appendf(&all, "%s\n%s\n%s\n", app->env.app_key ? app->env.app_key : "", config, vars);
+        for (size_t i = 0; i < n; i++) lynbuf_appendf(&all, "%s\n%s\n", paths[i], app->files[i]->source ? app->files[i]->source : "");
+        lyn_sha256_hex((const uint8_t *)all.data, all.len, version);
+        memcpy(app->code_version, version, 16);
+        free(config); free(vars);
         lynbuf_free(&all);
         if (ok) ok = build_library(app, (const char *const *)cob, n, hash, lib, sizeof(lib), errors);
         char not_now[300] = "";
@@ -913,7 +930,7 @@ static void run_inits(LynApp *app) {
             lyn_cobrt_enter(&ectx);
             lyn_cobrt_invoke(sym);
             lyn_cobrt_leave(prev);
-            if (ectx.has_error) fprintf(stderr, "[lyn] @Init %s: %s\n", lyn_as_str(lyn_arr_get(inits, i), ""), ectx.error_msg);
+            if (ectx.has_error) fprintf(stderr, "[lyn] %s@Init %s: %s\n", rc.threw_at, lyn_as_str(lyn_arr_get(inits, i), ""), ectx.error_msg);
             lyn_free(ectx.bindings);
             lyn_free(ectx.rpc_result);
             free(ectx.rendered_html);
@@ -922,6 +939,30 @@ static void run_inits(LynApp *app) {
             lyn_free(req);
         }
     }
+}
+
+/* What an app has beside its database and its programs. An app that doesn't compile has it too, for Studio */
+static void open_parts(LynApp *app, bool check) {
+    app->perms = lyn_perms_create(app->db);
+    lyn_rl_init(&app->rl);
+    open_cache(app);
+    if (!check) lyn_disk_init(&app->disk, app->paths->storage, lyn_env_app_key(&app->env));
+    open_mailer(app);
+    lyn_live_init(&app->live);
+    lyn_queue_init(&app->queue, app->db, &app->live);
+    lyn_schedule_init(&app->schedule);
+    lyn_replay_init(&app->replay);
+    app->components    = lyn_obj();
+    app->comp_js       = lyn_obj();
+    app->code_cache    = lyn_obj();
+    app->functions     = lyn_obj();
+    app->jobs          = lyn_obj();
+    app->rpc           = lyn_obj();
+    app->routes        = lyn_arr();
+    app->endpoints     = lyn_arr();
+    app->admin_items   = lyn_arr();
+    app->services      = lyn_arr();
+    app->profiler_reqs = lyn_arr();
 }
 
 /* check: only compile; no database is opened and no @Init runs */
@@ -996,29 +1037,7 @@ static LynApp *load(const char *root_dir, bool check, LynVal **errors_out) {
     if (app->db) lyn_session_ensure_schema(app->db);
     if (app->db) app->db->log_queries = !lyn_env_is_prod(&app->env); /* Studio's profiler, in development */
     if (app->db) lyn_db_set_hook(app->db, db_table_live_hook, app);
-
-    app->perms = lyn_perms_create(app->db);
-    lyn_rl_init(&app->rl);
-    open_cache(app);
-    if (!check) {
-        lyn_disk_init(&app->disk, app->paths->storage, lyn_env_app_key(&app->env));
-    }
-    open_mailer(app);
-    lyn_live_init(&app->live);
-    lyn_queue_init(&app->queue, app->db, &app->live);
-    lyn_schedule_init(&app->schedule);
-    lyn_replay_init(&app->replay);
-    app->components    = lyn_obj();
-    app->comp_js       = lyn_obj();
-    app->code_cache    = lyn_obj();
-    app->functions     = lyn_obj();
-    app->jobs          = lyn_obj();
-    app->rpc           = lyn_obj();
-    app->routes        = lyn_arr();
-    app->endpoints     = lyn_arr();
-    app->admin_items   = lyn_arr();
-    app->services      = lyn_arr();
-    app->profiler_reqs = lyn_arr();
+    open_parts(app, check);
 
     ok = ok && compile_app(app, errors) && !wrong_keys; /* the programs are checked too */
     if (ok && !check) run_inits(app);
@@ -1027,7 +1046,24 @@ static LynApp *load(const char *root_dir, bool check, LynVal **errors_out) {
     return app;
 }
 
-/* Development: an app that doesn't compile. Every page shows the errors, and reloads when a file changes. */
+/* A page that is open shows what stands in <pre>, because of the title "Lyn error" (hmr.js); of a page with another title
+ * it shows the title. */
+char *lyn_error_page(const char *title, const char *text) {
+    LynBuf b;
+    lynbuf_init(&b);
+    lynbuf_puts(&b, "<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\" /><title>Lyn error</title>"
+                    "<meta name=\"lyn-hmr\" content=\"/_lyn/hmr\" /></head><body style=\"font-family:system-ui;margin:40px\"><h1>");
+    lynbuf_puts(&b, title);
+    lynbuf_puts(&b, "</h1><pre style=\"white-space:pre-wrap\">");
+    lyn_html_escape_into(text, strlen(text), &b);
+    lynbuf_puts(&b, "</pre>");
+    lyn_render_scripts(&(LynReqCtx){.dev = true}, &b);
+    lynbuf_puts(&b, "</body></html>\n");
+    return lynbuf_steal(&b);
+}
+
+/* Development: an app that doesn't compile. Every page shows the errors to the developer at this computer (lyn_http_handle),
+ * and reloads when a file changes. */
 LynApp *lyn_app_broken(const char *root_dir, const LynVal *errors) {
     LynApp *app = (LynApp *)calloc(1, sizeof(LynApp));
     app->root_dir = lyn_strdup(root_dir);
@@ -1036,29 +1072,22 @@ LynApp *lyn_app_broken(const char *root_dir, const LynVal *errors) {
     app->paths = malloc(sizeof(LynPaths));
     lyn_paths_resolve(root_dir, NULL, app->paths, false);
     lyn_env_init_in(&app->env, root_dir, app->paths->cache);
-    LynBuf b;
-    lynbuf_init(&b);
-    lynbuf_puts(&b, "<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\" /><title>This app doesn't compile</title>"
-                    "<meta name=\"lyn-hmr\" content=\"/_lyn/hmr\" /></head><body style=\"font-family:system-ui;margin:40px\">"
-                    "<h1>This app doesn't compile</h1><pre style=\"white-space:pre-wrap\">");
+    open_parts(app, true);
+    LynBuf said;
+    lynbuf_init(&said);
     for (size_t i = 0; i < lyn_arr_len(errors); i++) {
         const LynVal *e = lyn_arr_get(errors, i);
         const char *file = lyn_obj_get_str(e, "file", "");
-        LynBuf line;
-        lynbuf_init(&line);
-        if (*file) lynbuf_appendf(&line, "%s:%lld: ", file, (long long)lyn_obj_get_int(e, "line", 1));
-        lynbuf_appendf(&line, "%s\n", lyn_obj_get_str(e, "message", ""));
-        lyn_html_escape_into(line.data, line.len, &b);
-        lynbuf_free(&line);
+        if (*file) lynbuf_appendf(&said, "%s:%lld: ", file, (long long)lyn_obj_get_int(e, "line", 1));
+        lynbuf_puts(&said, lyn_obj_get_str(e, "message", ""));
+        lynbuf_putc(&said, '\n');
     }
-    lynbuf_puts(&b, "</pre>");
-    static const char *const JS[] = {"lyn.js", "nav.js", "hmr.js", NULL};
-    for (int i = 0; JS[i]; i++) lynbuf_appendf(&b, "<script src=\"/_lyn/assets/%s?v=%s\" data-lyn-runtime></script>", JS[i], lyn_runtime_version());
-    lynbuf_puts(&b, "</body></html>\n");
+    app->error_text = lyn_mask_secrets(&app->env, said.data);
+    lynbuf_free(&said);
+    app->error_page = lyn_error_page("This app doesn't compile", app->error_text);
     char hash[65];
-    lyn_sha256_hex((const uint8_t *)b.data, b.len, hash);
+    lyn_sha256_hex((const uint8_t *)app->error_page, strlen(app->error_page), hash);
     memcpy(app->code_version, hash, 16);
-    app->error_page = lynbuf_steal(&b);
     app->build_errors = lyn_clone(errors);
     return app;
 }
@@ -1120,6 +1149,7 @@ void lyn_app_free(LynApp *app) {
     lyn_free(app->functions);
     lyn_free(app->rpc);
     free(app->error_page);
+    free(app->error_text);
     lyn_free(app->build_errors);
     lyn_free(app->routes);
     lyn_free(app->endpoints);

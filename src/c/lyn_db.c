@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "lyn_db.h"
+#include "lyn_cobol_rt.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -19,10 +20,16 @@ static bool is_ident_char(char c) {
     return isalnum((unsigned char)c) || c == '_';
 }
 
-/* Inspect SQL for FROM/JOIN (read) and INSERT INTO / UPDATE / DELETE FROM (write) */
-static void detect_tables(LynDb *db, const char *sql) {
-    if (!db || !db->hook || !sql) return;
-    size_t len = strlen(sql);
+static void name_table(LynVal *out, const char *table, bool is_write) {
+    LynVal *t = lyn_arr();
+    lyn_arr_push(t, lyn_str(table));
+    lyn_arr_push(t, lyn_bool(is_write));
+    lyn_arr_push(out, t);
+}
+
+/* Inspect SQL for FROM/JOIN (read) and INSERT INTO / UPDATE / DELETE FROM (write): onto out as [table, written] */
+static void detect_tables(const char *sql, LynVal *out) {
+    size_t len = sql ? strlen(sql) : 0;
     for (size_t i = 0; i < len; i++) {
         if (i > 0 && is_ident_char(sql[i - 1])) continue;
         bool is_write = false;
@@ -54,13 +61,47 @@ static void detect_tables(LynDb *db, const char *sql) {
                 memcpy(tbl, sql + st, j - st);
                 tbl[j - st] = '\0';
                 if (lyn_strcasecmp(tbl, "sqlite_master") != 0 && lyn_strcasecmp(tbl, "SET") != 0 /* ON CONFLICT DO UPDATE SET */ && tbl[0] != '_') {
-                    db->hook(tbl, is_write, db->hook_ud);
+                    name_table(out, tbl, is_write);
                 }
             }
             i = j;
         }
     }
 }
+
+/* With the database's lock, right after a statement: the tables that the hook hears of now. Those that a transaction writes are
+ * held until it is committed: who is told earlier reads what was there before, and is never told again. After a ROLLBACK
+ * there is nothing to tell. sql: NULL after a script, which may have ended the transaction. */
+static LynVal *to_tell(LynDb *db, const char *sql) {
+    if (!db->hook) return NULL;
+    bool open = !sqlite3_get_autocommit((sqlite3 *)db->sqlite_handle);
+    LynVal *out = lyn_arr(), *named = lyn_arr();
+    if (!db->rolled_back && !open) for (size_t i = 0; db->held && i < db->held->u.o.len; i++) name_table(out, db->held->u.o.entries[i].key, true);
+    if (db->rolled_back || !open) { lyn_free(db->held); db->held = NULL; }
+    db->rolled_back = false;
+    detect_tables(sql, named);
+    for (size_t i = 0; i < lyn_arr_len(named); i++) {
+        const LynVal *t = lyn_arr_get(named, i);
+        const char *table = lyn_as_str(lyn_arr_get(t, 0), "");
+        bool is_write = lyn_as_bool(lyn_arr_get(t, 1), false);
+        if (!open || !is_write) { name_table(out, table, is_write); continue; }
+        if (!db->held) db->held = lyn_obj();
+        lyn_obj_set_bool(db->held, table, true);
+    }
+    lyn_free(named);
+    return out;
+}
+
+static void tell(const LynDb *db, LynVal *tables) {
+    for (size_t i = 0; i < lyn_arr_len(tables); i++) {
+        const LynVal *t = lyn_arr_get(tables, i);
+        db->hook(lyn_as_str(lyn_arr_get(t, 0), ""), lyn_as_bool(lyn_arr_get(t, 1), false), db->hook_ud);
+    }
+    lyn_free(tables);
+}
+
+/* Also when a statement took the transaction with it (INSERT OR ROLLBACK) */
+static void on_rollback(void *db) { ((LynDb *)db)->rolled_back = true; }
 
 LynDb *lyn_db_open(const char *path) {
     if (!path) path = ":memory:";
@@ -85,6 +126,7 @@ LynDb *lyn_db_open(const char *path) {
     pthread_mutex_init(&db->mu, NULL);
     db->query_log = lyn_arr();
     db->log_queries = true;
+    sqlite3_rollback_hook(h, on_rollback, db);
     return db;
 }
 
@@ -97,6 +139,7 @@ void lyn_db_close(LynDb *db) {
     pthread_mutex_destroy(&db->mu);
     free(db->path);
     lyn_free(db->query_log);
+    lyn_free(db->held);
     free(db);
 }
 
@@ -205,7 +248,7 @@ static void db_failed(LynDb *db, const char *msg, const char *sql) {
     size_t i = 0;
     for (; sql[i] && i + 1 < sizeof(one_line); i++) one_line[i] = (unsigned char)sql[i] < 0x20 ? ' ' : sql[i];
     one_line[i] = '\0';
-    if (!db->quiet) fprintf(stderr, "[lyn] SQL: %s in: %s\n", msg, one_line);
+    if (!db->quiet) fprintf(stderr, "[lyn] %sSQL: %s in: %s\n", lyn_cobrt_place(), msg, one_line);
 }
 
 static __thread unsigned read_failures;
@@ -257,8 +300,9 @@ LynVal *lyn_db_query(LynDb *db, const char *sql, const LynVal *params) {
     if (step != SQLITE_DONE) read_failed(db, sqlite3_errmsg(h), sql);
     sqlite3_finalize(stmt);
     record_query(db, sql, params, (int64_t)lyn_arr_len(rows), now_ms() - t0);
+    LynVal *tables = to_tell(db, sql);
     pthread_mutex_unlock(&db->mu);
-    detect_tables(db, sql);
+    tell(db, tables);
     return rows;
 }
 
@@ -314,8 +358,9 @@ int64_t lyn_db_exec(LynDb *db, const char *sql, const LynVal *params) {
     int64_t ch = sqlite3_changes(h);
     sqlite3_finalize(stmt);
     record_query(db, sql, params, ch, now_ms() - t0);
+    LynVal *tables = to_tell(db, sql);
     pthread_mutex_unlock(&db->mu);
-    detect_tables(db, sql);
+    tell(db, tables);
     return ch;
 }
 
@@ -329,7 +374,9 @@ bool lyn_db_exec_script(LynDb *db, const char *sql) {
         db_failed(db, err, sql);
         sqlite3_free(err);
     }
+    LynVal *tables = to_tell(db, NULL);
     pthread_mutex_unlock(&db->mu);
+    tell(db, tables);
     return rc == SQLITE_OK;
 }
 

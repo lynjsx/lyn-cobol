@@ -14,6 +14,7 @@
 #include "lyn_project.h"
 #include "lyn_runtime_files.h"
 #include "lyn_sandbox.h"
+#include "lyn_serve.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -1585,7 +1586,7 @@ int lyn_studio_print_demo(const char *dir) {
     lyn_app_before_load = demo_is_compiled;
     LynApp *d = lyn_app_load(dir, &errors);
     if (!d) {
-        for (size_t i = 0; i < lyn_arr_len(errors); i++) fprintf(stderr, "%s\n", lyn_obj_get_str(lyn_arr_get(errors, i), "message", ""));
+        lyn_print_errors(errors);
         lyn_free(errors);
         return g_open ? DEMO_OPEN : DEMO_BROKEN;
     }

@@ -28,6 +28,7 @@ void lyn_req_init(LynReqCtx *rc, LynApp *app, LynVal *req_obj) {
     lyn_page_init(&rc->page);
     lyn_ctx_init(&rc->ctx);
     rc->used_comps = lyn_obj();
+    rc->live_from = app ? lyn_live_last(&app->live) : 0;
 
     const char *cname = app && app->config ? lyn_obj_get_str(app->config, "sessionCookie", "lyn_session") : "lyn_session";
     if (!lyn_cookie_name_ok(cname)) cname = "lyn_session";
@@ -459,7 +460,7 @@ static char *render(LynReqCtx *rc, const char *name, const LynVal *props, const 
     lyn_cobrt_invoke(sym);
     lyn_cobrt_leave(prev);
     rc->depth--;
-    if (in.has_error) { rc->threw = true; fprintf(stderr, "[lyn] %s: %s\n", name, in.error_msg); }
+    if (in.has_error) { rc->threw = true; fprintf(stderr, "[lyn] %s%s: %s\n", rc->threw_at, name, in.error_msg); }
     char *html = in.rendered_html ? in.rendered_html : lyn_strdup("");
     lyn_free(in.bindings);
     lyn_free(in.branches);
@@ -482,6 +483,14 @@ static void script_tag(const LynReqCtx *rc, LynBuf *b, const char *file) {
         return;
     }
     lynbuf_appendf(b, "\n<script src=\"/_lyn/assets/%s?v=%s\" data-lyn-runtime></script>", file, lyn_runtime_version());
+}
+
+/* A page without interactive parts gets no JavaScript; others get the files they use. In development a page that is changed
+ * is swapped in where it is open, which loads no files, and it may need any of them then: so all of them are there. */
+void lyn_render_scripts(const LynReqCtx *rc, LynBuf *b) {
+    const struct { const char *file; bool used; } ALL[] = {{"lyn.js", rc->needs_lyn}, {"blocks.js", rc->needs_blocks}, {"context.js", rc->needs_context}, {"server.js", rc->needs_server},
+                                                           {"live.js", rc->needs_live}, {"nav.js", false}, {"hmr.js", false}, {"cobol.js", rc->needs_lyn}};
+    for (size_t i = 0; i < sizeof(ALL) / sizeof(*ALL); i++) if (ALL[i].used || rc->dev) script_tag(rc, b, ALL[i].file);
 }
 
 char *lyn_render_document(LynReqCtx *rc, const char *body_html) {
@@ -512,15 +521,8 @@ char *lyn_render_document(LynReqCtx *rc, const char *body_html) {
     lynbuf_puts(&b, "</head>\n<body>\n");
     lynbuf_puts(&b, body);
 
-    /* A page without interactive parts gets no JavaScript; others get the files they use */
-    if (rc->needs_lyn || rc->dev) script_tag(rc, &b, "lyn.js");
-    if (rc->needs_blocks)  script_tag(rc, &b, "blocks.js");
-    if (rc->needs_context) script_tag(rc, &b, "context.js");
-    if (rc->needs_server)  script_tag(rc, &b, "server.js");
-    if (rc->needs_live)    script_tag(rc, &b, "live.js");
-    if (rc->dev) { script_tag(rc, &b, "nav.js"); script_tag(rc, &b, "hmr.js"); }
+    lyn_render_scripts(rc, &b);
     if (rc->needs_lyn) {
-        script_tag(rc, &b, "cobol.js");
         lynbuf_puts(&b, "\n<script data-lyn-components>\n");
         for (size_t i = 0; i < rc->used_comps->u.o.len; i++) lynbuf_puts(&b, lyn_as_str(rc->used_comps->u.o.entries[i].val, ""));
         lynbuf_puts(&b, "</script>");

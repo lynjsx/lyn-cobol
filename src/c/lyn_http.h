@@ -48,6 +48,8 @@ bool lyn_http_is_cross_site(const LynVal *req);
 
 /* May this request use the development tools? why (may be NULL) says why not */
 bool lyn_http_dev_allowed(const LynApp *app, const LynVal *req, char *why, size_t cap);
+/* The answer to a request in whose middle a program of the app ended the process (LynAtEnd); what says where and why */
+void lyn_http_cut_off(LynApp *app, const LynVal *req, const char *what, LynHttpResponse *resp);
 
 /* Event streams: what is new since *since, as "data: ..." lines; false ends the stream */
 bool lyn_http_stream_next(LynApp *app, const LynHttpResponse *resp, int64_t *since, LynBuf *out);

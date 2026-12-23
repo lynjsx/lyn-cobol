@@ -312,8 +312,21 @@ if (fs.existsSync(path.join(ROOT, 'tests/pages/node_modules/jsdom'))) {
 {
   const dir = app('pages-live', {
     'ui/pages/Index.lyncb': program('Index', '       01 WS-SCORE           PIC 9(6)    VALUE 0 IS LIVE "score".', '           RETURN ( <main><p>{WS-SCORE}</p></main> ).'),
+    // The program has read its value, and then something changes it
+    'ui/pages/late.lyncb': program('Late', '       01 WS-SCORE           PIC 9(6)    VALUE 0 IS LIVE "late".', `           MOVE 5 TO WS-SCORE
+           CALL "LYN-LIVE-EMIT" USING "late" "6"
+           RETURN ( <main><p>{WS-SCORE}</p></main> ).`),
     'ui/Api.lyncb': [
-      program('RULES', none, `           CALL "LYN-LIVE-ALLOW" USING "score" "public"${back}`, '*> @Init\n'),
+      program('RULES', none, `           CALL "LYN-LIVE-ALLOW" USING "score" "public"
+           CALL "LYN-LIVE-ALLOW" USING "late" "public"
+           CALL "LYN-LIVE-ALLOW" USING "table:paid" "public"
+           CALL "LYN-DB-EXEC-SCRIPT" USING "CREATE TABLE paid (n INTEGER)"${back}`, '*> @Init\n'),
+      program('API-PAY', '       01 WS-HOW             PIC X(8)    VALUE SPACES.', `           CALL "LYN-BODY-GET" USING "how" WS-HOW
+           CALL "LYN-DB-EXEC" USING "BEGIN" "[]"
+           CALL "LYN-DB-EXEC" USING "INSERT INTO paid VALUES (1)" "[]"
+           CALL "LYN-DB-EXEC" USING "INSERT INTO paid VALUES (2)" "[]"
+           CALL "LYN-DB-EXEC" USING WS-HOW "[]"
+           CALL "LYN-RES-JSON" USING "{}"${back}`, '*> @Endpoint(POST, "/api/pay")\n'),
       program('API-SCORE', '       01 WS-POINTS          PIC X(6)    VALUE SPACES.', `           CALL "LYN-BODY-GET" USING "points" WS-POINTS\n           CALL "LYN-LIVE-EMIT" USING "score" WS-POINTS\n           CALL "LYN-RES-JSON" USING "{}"${back}`, '*> @Endpoint(POST, "/api/score")\n'),
     ].join('\n') });
   const env = { env: { LYN_JOBS: 'off' } }, url = '/_lyn/live?channels=score';
@@ -353,8 +366,106 @@ if (fs.existsSync(path.join(ROOT, 'tests/pages/node_modules/jsdom'))) {
     same([now.events.map(e => e.payload), now.cursor > seen.cursor], [['6'], true], 'the first event after it is newer than those before');
     same(await Promise.all(streams), ['6', '6'], 'also in a stream that goes on where it was');
     if (dom) same(await shown('6'), '6', 'and the page that is still open shows it');
+    // What changes a value while the page is being made comes after the page's number: the old value doesn't stay on it
+    const html = (await ask(s, '/late')).text, live = JSON.parse(/data-pe-state="c1">(.*?)<\/script>/s.exec(html)?.[1] || '{}').live || {}, [first] = Object.values(live);
+    same([/<p>.*5.*<\/p>/.test(html), first?.channel], [true, 'late'], 'the page has the value that its program read');
+    same(JSON.parse((await ask(s, `/_lyn/live?channels=late&since=${first?.cursor}`)).text).events.map(e => e.payload), ['6'], 'and hears of the change that came right after it');
+    // A table tells when it was written: after the COMMIT, and not when nothing came of it
+    const paid = async how => { const from = (await since(0)).cursor, r = await ask(s, '/api/pay', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ how }) }); return [r.status, JSON.parse((await ask(s, `/_lyn/live?channels=table:paid&since=${from}`)).text).events.map(e => e.payload)]; };
+    same([await paid('ROLLBACK'), await paid('COMMIT')], [[200, []], [200, [{ table: 'paid' }]]], 'what a transaction wrote is told once it is committed');
     await say('7');
     same(await Promise.all([next(`&since=${now.cursor}`), next('', id(now.cursor)), next('&since=0', id(now.cursor))]), ['7', '7', '7'], 'a stream begins behind the event it names, and one that connects again behind the last it got');
   } finally { dom?.window.close(); await s.stop(); }
+}
+// ---------------------------------------------------------------------------------------------------------------------
+// A file is saved while its page is open: the page becomes the new one where it is and keeps its state, also when it needs more
+// of the browser runtime now. And what the runtime does with a component that fails, with other people's HTML, and in lists.
+// ---------------------------------------------------------------------------------------------------------------------
+if (fs.existsSync(path.join(ROOT, 'tests/pages/node_modules/jsdom'))) {
+  const { JSDOM, VirtualConsole } = createRequire(path.join(ROOT, 'tests/pages/package.json'))('jsdom');
+  const N = '       01 WS-N               PIC 9(3)    VALUE 0 IS STATE.', markup = (name, text, fields = N) => program(name, fields, `           RETURN ( <main>${text}</main> ).`);
+  const part = name => program(name, N, `           RETURN ( <div><button id="${name}" onClick={ADD 1 TO WS-N}>{WS-N}</button></div> ).`);
+  const dir = app('pages-hot', {
+    'ui/pages/Index.lyncb': markup('Index', '<h1>one</h1>', none),
+    'ui/pages/made.lyncb': markup('Made', `<button onClick={ADD 1 TO WS-N}>{WS-N}</button>{WS-N > 0 ? <section><script>window.ran = 1</script><base href="https://other.example/" /><b>rest</b></section> : null}
+               <article html={WS-HTML} />`, `${N}\n       01 WS-HTML            PIC X(120)  VALUE '<form><!--theirs--><input name="closest"></form>'.`),
+    'ui/pages/pair.lyncb': markup('Pair', '<First /><Second />', none), 'ui/components/First.lyncb': part('First'), 'ui/components/Second.lyncb': part('Second'),
+    'ui/pages/rows.lyncb': markup('Rows', '<button onClick={MOVE WS-TURNED TO WS-ROWS}>turn</button>{WS-ROWS.map((r) => (<p key={r.id}><input value={r.id} /></p>))}', ['ROWS', 'TURNED'].map((f, i) =>
+      `       01 WS-${f.padEnd(15)} PIC X(60)   VALUE '${JSON.stringify(i ? [{ id: 30 }, { id: 20 }, { id: 10 }] : [{ id: 10 }, { id: 20 }, { id: 30 }])}' IS JSON IS STATE.`).join('\n')) }, { name: 'Hot', database: null });
+  const streams = new Set(), file = path.join(dir, 'ui/pages/Index.lyncb'), save = text => fs.writeFileSync(file, text);
+  /** EventSource, which jsdom has not */
+  class Stream {
+    constructor(url) { streams.add(this); this.url = new URL(url, s.base); this.readyState = 0; this.connect(); }
+    connect() {
+      let text = '';
+      const again = () => { if (this.readyState !== 2) { this.readyState = 0; clearTimeout(this.late); this.late = setTimeout(() => this.connect(), 100); } };
+      this.request = http.get(this.url, { agent: false }, res => {
+        this.readyState = 1;
+        res.setEncoding('utf8').on('close', again).on('data', d => {
+          text += d;
+          for (let i; (i = text.indexOf('\n\n')) >= 0; text = text.slice(i + 2)) { const data = /^data: (.*)$/m.exec(text.slice(0, i)); if (data && this.readyState !== 2) { this.said = true; this.onmessage({ data: data[1] }); } }
+        });
+      }).on('error', again);
+    }
+    addEventListener() {}
+    close() { this.readyState = 2; clearTimeout(this.late); this.request.destroy(); }
+  }
+  /** A page with its scripts, once it listens for changes */
+  const open = async (address, edit = h => h) => {
+    const r = await ask(s, address), errors = [];
+    const { window: w } = new JSDOM(edit(r.text), { url: s.base + address, runScripts: 'dangerously', resources: 'usable', pretendToBeVisual: true, virtualConsole: new VirtualConsole(), beforeParse: w => {
+      Object.assign(w, { fetch: (to, o) => fetch(new URL(to, s.base), o), scrollTo() {}, EventSource: Stream });
+      w.addEventListener('error', e => errors.push(String(e.message)));
+      w.addEventListener('lyn:error', e => errors.push(`${e.detail.component}: ${e.detail.error.message}`));
+    } });
+    await new Promise(r => w.addEventListener('load', r));
+    for (let i = 0; i < 100 && ![...streams].at(-1)?.said; i++) await sleep(20);
+    const d = w.document, text = sel => d.querySelector(sel)?.textContent ?? null;
+    return { w, d, errors, status: r.status, text, click: async sel => { d.querySelector(sel).click(); await sleep(40); } };
+  };
+  const pages = [], opened = async (...a) => { pages.push(await open(...a)); return pages.at(-1); };
+  const until = async (what, test, p) => { for (let i = 0; i < 400 && !test(); i++) await sleep(100); check(test(), what, p.d.body.innerHTML.slice(0, 900)); };
+  s = await serve(dir, PORT, { env: { LYN_JOBS: 'off' } });
+  try {
+    const COUNTER = '<h1>two</h1><button onClick={ADD 1 TO WS-N}>{WS-N}</button>{WS-N > 0 ? <b>more {WS-N}</b> : null}', count = p => [p.text('button'), p.text('b')];
+    const wrong = p => p.text('[data-lyn-hmr-overlay]'), p = await opened('/');
+    save(markup('Index', COUNTER));
+    await until('a page without JavaScript is open, and a counter is put in it', () => p.text('h1') === 'two', p);
+    await p.click('button');
+    same(count(p), ['1', 'more 1'], 'it counts: what it needs of the browser runtime is there');
+    save(markup('Index', COUNTER.replace('two', 'three').replace('more', 'now')));
+    await until('a change in markup alone comes on the page', () => p.text('h1') === 'three', p);
+    same(count(p), ['1', 'now 1'], 'which keeps its state');
+    save(markup('Index', COUNTER.replace('</h1>', '</h2>')));
+    await until('a mistake is shown on it', () => /<\/h2> closes <h1>/.test(wrong(p)), p);
+    const q = await opened('/');
+    same([q.status, /<\/h2> closes <h1>/.test(q.text('pre'))], [500, true], 'and to who opens the page now');
+    save(markup('Index', COUNTER.replace('two', 'four')));
+    for (const [who, page] of [['the page that was open', p], ['the one with the mistake', q]]) await until(`when it is right again ${who} shows it`, () => page.text('h1') === 'four' && wrong(page) === null, page);
+    await p.click('button'); await q.click('button');
+    same([count(p), count(q)], [['2', 'more 2'], ['1', 'more 1']], 'and both of them count');
+    fs.writeFileSync(path.join(dir, 'lyn.json'), JSON.stringify({ name: 'Another name', database: null }));
+    await until('lyn.json has another name for the app: so has the page', () => p.d.title === 'Another name', p);
+    fs.writeFileSync(path.join(dir, '.env'), 'LYN_ADMIN_USER=ann\n');
+    const loads = []; p.d.addEventListener('lyn:hot', () => loads.push(1));
+    await until('a change in .env loads it again too', () => loads.length === 1, p);
+    same([count(p), p.errors, q.errors], [['2', 'more 2'], [], []], 'with its state, and without an error');
+
+    /* HTML that others wrote: a form has its fields under their names, also under the name of what every element can do (browsers do that by themselves; test_browser_pages has the same in Chrome) */
+    const made = await opened('/made', h => h.replace('</article>', '</article><script>{ const form = document.querySelector("form"); form.closest = form.querySelector("input"); }</script>'));
+    same(typeof made.d.querySelector('form').closest, 'object', 'the form has a field instead of closest()');
+    await made.click('button');
+    same([made.text('button'), made.text('section'), made.d.querySelectorAll('section *').length, made.w.ran, made.d.baseURI], ['1', 'rest', 1, undefined, `${s.base}/made`], 'the page works beside it. And the browser makes no <script> and no <base>');
+    same(made.errors.map(e => e.replace(/ element .*/, '')), ['Made: a <script>', 'Made: a <base>'], 'which is said once');
+    /* One component fails */
+    const pair = await opened('/pair', h => { check(h.split('var c=__cob;').length === 3, 'two components, each with its code', h.slice(-1500)); return h.replace('var c=__cob;', 'throw new Error("no luck");'); });
+    await pair.click('#First'); await pair.click('#Second');
+    same([pair.text('#First'), pair.text('#Second'), pair.errors], ['0', '1', ['First: no luck']], 'a component whose code fails doesn\'t stop the other one, and its name is said');
+    /* Rows with a key move with their fields, and the visitor stays in the one where they are */
+    const rows = await opened('/rows'), field = rows.d.querySelectorAll('input')[2];
+    field.focus(); field.setSelectionRange(1, 1);
+    await rows.click('button');
+    same([[...rows.d.querySelectorAll('input')].map(i => i.value), rows.d.querySelector('input') === field, rows.d.activeElement === field, field.selectionStart, rows.errors], [['30', '20', '10'], true, true, 1, []], 'rows in another order: the field is the same one, with the focus');
+  } finally { streams.forEach(x => x.close()); pages.forEach(p => p.w.close()); await s.stop(); }
 }
 done('The shared pages in use');

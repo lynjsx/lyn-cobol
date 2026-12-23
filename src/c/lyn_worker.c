@@ -5,6 +5,7 @@
 #include "lyn_worker.h"
 #include "lyn_activity.h"
 #include "lyn_cobol_abi.h"
+#include "lyn_cobol_rt.h"
 
 #include <stdatomic.h>
 #include <stdio.h>
@@ -27,41 +28,74 @@ static void end(LynReqCtx *rc, LynVal *req, const char *what) {
     lyn_free(req);
 }
 
+/* The job's program ends the whole process: it has failed, with this reason, and isn't "running" until its lease is over */
+typedef struct { LynApp *app; int64_t id; const char *lease; } Job;
+static void job_cut_off(void *ctx, const char *what) {
+    const Job *j = ctx;
+    if (j->app->db) lyn_db_end_request(j->app->db);
+    lyn_queue_fail(&j->app->queue, j->id, j->lease, what);
+}
+
 bool lyn_work_one_job(LynApp *app) {
     LynVal *job = lyn_queue_pop(&app->queue, LYN_QUEUE_LEASE), *req;
     if (!job) return false;
     int64_t id = lyn_obj_get_int(job, "id", 0);
     const char *type = lyn_obj_get_str(job, "type", ""), *lease = lyn_obj_get_str(job, "lease", "");
     LynReqCtx rc;
-    char err[512] = "", what[160];
+    char err[512] = "", what[160], at[sizeof(rc.threw_at)];
     snprintf(what, sizeof(what), "job %lld (%.100s)", (long long)id, type);
+    Job mine_now = {app, id, lease};
+    LynAtEnd at_end = {job_cut_off, &mine_now, NULL};
     begin(&rc, app, &req, "/_lyn/job");
+    lyn_cobrt_at_end(&at_end);
     LynVal *result = lyn_run_job(&rc, job, err, sizeof(err));
+    lyn_cobrt_went_well(&at_end);
+    memcpy(at, rc.threw_at, sizeof(at));
     end(&rc, req, what);
     bool mine = result ? lyn_queue_complete(&app->queue, id, lease, result) : lyn_queue_fail(&app->queue, id, lease, err);
-    if (!result) fprintf(stderr, "[lyn] %s: %s\n", what, err);
+    if (!result) fprintf(stderr, "[lyn] %s%s: %s\n", at, what, err);
     if (!mine) fprintf(stderr, "[lyn] %s took longer than its lease and another worker has it now: this result is dropped\n", what);
     lyn_free(result);
     lyn_free(job);
     return true;
 }
 
+typedef struct { LynApp *app; LynRunMark *mark; struct timespec since; double *ms; char *err; size_t cap; } Run;
+
+static double ms_of(const Run *r) {
+    struct timespec b;
+    clock_gettime(CLOCK_MONOTONIC, &b);
+    return (double)(int64_t)(((b.tv_sec - r->since.tv_sec) * 1000.0 + (b.tv_nsec - r->since.tv_nsec) / 1e6) * 100 + 0.5) / 100;
+}
+
+/* The task ends the whole process: this was its last run, and why it failed */
+static void run_cut_off(void *ctx, const char *what) {
+    Run *r = ctx;
+    *r->ms = ms_of(r);
+    snprintf(r->err, r->cap, "%s", what);
+    lyn_activity_run_end(r->app, r->mark, *r->ms, what);
+}
+
 bool lyn_run_task(LynApp *app, size_t index, const char *name, double *ms, char *err, size_t cap) {
     LynReqCtx rc;
     LynVal *req;
+    char at[sizeof(rc.threw_at)];
     int status = 200;
-    struct timespec a, b;
     *err = '\0';
     LynRunMark *mark = lyn_activity_run_start(app, index);
-    clock_gettime(CLOCK_MONOTONIC, &a);
+    Run run = {.app = app, .mark = mark, .ms = ms, .err = err, .cap = cap};
+    LynAtEnd at_end = {run_cut_off, &run, NULL};
+    clock_gettime(CLOCK_MONOTONIC, &run.since);
     begin(&rc, app, &req, "/_lyn/schedule");
+    lyn_cobrt_at_end(&at_end);
     LynVal *r = lyn_call_function(&rc, name, NULL, LYN_CALL_SERVER, &status, err, cap);
+    lyn_cobrt_went_well(&at_end);
+    memcpy(at, rc.threw_at, sizeof(at));
     end(&rc, req, name);
-    clock_gettime(CLOCK_MONOTONIC, &b);
-    *ms = (double)(int64_t)(((b.tv_sec - a.tv_sec) * 1000.0 + (b.tv_nsec - a.tv_nsec) / 1e6) * 100 + 0.5) / 100;
+    *ms = ms_of(&run);
     if (!r && !*err) snprintf(err, cap, "The task failed");
     lyn_activity_run_end(app, mark, *ms, r ? NULL : err);
-    if (!r) fprintf(stderr, "[lyn] @Scheduled %s: %s\n", name, err);
+    if (!r) fprintf(stderr, "[lyn] %s@Scheduled %s: %s\n", at, name, err);
     lyn_free(r);
     return r != NULL;
 }

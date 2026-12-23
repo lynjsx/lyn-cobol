@@ -6,6 +6,7 @@
 
 #include <ctype.h>
 #include <libcob.h>
+#include <limits.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -32,6 +33,70 @@ void lyn_mangle_program_id(const char *prog_id, char *out, size_t cap) {
     out[o] = '\0';
 }
 
+static _Thread_local LynAtEnd *tls_at_end = NULL;
+static _Thread_local char tls_what[PATH_MAX + 1100];
+static _Thread_local int tls_running; /* programs of the app, one inside the other */
+
+void lyn_cobrt_at_end(LynAtEnd *mine) { mine->outer = tls_at_end; tls_at_end = mine; tls_what[0] = '\0'; }
+void lyn_cobrt_went_well(LynAtEnd *mine) { tls_at_end = mine->outer; }
+
+/* The file and the line of the statement that runs now. libcob knows only those of what the compiler wrote for cobc (gen,
+ * gen_line); the app's own stand in the compiler's map. False: libcob doesn't know the statement. */
+static bool statement(const char **file, int64_t *line, const char **gen, unsigned *gen_line) {
+    const cob_global *g = cob_get_global_ptr();
+    const cob_module *m = g ? g->cob_current_module : NULL;
+    *gen = m && m->module_stmt && m->module_sources ? m->module_sources[COB_GET_FILE_NUM(m->module_stmt)] : NULL;
+    if (!*gen) return false;
+    *gen_line = COB_GET_LINE_NUM(m->module_stmt);
+    const LynVal *at = tls_cob_ctx && tls_cob_ctx->rc ? lyn_app_source_line(tls_cob_ctx->rc->app, *gen, *gen_line) : NULL;
+    *file = at ? lyn_obj_get_str(at, "file", "") : *gen;
+    *line = at ? lyn_obj_get_int(at, "line", 1) : (int64_t)*gen_line;
+    return true;
+}
+
+const char *lyn_cobrt_place(void) {
+    static _Thread_local char at[PATH_MAX + 32];
+    const char *file, *gen;
+    int64_t line;
+    unsigned gen_line;
+    at[0] = '\0';
+    if (tls_running && statement(&file, &line, &gen, &gen_line)) snprintf(at, sizeof(at), "%s:%lld: ", file, (long long)line);
+    return at;
+}
+
+/* What went wrong, with its place in front, for the terminal and for whoever waits (LynAtEnd) */
+static bool told(const char *why) {
+    const char *file, *gen;
+    int64_t line;
+    unsigned gen_line;
+    if (!statement(&file, &line, &gen, &gen_line)) { snprintf(tls_what, sizeof(tls_what), "%s", why); return false; }
+    char its_own[PATH_MAX + 32]; /* 3.2 has put its file and line in front already */
+    size_t n = (size_t)snprintf(its_own, sizeof(its_own), "%s:%u: ", gen, gen_line);
+    if (strncmp(why, its_own, n) == 0) why += n;
+    snprintf(tls_what, sizeof(tls_what), "%s:%lld: %s", file, (long long)line, why);
+    fprintf(stderr, "[lyn] %s\n", tls_what);
+    return true;
+}
+
+/* libcob calls this before it says itself what is wrong; 0: it needn't any more */
+static int on_error(char *why) { return told(why) ? 0 : 1; }
+
+/* ... and this before it ends the process */
+static int on_end(void) {
+    if (tls_at_end && !tls_what[0]) told("STOP RUN ends the whole process");
+    for (LynAtEnd *e; (e = tls_at_end) != NULL;) { tls_at_end = e->outer; e->fn(e->ctx, tls_what); }
+    return 0;
+}
+
+static void listen_to_libcob(cob_global *g) {
+    static int (*const error)(char *) = on_error;
+    static int (*const end)(void) = on_end;
+    const unsigned char install = 0;
+    g->cob_call_params = 2;
+    cob_sys_error_proc(&install, &error); /* (libcob forgets it after an error) */
+    cob_sys_exit_proc(&install, &end);
+}
+
 int lyn_cobrt_invoke(void *fn_ptr) {
     if (!fn_ptr) return -1;
     typedef int (*CobEntry)(void);
@@ -39,8 +104,10 @@ int lyn_cobrt_invoke(void *fn_ptr) {
     lyn_cobol_lock();
     cob_global *g = cob_get_global_ptr();
     int prev = g ? g->cob_call_params : 0;
-    if (g) g->cob_call_params = 0;
+    if (g) { listen_to_libcob(g); g->cob_call_params = 0; }
+    tls_running++;
     int rc = fn();
+    tls_running--;
     if (g) g->cob_call_params = prev;
     lyn_cobol_unlock();
     return rc;
@@ -88,8 +155,8 @@ static void cob_str_write(char *dst, int32_t cap, const char *src) {
 static void cob_out(char *dst, int32_t cap, const char *src, const char *who) {
     size_t n = src ? strlen(src) : 0;
     if (cap > 0 && n > (size_t)cap) {
-        fprintf(stderr, "[lyn] %s: the answer is %zu characters and the field has room for %d; it is left empty. "
-                        "Make the field longer or select less.\n", who, n, (int)cap);
+        fprintf(stderr, "[lyn] %s%s: the answer is %zu characters and the field has room for %d; it is left empty. "
+                        "Make the field longer or select less.\n", lyn_cobrt_place(), who, n, (int)cap);
         src = src[0] == '[' ? "[]" : "";
     }
     cob_str_write(dst, cap, src);
@@ -222,6 +289,13 @@ int LYN__RPC__ARG__STR(int32_t idx, char *out, int32_t olen) {
     return 0;
 }
 
+static void fails(LynCobolExecCtx *ctx, int status, const char *why) {
+    ctx->has_error = true;
+    ctx->error_status = status;
+    snprintf(ctx->error_msg, sizeof(ctx->error_msg), "%s", why);
+    if (ctx->rc) snprintf(ctx->rc->threw_at, sizeof(ctx->rc->threw_at), "%s", lyn_cobrt_place());
+}
+
 int LYN__RPC__ARG__INT(int32_t idx, int32_t *out) {
     LynCobolExecCtx *ctx = tls_cob_ctx;
     int i = idx - 1;
@@ -229,9 +303,9 @@ int LYN__RPC__ARG__INT(int32_t idx, int32_t *out) {
         int64_t v = lyn_to_int(lyn_arr_get(ctx->rpc_args, (size_t)i));
         *out = cob_int(v);
         if (v != *out && !ctx->has_error) { /* the call fails: 0 isn't what it was called with */
-            ctx->has_error = true;
-            ctx->error_status = 422;
-            snprintf(ctx->error_msg, sizeof(ctx->error_msg), "The number %lld is too large", (long long)v);
+            char why[64];
+            snprintf(why, sizeof(why), "The number %lld is too large", (long long)v);
+            fails(ctx, 422, why);
         }
     }
     return 0;
@@ -274,9 +348,7 @@ int LYN__RPC__THROW(const char *msg, int32_t mlen) {
     LynCobolExecCtx *ctx = tls_cob_ctx;
     if (!ctx) return 0;
     char *s = cob_str_dup(msg, mlen);
-    ctx->has_error = true;
-    ctx->error_status = 400;
-    snprintf(ctx->error_msg, sizeof(ctx->error_msg), "%s", s);
+    fails(ctx, 400, s);
     free(s);
     return 0;
 }
@@ -389,7 +461,7 @@ int LYN__DB__EXEC__SCRIPT(const char *sql, int32_t slen) {
 static LynVal *sql_values(const char *json, const char *sql, bool *whole) {
     LynVal *v = *json == '[' || *json == '{' ? lyn_json_parse(json, NULL, 0) : NULL;
     *whole = v || (*json != '[' && *json != '{');
-    if (!*whole) fprintf(stderr, "[lyn] The values of \"%.80s\" aren't whole JSON, so it didn't run. Is their field too short?\n", sql);
+    if (!*whole) fprintf(stderr, "[lyn] %sThe values of \"%.80s\" aren't whole JSON, so it didn't run. Is their field too short?\n", lyn_cobrt_place(), sql);
     return v;
 }
 
@@ -482,7 +554,7 @@ int LYN__AUTH__LOGIN(const char *ujson, int32_t ulen) {
     char *s = cob_str_dup(ujson, ulen);
     LynVal *u = lyn_json_parse(s, NULL, 0);
     free(s);
-    if (!lyn_req_login(ctx->rc, u)) fprintf(stderr, "[lyn] LYN-AUTH-LOGIN: no account with that id, nobody signed in\n");
+    if (!lyn_req_login(ctx->rc, u)) fprintf(stderr, "[lyn] %sLYN-AUTH-LOGIN: no account with that id, nobody signed in\n", lyn_cobrt_place());
     lyn_free(u);
     return 0;
 }
@@ -620,7 +692,7 @@ int LYN__QUEUE__PUSH(const char *typ, int32_t tlen, const char *pjson, int32_t p
     LynVal *pl = *pj ? lyn_json_parse(pj, NULL, 0) : NULL;
     if (*pj && !pl) {
         if (*pj == '{' || *pj == '[') { /* most likely cut off: the job would run without what it is about */
-            fprintf(stderr, "[lyn] LYN-QUEUE-PUSH: the values for %s aren't whole JSON; the job isn't queued. Make the field longer.\n", t);
+            fprintf(stderr, "[lyn] %sLYN-QUEUE-PUSH: the values for %s aren't whole JSON; the job isn't queued. Make the field longer.\n", lyn_cobrt_place(), t);
             free(t); free(pj);
             return 0;
         }
@@ -846,7 +918,7 @@ static int json_put(char *doc, int32_t dlen, const char *key, LynVal *val, const
     LynVal *o = *d ? lyn_json_parse(d, NULL, 0) : key ? lyn_obj() : lyn_arr();
     free(d);
     if (!o || o->type != (key ? LYN_OBJ : LYN_ARR)) {
-        fprintf(stderr, "[lyn] %s: the field doesn't hold %s; it is left as it was. MOVE SPACES to it first.\n", who, key ? "an object {...}" : "a list [...]");
+        fprintf(stderr, "[lyn] %s%s: the field doesn't hold %s; it is left as it was. MOVE SPACES to it first.\n", lyn_cobrt_place(), who, key ? "an object {...}" : "a list [...]");
         lyn_free(o);
         lyn_free(val);
         return 1;
@@ -908,7 +980,7 @@ int LYN__LIVE__EMIT(const char *ch, int32_t clen, const char *pj, int32_t plen) 
     char *c = cob_str_dup(ch, clen);
     LynVal *p = json_value(pj, plen);
     const char *text = p->type == LYN_STR ? p->u.s.ptr : "";
-    if (*text == '{' || *text == '[') fprintf(stderr, "[lyn] LYN-LIVE-EMIT: what goes to %s isn't whole JSON; it is sent as text. Make the field longer.\n", c);
+    if (*text == '{' || *text == '[') fprintf(stderr, "[lyn] %sLYN-LIVE-EMIT: what goes to %s isn't whole JSON; it is sent as text. Make the field longer.\n", lyn_cobrt_place(), c);
     lyn_live_emit(&ctx->rc->app->live, c, p);
     lyn_free(p);
     free(c);
@@ -979,7 +1051,7 @@ int LYN__VALIDATE(const char *data, int32_t dlen, const char *rules, int32_t rle
     char *d = cob_str_dup(data, dlen), *r = cob_str_dup(rules, rlen);
     LynVal *dv = lyn_json_parse(d, NULL, 0), *rv = lyn_json_parse(r, NULL, 0);
     LynVal *res = dv && rv ? lyn_validate(dv, rv) : NULL;
-    if (!res) { fprintf(stderr, "[lyn] LYN-VALIDATE: the values and the rules must be JSON objects\n"); cob_str_write(out, olen, "{\"_\":\"not checked\"}"); }
+    if (!res) { fprintf(stderr, "[lyn] %sLYN-VALIDATE: the values and the rules must be JSON objects\n", lyn_cobrt_place()); cob_str_write(out, olen, "{\"_\":\"not checked\"}"); }
     else if (lyn_obj_get_bool(res, "valid", false)) cob_str_write(out, olen, "");
     else {
         char *js = lyn_json_stringify(lyn_obj_get(res, "errors"));

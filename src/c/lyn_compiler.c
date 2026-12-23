@@ -2318,7 +2318,7 @@ static void edit_program(LynModule *m, LynVal *p) {
     size_t at = first_need(p, lyn_obj_get(p, "flow"));
     if (at) {
         lynbuf_init(&b);
-        for (size_t i = 0; i < fields->u.o.len; i++) if (BOOL(fields->u.o.entries[i].val, "derived")) bind_code(&b, fields->u.o.entries[i].val, "@");
+        for (size_t i = 0; i < fields->u.o.len; i++) if (BOOL(fields->u.o.entries[i].val, "derived") && !BOOL(fields->u.o.entries[i].val, "occurs")) bind_code(&b, fields->u.o.entries[i].val, "@");
         if (b.len) { lynbuf_putc(&b, '\n'); edit(m, at, at, b.data + 1); }
         lynbuf_free(&b);
     }
@@ -2587,6 +2587,7 @@ static LynCompileResult **compile_all(const char *const *paths, const char *cons
         if (!LEN(out[i]->errors)) for (size_t j = 0; j < LEN(m->progs); j++) edit_program(m, AT(m->progs, j));
         out[i]->line_map = lyn_arr();
         out[i]->cobol_src = write_cobol(m, out[i]->line_map);
+        out[i]->source = m->src.text;
         describe(out[i]);
         out[i]->ok = LEN(out[i]->errors) == 0;
     }

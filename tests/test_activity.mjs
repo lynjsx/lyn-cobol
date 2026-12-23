@@ -255,13 +255,16 @@ try {
   same([(await go('GOES-ON')).status, (await go('GOES-ON')).status, Date.now() - asked < 5000], ['ran', 'ran', true], 'a task is over when its process is, whatever it started goes on');
   // What ends a COBOL program ends the process of the task, not the server
   const before = s.log.length;
-  for (const name of ['CRASHES', 'NO-FILE']) {
+  const placed = (text, why) => new RegExp(`^.*/[\\w.-]+\\.lyncb:(\\d+): ${why}`);
+  for (const [name, why, line] of [['CRASHES', "subscript of 'WS-CELL' out of bounds: 99999999$", 'MOVE "x" TO WS-CELL(WS-I)'], ['NO-FILE', '.*nothing\\.txt', 'OPEN INPUT IN-FILE']]) {
     r = await go(name);
-    same([r.ok, r.status, r.durationMs, r.error], [false, 'failed', null, 'The task ended its process (exit code 1)'], `${name} ends its process`);
-    same((await one(name)).lastRun, { startedAt: (await one(name)).lastRun.startedAt, status: 'failed', durationMs: null, error: 'The task\'s process ended before it finished' }, `${name} in the list`);
+    const [, file, n] = /^(.*\.lyncb):(\d+): /.exec(r.error) || [];
+    same([r.ok, r.status, typeof r.durationMs, placed(r.error, why).test(r.error)], [false, 'failed', 'number', true], `${name} ends its process, and says why: ${r.error}`);
+    check(file && fs.readFileSync(file, 'utf8').split('\n')[n - 1].includes(line), `${name}: the line of the statement`, r.error);
+    same((await one(name)).lastRun, { startedAt: (await one(name)).lastRun.startedAt, status: 'failed', durationMs: r.durationMs, error: r.error }, `${name} in the list`);
   }
   same([(await go('CRASHES')).status, (await go('CRASHES')).status], ['failed', 'failed'], 'right after it ended it can run again');
-  check(!s.log.slice(before).includes('the worker ended') && /error: subscript of/.test(s.log.slice(before)), 'the server went on, and its log says what went wrong', s.log.slice(before));
+  check(!s.log.slice(before).includes('the worker ended') && /\[lyn\] .*\.lyncb:\d+: subscript of/.test(s.log.slice(before)), 'the server went on, and its log says what went wrong', s.log.slice(before));
   same([(await go('OPEN-ONE')).status, await effects('left open')], ['ran', '0'], 'a transaction that it left open is undone');
   same((await go('NIGHTLY')).status, 'ran', 'and the next task writes again');
   // The same twice at once, and another one meanwhile
@@ -272,7 +275,7 @@ try {
   check(both[4].length > 0 && both[4].every(m => m === '600'), 'the mark of a run is private', both[4]);
   same([both[2].running, both[2].lastRun, both[3].json.status], [true, null, 'ran'], 'it is shown as running, and another one runs meanwhile');
   same([await effects('slow'), (await one('SLOW')).running, (await one('SLOW')).lastRun.status], ['1', false, 'ran'], 'it had one effect, and is over');
-  same([(await one('CRASHES')).lastRun.status, (await one('NO-FILE')).lastRun.error], ['failed', 'The task\'s process ended before it finished'], 'those that ended their process are still known after others ran');
+  same([(await one('CRASHES')).lastRun.status, /nothing\.txt/.test((await one('NO-FILE')).lastRun.error)], ['failed', true], 'those that ended their process are still known after others ran');
   // Longer than the answer waits
   const { id } = await one('LONGER'), other = await serve(dir, PORT + 5, { env: { LYN_JOBS: 'off' } }), since = Date.now();
   r = await go('LONGER');
@@ -448,7 +451,7 @@ try {
   const first = await until('the scheduler runs the others', async () => { const t = await one('MINUTE'); return t.lastRun && !t.running && t; });
   same([first.lastRun.status, first.running], ['ran', false], 'a run of the scheduler is in the list');
   await until('all of them', async () => (await one('GIVES-UP')).lastRun && (await one('LEAVES-ONE')).lastRun);
-  same([(await one('GIVES-UP')).lastRun.error, (await one('LEAVES-ONE')).lastRun.status, (await one('ENDS-IT')).lastRun.error], ['no', 'ran', 'The task\'s process ended before it finished'], 'each with its own end');
+  same([(await one('GIVES-UP')).lastRun.error, (await one('LEAVES-ONE')).lastRun.status, /ui\/A\.lyncb:\d+: subscript of 'WS-CELL' out of bounds/.test((await one('ENDS-IT')).lastRun.error)], ['no', 'ran', true], 'each with its own end');
   same(await sql(dir, "SELECT COUNT(*) FROM effects WHERE what = 'half'"), '0', 'a transaction that one leaves open reaches no other');
   await sleep(3000);
   const ends = Number(await sql(dir, "SELECT COUNT(*) FROM effects WHERE what = 'ends it'")), many = minutes() - from + 1;
@@ -492,26 +495,31 @@ try {
   const own = app('activity-accounts', { '.env': 'APP_KEY=0123456789abcdef0123456789abcdef\n', 'ui/pages/Index.lyncb': FILES['ui/pages/Index.lyncb'] }, DATABASE);
   fs.mkdirSync(path.join(own, 'database'));
   await sql(own, "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, email TEXT, role TEXT, password_hash TEXT); INSERT INTO users VALUES (1, 'Ada', 'ada@example.com', 'admin', '')");
-  const console_ = (a, body, cookie = '') => ask(s, `/_lyn/admin${a}`, { method: body ? 'POST' : 'GET', headers: { 'X-Lyn-Admin': '1', 'Content-Type': 'application/json', ...(cookie && { Cookie: cookie }) }, body: body && JSON.stringify(body) });
+  let more = {};
+  const console_ = (a, body, cookie = '') => ask(s, `/_lyn/admin${a}`, { method: body ? 'POST' : 'GET', headers: { 'X-Lyn-Admin': '1', 'Content-Type': 'application/json', ...(cookie && { Cookie: cookie }), ...more }, body: body && JSON.stringify(body) });
   const each = async cookie => { const out = []; for (const [a, body] of [['schema'], ['docs'], ['invoke', { id: 'x' }], ['rbac']]) { const r = await console_(`/api/${a}`, body, cookie); out.push([r.status, r.json.error]); } return out; };
   const title = async () => /<title>(.*?) —/.exec((await console_('')).text)?.[1];
   const all4 = (...x) => [x, x, x, x];
-  for (const production of [false, true]) {
-    const where = production ? 'on a server' : 'in development';
-    s = await serve(own, PORT, { env: { LYN_JOBS: 'off', ...(production && { APP_ENV: 'production' }) } });
+  // The database's own words are for the developer at this computer: somebody elsewhere, who may sign in with the password, only reads that it can't be read
+  for (const [where, env, headers] of [['in development', {}, {}], ['on a server', { APP_ENV: 'production' }, {}], ['in development, through a tunnel', { LYN_ADMIN_PASSWORD: 'a-password-from-the-settings' }, { 'X-Forwarded-For': '192.0.2.7' }]]) {
+    const local = where === 'in development';
+    more = headers;
+    s = await serve(own, PORT, { env: { LYN_JOBS: 'off', ...env } });
     try {
-      const cookie = production ? '' : (await console_('/api/dev-login', { id: 1 })).cookie, open = [[200, undefined], [200, undefined], [404, "Unknown admin action 'x'"], [200, undefined]];
+      const cookie = local ? (await console_('/api/dev-login', { id: 1 })).cookie : '', open = [[200, undefined], [200, undefined], [404, "Unknown admin action 'x'"], [200, undefined]];
       same([await title(), await each()], ['Sign In', all4(401, 'Unauthenticated')], `${where}: an app with accounts asks for a sign-in`);
       if (cookie) same(await each(cookie), open, 'and lets in who has signed in');
       await damage("INSERT INTO sqlite_master (type, name, tbl_name, rootpage, sql) VALUES ('table', 'half', 'half', 0, 'CREATE TABLE half ('); PRAGMA schema_version = 4242;", own);
-      const why = production ? "The database can't be read" : "The database can't be read: malformed database schema (half) - incomplete input";
+      const why = local ? "The database can't be read: malformed database schema (half) - incomplete input" : "The database can't be read";
       same([await title(), await each()], ['Sign In', all4(500, why)], `${where}: a database that can't be read lets nobody in`);
+      check(/SQL: malformed database schema \(half\)/.test(s.log), 'the terminal has the reason', s.log.slice(-400));
       if (cookie) same(await each(cookie), all4(500, why), 'nor who has signed in');
       await damage("DELETE FROM sqlite_master WHERE name = 'half'; PRAGMA schema_version = 4243;", own);
       same([await title(), await each()], ['Sign In', all4(401, 'Unauthenticated')], `${where}: as before when it is well again`);
       if (cookie) same(await each(cookie), open, 'the sign-in from before too');
     } finally { await s.stop(); }
   }
+  more = {};
   // Accounts that the app's own sign-in finds: a view, a name in another case, one with a hyphen, and an id of another name
   for (const [what, auth, make] of [
     ['a view', undefined, 'CREATE VIEW users AS SELECT * FROM people'],

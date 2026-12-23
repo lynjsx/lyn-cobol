@@ -145,6 +145,8 @@ void    lyn_live_free(LynLive *l);
 void    lyn_live_allow_channel(LynLive *l, const char *channel_or_prefix, const char *policy);
 bool    lyn_live_authorize(LynLive *l, const char *channel, const char *user_id, const char *user_role);
 int64_t lyn_live_emit(LynLive *l, const char *channel, const LynVal *payload);
+/* The number of the last event; 0 before the first */
+int64_t lyn_live_last(LynLive *l);
 LynVal *lyn_live_since(LynLive *l, const char *channel, int64_t since_cursor, int64_t *latest_cursor_out);
 void    lyn_live_prune(LynLive *l, size_t keep_max);
 char   *lyn_live_etag(int64_t cursor);

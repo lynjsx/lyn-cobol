@@ -18,8 +18,9 @@
   delete `data/`, and the notices go away. See [Project structure](project-structure.md#upgrading-an-existing-project).
 - **Admin Console:** new pages, the same in every Lyn port: a tab for each group, Access Control and Docs. With a
   users table it asks for a sign-in, of administrators only. `api/call` and `api/rbac/mutate` are gone: the page calls
-  `api/invoke` and the new Access Control actions. `api/export.csv?table=` still gives a table as CSV, for scripts, without password and
-  token columns. `lyncb admin:hash` prints `LYN_ADMIN_PASSWORD_HASH`. `@Admin`'s `label` and `renderer` still work; the new names are `title` and `type`.
+  `api/invoke` and the new Access Control actions. `api/export.csv?table=` still gives a table as CSV, for scripts,
+  without password and token columns. `lyncb admin:hash` prints `LYN_ADMIN_PASSWORD_HASH`. `@Admin`'s `label` and
+  `renderer` still work; the new names are `title` and `type`.
 - **Studio** has the page every Lyn port shares, with the database, the queue, the cache, migrations and the UI kit.
 - **Development tools:** Studio, reloading and the Admin Console without signing in are closed to visitors who come
   [through a tunnel or proxy](security.md#in-development). Sessions of the console's quick sign-in ended.
@@ -28,12 +29,22 @@
 - **Values longer than their field:** a list of SQL values that its field cut is no JSON any more. Such a statement
   doesn't run (`RETURN-CODE` is -1, a query gives no rows) and the log says so; it used to run with NULL for each value.
   `LYN-QUEUE-PUSH` gives -1 for such values.
-- **`LYN-DB-EXEC` with more than one statement** runs none of them: `RETURN-CODE` is -1, and the log says why. It used to run
-  the first and leave out the others without a word. `LYN-DB-EXEC-SCRIPT` runs several.
+- **`LYN-DB-EXEC` with more than one statement** runs none of them: `RETURN-CODE` is -1, and the log says why. It used
+  to run the first and leave out the others without a word. `LYN-DB-EXEC-SCRIPT` runs several.
 - **Numbers** that a `BINARY-LONG` can't hold: `LYN-RPC-ARG-INT` makes the call fail with 422 and "The number ... is too
   large". It used to give the program another number. Read larger ones with `LYN-RPC-ARG-STR`.
-- **Prefilled fields:** a `<textarea value={...}>` in a condition or a row was empty as soon as the page had loaded; it keeps its
-  text now. What a visitor typed before the page's JavaScript ran [stays](forms.md), in an `<input>` too.
+- **Prefilled fields:** a `<textarea value={...}>` in a condition or a row was empty as soon as the page had loaded; it
+  keeps its text now. What a visitor typed before the page's JavaScript ran [stays](forms.md), in an `<input>` too.
+- **Rows with a `key`** keep the focus when they move. A component whose code fails doesn't stop the others.
+  `<script>` and `<base>` in a part that the browser draws [are left out](components.md#markup).
+- **While you work,** an open page shows every change in `ui/`, `lyn.json` and `.env`. It missed those in markup alone,
+  and a static page that got its first state or event did nothing until it was loaded again.
+- **Errors in development:** why the app doesn't compile is shown only in the terminal and in a browser on this
+  computer. Everybody else, also through a tunnel, gets [a plain page with status 500](security.md#in-development). A
+  function or an API gets JSON; it used to be the page.
+- **Mistakes while a program runs,** such as a subscript outside its table, are answered with status 500; the connection
+  was cut before. The terminal names the line of your `.lyncb` file, also for SQL that fails; it was the line of the
+  COBOL made from it. A job that stops this way has failed, and is tried again like any other.
 - **JSON** with half of a surrogate pair (`"\ud800"`) is answered with 400: it is no character.
 - **`.env` and `lyn.json`** that are there but can't be read stop the start. Such an `.env` counted as missing, so the
   app ran in development. An empty `LYN_ENV` doesn't hide `APP_ENV` any more.

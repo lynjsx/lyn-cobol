@@ -8,6 +8,8 @@ const PAGES = ['One', 'Two', 'Three', 'Four', 'Five', 'Six', 'Seven', 'Eight', '
 const answers = (name, above, json) => program(name, '       01 WS-N               PIC 9.', `           CALL "LYN-RPC-RETURN-JSON" USING "${json.replaceAll('"', '""')}"\n           GOBACK.`, above);
 const dir = app('browser-pages', {
   ...Object.fromEntries(PAGES.map(n => [`src/pages/${n}.lyncb`, program(n, '       01 WS-A               PIC X(20)   VALUE "none" IS STATE.', '           RETURN ( <main><p>{WS-A}</p><button onClick={CALL "hello" GIVING WS-A}>ask</button></main> ).')])),
+  'src/pages/Theirs.lyncb': program('Theirs', `       01 WS-N               PIC 9(3)    VALUE 0 IS STATE.
+       01 WS-HTML            PIC X(120)  VALUE '<form><!--theirs--><input name="closest"><input name="parentElement"></form>'.`, '           RETURN ( <main><button onClick={ADD 1 TO WS-N}>{WS-N}</button><article html={WS-HTML} /></main> ).'),
   'src/api.lyncb': [
     program('hello', '       01 WS-N               PIC 9.', '           CALL "LYN-RPC-RETURN-TEXT" USING "hello"\n           GOBACK.', '*> @Public\n'),
     answers('a-table', '*> @Admin(label="Table", renderer="table", group="One")\n', '[{"name":"<b>Ann</b>","n":1},{"name":"Bob","x":null}]'),
@@ -52,6 +54,13 @@ else {
     await page.js(`document.querySelector('button').click()`);
     await page.until(`document.querySelector('p').innerText === 'hello'`, 'and after "back"');
     same([await page.js('location.pathname'), await page.js('__lyn.hmrMode()')], ['/eight', 'push'], '"back" shows the page before, and it listens again');
+
+    // HTML that others wrote: a form has its fields under their names, also under the names of what every element has
+    await page.go(`${base}/theirs`);
+    same(await page.js(`['closest', 'parentElement'].map(n => document.querySelector('form')[n].tagName).join()`), 'INPUT,INPUT', 'a form with fields for names');
+    await page.js(`document.querySelector('button').click()`);
+    await page.until(`document.querySelector('button').innerText === '1'`, 'the page beside such a form').catch(() => {});
+    same([await page.js(`document.querySelector('button').innerText`), page.errors.splice(0)], ['1', []], 'the page beside such a form works');
 
     // The Admin Console: the page every port shares (no accounts here, so it is open to this computer)
     await page.go(`${base}/_lyn/admin`);

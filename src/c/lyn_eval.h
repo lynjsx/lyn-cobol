@@ -7,6 +7,7 @@
 #include "lyn_auth.h"
 #include "lyn_batteries.h"
 #include "lyn_compiler.h"
+#include <limits.h>
 #include <stdbool.h>
 
 #ifdef __cplusplus
@@ -88,14 +89,17 @@ typedef struct {
     LynVal         *services;     /* auto-discovered @Service mesh endpoints */
     char           *layout_comp;  /* e.g. "Layout" if present */
     char           *notfound_comp;/* e.g. "NotFound" if present */
-    char           *error_page;   /* development: the app doesn't compile, every page says why */
+    char           *error_page;   /* development: the app doesn't compile, every page says why to the developer */
+    char           *error_text;   /* the same for who asks for JSON */
     LynVal         *build_errors; /* the same for Studio's Diagnostics, else NULL */
-    char            code_version[17]; /* hash of the sources: tells the browser to fetch the page again */
+    char            code_version[17]; /* hash of the sources, lyn.json and .env: another one tells open pages to load again */
     LynVal         *profiler_reqs;/* recent request timings for Studio */
     pthread_mutex_t mu;
 } LynApp;
 
 void *lyn_app_find_cobol_fn(const LynApp *app, const char *prog_id);
+/* Where a line of a generated .cob file comes from: { file, line } of the app; NULL for a file that isn't generated */
+const LynVal *lyn_app_source_line(const LynApp *app, const char *cob, int64_t line);
 
 /* Per-request execution context */
 typedef struct {
@@ -112,11 +116,13 @@ typedef struct {
     bool        needs_server;
     bool        needs_live;
     LynVal     *used_comps;   /* name -> browser code, of the interactive parts in this response */
+    int64_t     live_from;    /* the number of the last live event before any program of this request read a value */
     int         depth;        /* components in components */
     bool        too_deep;
     bool        dev;          /* this page reloads itself when the source changes */
     bool        inline_js;    /* the runtime's scripts stand in the page itself (Studio's demos: a frame without an address) */
     bool        threw;        /* a component stopped with CALL "LYN-RPC-THROW": the page is without it */
+    char        threw_at[PATH_MAX + 32]; /* "ui/Card.lyncb:12: ", where a program said so last, for the terminal */
     int         retry_after;  /* seconds, after lyn_guard said 429 */
     LynVal     *route_info;   /* for Studio's profiler: {kind, pattern, handler, params} of what answered */
 } LynReqCtx;
@@ -168,6 +174,8 @@ char   *lyn_render_page(LynReqCtx *rc, const char *comp_name, const LynVal *prop
 
 /* Wrap inner HTML in full <!DOCTYPE html> document with 0-byte JS on static pages! */
 char   *lyn_render_document(LynReqCtx *rc, const char *body_html);
+/* The browser runtime's files that the page uses, or with rc->dev all of them */
+void    lyn_render_scripts(const LynReqCtx *rc, LynBuf *b);
 
 #ifdef __cplusplus
 }

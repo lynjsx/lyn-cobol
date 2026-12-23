@@ -21,6 +21,7 @@ typedef struct {
     char      *cobol_src;  /* free-format GnuCOBOL 3.2 */
     LynVal    *line_map;   /* for every line of cobol_src: { file, line } */
     char      *js_src;     /* browser code; "" for a page without interactive parts */
+    const char *source;    /* the file itself, with what its COPY statements bring in (mod's) */
     bool       ok;
     LynVal    *errors;     /* array of { file, line, col, code, message } */
     size_t     parse_errors; /* the first errors[] that came from reading the file, before linking */

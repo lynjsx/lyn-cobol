@@ -2,6 +2,7 @@
 #define _DEFAULT_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #include "lyn_batteries.h"
+#include "lyn_cobol_rt.h"
 #include "lyn_lang.h"
 #include "lyn_runtime_files.h"
 #include "lyn_crypto.h"
@@ -143,7 +144,7 @@ static void check_rule(LynVal *errors, const char *field, const char *rule, cons
     } else if (RULE("in") && arg) { if (!empty && !one_of(arg + 1, sval)) add_verr(errors, field, "Invalid selection."); }
     else {
         snprintf(msg, sizeof(msg), "Unknown rule \"%.80s\".", rule);
-        fprintf(stderr, "[lyn] validation of \"%s\": unknown rule \"%s\"\n", field, rule);
+        fprintf(stderr, "[lyn] %svalidation of \"%s\": unknown rule \"%s\"\n", lyn_cobrt_place(), field, rule);
         add_verr(errors, field, msg);
     }
 #undef RULE
@@ -1260,6 +1261,13 @@ int64_t lyn_live_emit(LynLive *l, const char *channel, const LynVal *payload) {
         lyn_free(l->events);
         l->events = trimmed;
     }
+    int64_t c = l->cursor;
+    pthread_mutex_unlock(&l->mu);
+    return c;
+}
+
+int64_t lyn_live_last(LynLive *l) {
+    pthread_mutex_lock(&l->mu);
     int64_t c = l->cursor;
     pthread_mutex_unlock(&l->mu);
     return c;

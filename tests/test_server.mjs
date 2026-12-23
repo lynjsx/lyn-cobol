@@ -188,10 +188,85 @@ try {
   await until(r => r.text.includes('<b>new 1</b>'), 'B5: changed source is on the page without a restart by hand');
   fs.writeFileSync(file, old.replace('{WS-X}', '{WS-Y}'));
   await until(r => r.status === 500 && r.text.includes('WS-Y'), 'a mistake is shown in the browser');
+  // which file, which line and why: for the developer at this computer, not for who comes through a tunnel
+  const asked = [{}, { 'X-Forwarded-For': '192.0.2.7' }, { Host: 'abc.example-tunnel.dev' }].map(async headers => {
+    const page = await ask(s, '/', { headers: { Accept: 'text/html', ...headers } });
+    const fn = await ask(s, '/_lyn/rpc', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Lyn-Rpc': '1', ...headers }, body: '{"fn":"x","args":[]}' });
+    return [page.status, /src\/Part\.lyncb:\d+: .*WS-Y/.test(page.text), /Part|WS-|lyncb/.test(page.text), /terminal/.test(page.text), fn.status, fn.json?.ok, /src\/Part\.lyncb:\d+: .*WS-Y/.test(fn.json?.error), fn.json?.error === 'Server error'];
+  });
+  same(await Promise.all(asked), [[500, true, true, false, 500, false, true, false], [500, false, false, true, 500, false, false, true], [500, false, false, true, 500, false, false, true]], 'where and what it is, only the developer at this computer reads');
+  check(/src\/Part\.lyncb:\d+: .*WS-Y/.test(s.log), 'the terminal has it', s.log.slice(-400));
   fs.writeFileSync(file, old);
   await until(r => r.status === 200 && r.text.includes('<i>1</i>'), 'and goes away when it is right again');
   hmr.destroy();
 } finally { await s.stop(); }
+
+// ---- a program that goes wrong: which file, and which line of it ----
+const table = `${none}\n       01 WS-T.\n          05 WS-E            PIC 9(3)    OCCURS 3 TIMES.\n       01 WS-I               PIC 9(3)    VALUE 1.\n       01 WS-S               PIC 9(3)    VALUE 0 IS STATE.`;
+const WRONG = '           MOVE WS-E(WS-I) TO WS-N'; // is searched for in the files: the line that has to be named
+const long = '           RETURN ( <main>\n             <ul>\n               {[1, 2].map((n) => (\n                 <li>{n}</li>\n               ))}\n             </ul>\n             <button onClick={ADD 1 TO WS-S}>{WS-S}</button>\n           </main> ).';
+const wrong = app('goes-wrong', {
+  'ui/pages/Index.lyncb': program('Index', none, '           RETURN ( <p>all is well</p> ).'),
+  // after a component of the same file and markup of several lines, both with browser code
+  'ui/pages/two.lyncb': `${program('First', table, long)}\n${program('Two', table, `           MOVE 2 TO WS-I\n           IF WS-S = 5\n${long.slice(0, -1)}\n           END-IF\n           MOVE 7 TO WS-I\n\n${WRONG}\n           RETURN ( <p>{WS-N}</p> ).`)}`,
+  // in a component, below markup of several lines on the page that uses it
+  'ui/pages/shop.lyncb': program('Shop', table, long.replace('<ul>', '<Price at={8} />\n             <ul>')),
+  'ui/Price.lyncb': program('Price', `${table}\n       01 WS-AT              BINARY-LONG VALUE 0.`, `           CALL "LYN-PROP-INT" USING "at" WS-AT\n           MOVE WS-AT TO WS-I\n${WRONG}\n           RETURN ( <b>{WS-N}</b> ).`),
+  // a subscript beside a field that the page keeps: this didn't compile
+  'ui/pages/sum.lyncb': program('Sum', table.replace('PIC 9(3)    OCCURS 3 TIMES', 'PIC 9(3)    VALUE 4 OCCURS 3 TIMES'), '           MOVE 2 TO WS-I\n           ADD WS-E(WS-I) TO WS-S\n           RETURN ( <p>{WS-S}<button onClick={ADD 1 TO WS-S}>+</button><button onClick={CALL "cut" GIVING WS-S}>?</button></p> ).'),
+  'ui/pages/says.lyncb': program('Says', none, '           CALL "LYN-DB-EXEC" USING "DELETE FROM nowhere"\n               "[]"\n           RETURN ( <main>\n             <p>went on</p>\n             <Throws />\n           </main> ).'),
+  'ui/Throws.lyncb': program('Throws', none, '\n           CALL "LYN-RPC-THROW" USING "not today"\n           RETURN ( <b>x</b> ).'),
+  'ui/pages/part.cpy': '      *> a copybook\n           MOVE 9 TO WS-I\n           MOVE WS-E(WS-I) TO WS-N.\n'.replace('      *>', '*>'),
+  'ui/pages/copied.lyncb': program('Copied', table, `           COPY "part.cpy".\n           RETURN ( <p>{WS-N}</p> ).`),
+  'ui/api.lyncb': [
+    program('cut', table, `           MOVE 4 TO WS-I\n${WRONG}\n           GOBACK.`, '*> @Public\n'),
+    program('push', '       01 WS-ID              BINARY-DOUBLE VALUE 0.', '           CALL "LYN-QUEUE-PUSH" USING "broken" "[]" WS-ID\n           CALL "LYN-RES-JSON" USING "{}"\n           GOBACK.', '*> @Endpoint(GET, "/push")\n'),
+    program('broken-job', table, `           CALL "LYN-DB-EXEC" USING "BEGIN IMMEDIATE" "[]"\n           MOVE 5 TO WS-I\n${WRONG.replace('WS-N', 'WS-S')}\n           GOBACK.`, '*> @Job("broken")\n'),
+  ].join('\n'),
+});
+const lineOf = (file, text) => fs.readFileSync(path.join(wrong, file), 'utf8').split('\n').findIndex(l => l.includes(text)) + 1;
+const at = (file, text = WRONG.trim()) => `${path.join(wrong, file)}:${lineOf(file, text)}: `;
+for (const production of [false, true]) {
+  const w = await serve(wrong, PORT, { env: { LYN_JOBS: 'off', ...(production ? { LYN_ENV: 'production', APP_KEY: 'a'.repeat(64) } : {}) } });
+  try {
+    const alive = async () => { for (let i = 0; i < 400; i++) { if ((await ask(w, '/').catch(() => ({}))).status === 200) return true; await sleep(50); } return false; };
+    const tunnel = { 'X-Forwarded-For': '192.0.2.7' };
+    const cases = [['/two', at('ui/pages/two.lyncb'), "subscript of 'WS-E' out of bounds: 7"], ['/shop', at('ui/Price.lyncb'), "subscript of 'WS-E' out of bounds: 8"], ['/copied', at('ui/pages/part.cpy', 'MOVE WS-E'), "subscript of 'WS-E' out of bounds: 9"]];
+    for (const [url, place, why] of production ? cases.slice(0, 1) : cases) for (const headers of [{}, tunnel]) {
+      const before = w.log.length, r = await ask(w, url, { headers }).catch(e => ({ status: e.code, text: '' }));
+      const shown = r.text.replaceAll('&#39;', "'"), here = !production && !headers['X-Forwarded-For'];
+      same([r.status, r.headers?.['cache-control'], r.headers?.['x-content-type-options']], [500, 'no-store', 'nosniff'], `${url}: an answer with 500`);
+      same([shown.includes(`${place}${why}</pre>`), /lyncb|WS-|bounds|\.cpy|Lyn error/.test(shown)], [here, here], `${url}: file, line and reason, for the developer at this computer only`);
+      check(await alive(), 'the site answers again', w.log.slice(-400));
+      const said = w.log.slice(before);
+      check(said.includes(`[lyn] ${place}${why}\n`) && !/error: subscript/.test(said), `${url}: the terminal names the app's file and line, once`, said);
+    }
+    // a function gets JSON
+    for (const headers of production ? [{}] : [{}, tunnel]) {
+      const r = await rpc(w, 'cut', [], '', headers).catch(e => ({ status: e.code }));
+      same([r.status, r.json], [500, { ok: false, error: production || headers['X-Forwarded-For'] ? 'Server error' : `${at('ui/api.lyncb')}subscript of 'WS-E' out of bounds: 4` }], 'a function that goes wrong answers JSON');
+      await alive();
+    }
+    const head = await raw(w, 'HEAD /two HTTP/1.1\r\nHost: localhost\r\n\r\n');
+    check(status(head) === 500 && head.endsWith('\r\n\r\n'), 'HEAD: the head only', head);
+    await alive();
+    if (production) continue;
+    const sum = await ask(w, '/sum');
+    check(sum.status === 200 && />4</.test(sum.text.replace(/<!--.*?-->/g, '')) && !/WS-E/.test(sum.text), 'a subscript in the start value of a kept field', sum.text.slice(0, 400));
+    const before = w.log.length;
+    check((await ask(w, '/says')).text.includes('went on'), 'a failed statement and a part that throws don\'t end the page');
+    const said = w.log.slice(before);
+    check(said.includes(`[lyn] ${at('ui/pages/says.lyncb', 'DELETE FROM nowhere')}SQL: no such table: nowhere in: DELETE`), 'a failed SQL statement: the line of its CALL', said);
+    check(said.includes(`[lyn] ${at('ui/Throws.lyncb', 'LYN-RPC-THROW')}Throws: not today\n`), 'a part that throws: where', said);
+    // a job that ends its process has failed, and says why
+    await ask(w, '/push');
+    const work = await run(['queue:work', wrong, '--once']);
+    const why = `${at('ui/api.lyncb', 'MOVE WS-E(WS-I) TO WS-S')}subscript of 'WS-E' out of bounds: 5`;
+    check(work.code !== 0 && work.out.includes(`[lyn] ${why}\n`), 'queue:work ends with it', work.out);
+    const job = (await run(['-batch', path.join(wrong, 'data/app.sqlite'), "SELECT status || '|' || attempts || '|' || lease || '|' || last_error FROM lyn_jobs"], { bin: 'sqlite3' })).out.trim();
+    same(job, `pending|1||${why}`, 'the job waits for its next try, with the reason, although it left a transaction open');
+  } finally { await w.stop(); }
+}
 
 // ---- the server's own start ----
 const taken = await serve(dir, PORT, { env: { LYN_JOBS: 'off' } });

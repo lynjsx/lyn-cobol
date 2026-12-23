@@ -55,7 +55,10 @@ Nobody, until `LYN-LIVE-ALLOW` says so:
 
 ## Good to know
 
-- The browser asks every few seconds. Other programs can read a stream at `/_lyn/live?channel=score&stream=1`. To go on after a break, add `&since=` with the `id` of the last event.
+- The browser asks every few seconds. Other programs can read a stream at `/_lyn/live?channel=score&stream=1`. To go on
+  after a break, add `&since=` with the `id` of the last event.
+- A value goes out at once, also in a transaction. Send it after the `COMMIT`: else open pages show what a `ROLLBACK`
+  takes back.
 - Pages that are open while the server starts again go on with the next event. Events they haven't asked for by then are lost.
 - The value is not stored. For a new visitor, read the current one from the database in the page.
 - [Studio](studio.md#activity) shows the channels and the last events, and can send one.

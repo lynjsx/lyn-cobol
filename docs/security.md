@@ -89,8 +89,14 @@ cloudflared others see the app but none of these tools. To show them the Admin C
 The console's quick sign-in is one click on an administrator's account, without a password. It is there while nothing
 else says who may come in: no `LYN_ADMIN_PASSWORD` or its hash, no `LYN_ADMIN_TOKEN`, no `admin.ability` in `lyn.json`.
 It needs the address `localhost`, a name that ends in `.localhost`, or `127.0.0.1`: a name of `LYN_ADMIN_HOSTS` may be a
-tunnel's, so the page then says where the quick sign-in works. Its session, in the app too, works only on this computer. It ends when one of these is set, or
-when the account's password or role changes.
+tunnel's, so the page then says where the quick sign-in works. Its session, in the app too, works only on this
+computer. It ends when one of these is set, or when the account's password or role changes.
+
+**Errors:** the file, the line and the reason when the app doesn't compile or a program stops at a mistake (a
+subscript outside its table), and what the database said when the Admin Console can't read it, are shown to a browser
+on this computer, by the same rule, and always stand in the terminal of `lyncb serve`. Everybody else gets what
+production gives: status 500 without details. The page says where you find the reason. Passwords and keys in such a
+text are hidden, for you too. What a program says with `LYN-RPC-THROW` is for its visitors, wherever they are.
 
 ## In production
 

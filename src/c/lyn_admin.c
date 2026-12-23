@@ -68,26 +68,27 @@ static void fail_masked(const LynApp *app, LynHttpResponse *resp, int status, co
     free(m);
 }
 
-/* What the database said is only for developers */
-static void fail_db(const LynApp *app, LynHttpResponse *resp, const char *what, const char *why) {
+/* What the database said is for the developer at this computer, as Studio is; the server's log has it for every request */
+static void fail_db(const LynReqCtx *rc, LynHttpResponse *resp, const char *what, const char *why) {
     char msg[700];
-    bool tell = !lyn_env_is_prod(&app->env) && why && *why;
+    bool tell = why && *why && lyn_http_dev_allowed(rc->app, rc->req, NULL, 0);
     snprintf(msg, sizeof(msg), "%s%s%s", what, tell ? ": " : "", tell ? why : "");
-    fail_masked(app, resp, 500, msg);
+    fail_masked(rc->app, resp, 500, msg);
 }
 
 /* Who somebody is stands in the database, sessions too: when it can't be read nobody comes in, and it is said why */
-static bool database_down(const LynApp *app, LynHttpResponse *resp) {
-    if (!app->db || !lyn_db_unreadable(app->db)) return false;
-    fail_db(app, resp, "The database can't be read", app->db->last_err);
+static bool database_down(const LynReqCtx *rc, LynHttpResponse *resp) {
+    LynDb *db = rc->app->db;
+    if (!db || !lyn_db_unreadable(db)) return false;
+    fail_db(rc, resp, "The database can't be read", db->last_err);
     return true;
 }
 
 /* A list that is short of what couldn't be read isn't shown: the page would save it like that. failures: the number before */
-static bool reads_failed(const LynApp *app, LynHttpResponse *resp, unsigned failures) {
+static bool reads_failed(const LynReqCtx *rc, LynHttpResponse *resp, unsigned failures) {
     const char *why;
     if (lyn_db_read_failures(&why) == failures) return false;
-    fail_db(app, resp, "The database can't be read", why);
+    fail_db(rc, resp, "The database can't be read", why);
     return true;
 }
 
@@ -467,7 +468,7 @@ static bool admin_call(LynReqCtx *rc, LynHttpResponse *resp) {
 }
 
 static void unauthenticated(const LynApp *app, LynReqCtx *rc, LynHttpResponse *resp, bool api) {
-    if (api) { if (!database_down(app, resp)) fail(resp, 401, "Unauthenticated"); }
+    if (api) { if (!database_down(rc, resp)) fail(resp, 401, "Unauthenticated"); }
     else login_page(app, rc, resp, is_method(rc, "HEAD"));
 }
 
@@ -565,7 +566,7 @@ static void api_login(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
 
     const LynVal *b = body_of(rc);
     if (wrong_type(resp, b, "email", true) || wrong_type(resp, b, "username", true) || wrong_type(resp, b, "password", false)) return;
-    if (database_down(app, resp)) return;
+    if (database_down(rc, resp)) return;
     const LynVal *idv = lyn_obj_get(b, "email");
     if (!idv || idv->type == LYN_NULL || (idv->type == LYN_STR && !idv->u.s.len)) idv = lyn_obj_get(b, "username");
     const LynVal *pwv = lyn_obj_get(b, "password");
@@ -673,7 +674,7 @@ static void api_logout(LynReqCtx *rc, LynHttpResponse *resp) {
 static void api_dev_login(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
     if (!is_method(rc, "POST")) { not_allowed(resp, "POST"); return; }
     if (!dev_login_allowed(app, rc)) { fail(resp, 403, "Quick admin picker is only available on localhost in development"); return; }
-    if (wrong_type(resp, body_of(rc), "id", true) || database_down(app, resp)) return;
+    if (wrong_type(resp, body_of(rc), "id", true) || database_down(rc, resp)) return;
     const LynVal *idv = lyn_obj_get(body_of(rc), "id");
     char *id = idv && (idv->type == LYN_STR || idv->type == LYN_INT) ? lyn_to_cstr_alloc(idv) : lyn_strdup("");
     if (!*id) { free(id); fail(resp, 422, "Specify an admin account id"); return; }
@@ -1313,9 +1314,9 @@ static bool grantable(LynApp *app, LynReqCtx *rc, const LynVal *keys, LynHttpRes
     return ok; /* (keys may be short of what couldn't be read: then lyn_rbac_end keeps nothing) */
 }
 
-static bool need_db(LynApp *app, LynHttpResponse *resp) {
-    if (!app->db) fail(resp, 422, "Access Control needs a database: set \"database\" in lyn.json");
-    else if (!database_down(app, resp)) return true;
+static bool need_db(const LynReqCtx *rc, LynHttpResponse *resp) {
+    if (!rc->app->db) fail(resp, 422, "Access Control needs a database: set \"database\" in lyn.json");
+    else if (!database_down(rc, resp)) return true;
     return false;
 }
 
@@ -1344,9 +1345,9 @@ static const LynVal *rbac_body(LynReqCtx *rc, LynHttpResponse *resp) {
 }
 
 /* What is checked is still so when it is changed: check and change are one transaction, from here to end_change */
-static bool begin_change(LynApp *app, LynHttpResponse *resp) {
-    if (lyn_rbac_begin(app->db)) return true;
-    fail_db(app, resp, "Nothing was saved", lyn_rbac_error());
+static bool begin_change(const LynReqCtx *rc, LynHttpResponse *resp) {
+    if (lyn_rbac_begin(rc->app->db)) return true;
+    fail_db(rc, resp, "Nothing was saved", lyn_rbac_error());
     return false;
 }
 
@@ -1368,13 +1369,13 @@ static void end_change(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp, const 
     }
     lyn_free(value);
     lyn_rbac_end(app->db, false);
-    if (lyn_rbac_error()) fail_db(app, resp, "Nothing was saved", lyn_rbac_error());
+    if (lyn_rbac_error()) fail_db(rc, resp, "Nothing was saved", lyn_rbac_error());
     else if (err) fail(resp, 422, err);
 }
 
 static void api_rbac(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
     if (!is_method(rc, "GET")) { not_allowed(resp, "GET"); return; }
-    if (app->db && !need_db(app, resp)) return;
+    if (app->db && !need_db(rc, resp)) return;
     unsigned failures = lyn_db_read_failures(NULL);
     LynVal *o = lyn_obj();
     lyn_obj_set_bool(o, "ok", true);
@@ -1383,7 +1384,7 @@ static void api_rbac(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
     lyn_obj_set(o, "roles", lyn_rbac_roles(app->db));
     lyn_obj_set(o, "groups", lyn_rbac_groups(app->db));
     lyn_obj_set(o, "users", lyn_rbac_users(app));
-    if (reads_failed(app, resp, failures)) lyn_free(o);
+    if (reads_failed(rc, resp, failures)) lyn_free(o);
     else reply(resp, 200, o);
 }
 
@@ -1399,10 +1400,10 @@ static void api_rbac_permissions(LynApp *app, LynReqCtx *rc, LynHttpResponse *re
     if (!del && !is_method(rc, "POST")) { not_allowed(resp, "POST, DELETE"); return; }
     const LynVal *b = del ? body_of(rc) : rbac_body(rc, resp);
     if (!del && !b) return;
-    if (!need_db(app, resp)) return;
+    if (!need_db(rc, resp)) return;
     char *key = lyn_trim_alloc(!del || (b && lyn_obj_has(b, "key")) ? lyn_obj_get_str(b, "key", "") : lyn_obj_get_str(lyn_obj_get(rc->req, "query"), "key", ""));
     if (del && !*key) fail(resp, 400, "Permission key is required");
-    else if (begin_change(app, resp)) {
+    else if (begin_change(rc, resp)) {
         char err[400] = "";
         LynVal *keys = lyn_arr(), *done = NULL;
         lyn_arr_push(keys, lyn_str(key));
@@ -1425,7 +1426,7 @@ static void api_rbac_roles(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
     if (!del && !b) return;
     int64_t id = del ? delete_id(rc) : lyn_as_int(lyn_obj_get(b, "id"), 0);
     if (del && id <= 0) { fail(resp, 400, "Role id is required"); return; }
-    if (!need_db(app, resp) || !begin_change(app, resp)) return;
+    if (!need_db(rc, resp) || !begin_change(rc, resp)) return;
     /* whoever changes a role changes it for all that have it: they need what it had and what it gets */
     char err[400] = "";
     LynVal *keys = lyn_arr(), *old = lyn_rbac_role(app->db, id), *done = NULL;
@@ -1449,7 +1450,7 @@ static void api_rbac_groups(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
     if (!del && !b) return;
     int64_t id = del ? delete_id(rc) : lyn_as_int(lyn_obj_get(b, "id"), 0);
     if (del && id <= 0) { fail(resp, 400, "User group id is required"); return; }
-    if (!need_db(app, resp) || !begin_change(app, resp)) return;
+    if (!need_db(rc, resp) || !begin_change(rc, resp)) return;
     /* what the group's roles say, and what they said before */
     char err[400] = "";
     LynVal *keys = lyn_arr(), *old = id > 0 ? lyn_rbac_group(app->db, id) : NULL, *done = NULL;
@@ -1473,11 +1474,11 @@ static void api_rbac_inspect(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) 
     const LynVal *q = lyn_obj_get(rc->req, "query");
     char *uid = lyn_trim_alloc(lyn_obj_get_str(q, "userId", ""));
     if (!*uid) { free(uid); fail(resp, 400, "Specify userId"); return; }
-    if (app->db && !need_db(app, resp)) { free(uid); return; }
+    if (app->db && !need_db(rc, resp)) { free(uid); return; }
     char *check = lyn_trim_alloc(lyn_obj_get_str(q, "check", ""));
     unsigned failures = lyn_db_read_failures(NULL);
     LynVal *o = lyn_rbac_inspect(app, uid, check);
-    if (reads_failed(app, resp, failures)) lyn_free(o);
+    if (reads_failed(rc, resp, failures)) lyn_free(o);
     else if (o) reply(resp, 200, o);
     else {
         char msg[300];
@@ -1493,7 +1494,7 @@ static void api_rbac_inspect(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) 
 static void api_export_csv(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
     if (!is_method(rc, "GET")) { not_allowed(resp, "GET"); return; }
     if (!app->db) { fail(resp, 400, "Database is not connected"); return; }
-    if (database_down(app, resp)) return;
+    if (database_down(rc, resp)) return;
     const char *t = lyn_obj_get_str(lyn_obj_get(rc->req, "query"), "table", "");
     bool valid = *t && strlen(t) <= 64 && strcmp(t, "lyn_sessions") != 0;
     for (const char *p = t; *p && valid; p++) valid = isalnum((unsigned char)*p) || *p == '_';
@@ -1509,7 +1510,7 @@ static void api_export_csv(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
     snprintf(sql, sizeof(sql), "SELECT * FROM \"%s\" LIMIT 5000", t);
     unsigned failures = lyn_db_read_failures(NULL);
     LynVal *rows = lyn_db_query(app->db, sql, NULL);
-    if (reads_failed(app, resp, failures)) { lyn_free(rows); return; }
+    if (reads_failed(rc, resp, failures)) { lyn_free(rows); return; }
     lyn_db_drop_secrets(rows);
     char *csv = lyn_csv_from_rows(rows);
     lyn_free(rows);

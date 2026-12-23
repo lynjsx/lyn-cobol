@@ -17,6 +17,8 @@ extern bool (*lyn_app_before_load)(const char *root_dir, char *why, size_t cap);
  * *errors_out (free it) says what: array of { code, file, line, message }. */
 LynApp *lyn_app_load(const char *root_dir, LynVal **errors_out);
 LynApp *lyn_app_broken(const char *root_dir, const LynVal *errors);
+/* The page that tells the developer about an error; it reloads when a file changes. Free it */
+char *lyn_error_page(const char *title, const char *text);
 void    lyn_app_free(LynApp *app);
 /* Compiles only, down to the shared library: touches no data of the app */
 bool    lyn_app_build(const char *root_dir, LynVal **errors_out);

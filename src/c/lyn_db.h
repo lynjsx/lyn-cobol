@@ -10,6 +10,7 @@
 extern "C" {
 #endif
 
+/* A statement has read this table, or written it: in a transaction that is told after its COMMIT, and never after a ROLLBACK */
 typedef void (*LynDbTableHook)(const char *table, bool is_write, void *userdata);
 
 typedef struct {
@@ -18,6 +19,8 @@ typedef struct {
     pthread_mutex_t mu;
     LynDbTableHook  hook;
     void           *hook_ud;
+    LynVal         *held;          /* the tables that the open transaction has written, for the hook */
+    bool            rolled_back;   /* the transaction that they were written in */
     LynVal         *query_log;     /* profiler ring buffer (dev) */
     bool            log_queries;
     bool            quiet;         /* no log line for a failing statement (tests that mean it to fail) */

@@ -81,10 +81,10 @@ file the list starts empty.
 **Schedules** shows every [`@Scheduled`](queue-and-schedule.md#by-the-clock) program, when it runs next, and how its
 last run went. **Run now** runs one, due or not:
 
-- in a process of its own: nobody is signed in and there is no request. A program that ends with an error of the
-  COBOL runtime (a subscript out of range, a file that isn't there) doesn't take the server along; the list says that
-  its process ended. What it `DISPLAY`s is in the terminal of `lyncb serve`. An app with `"database": ":memory:"`
-  can't use it: that process has a memory of its own.
+- in a process of its own: nobody is signed in and there is no request. A program that ends with an error of the COBOL
+  runtime (a subscript out of range, a file that isn't there) doesn't take the server along; the list names the file,
+  the line and the reason. What it `DISPLAY`s is in the terminal of `lyncb serve`. An app with `"database":
+  ":memory:"` can't use it: that process has a memory of its own.
 - It doesn't count as the run of this minute. It is refused while the program runs, in the server or by another
   **Run now**.
 - After three seconds the page goes on, and the result is in the list later.

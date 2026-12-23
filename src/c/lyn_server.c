@@ -5,6 +5,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "lyn_http.h"
 #include "lyn_cobol_abi.h"
+#include "lyn_cobol_rt.h"
 
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -504,6 +505,17 @@ static void run_stream(Conn *c, LynVal *req, const LynHttpResponse *resp) {
     atomic_fetch_sub(&srv->streams, 1);
 }
 
+static bool is_head(const LynVal *req) { return strcmp(lyn_obj_get_str(req, "method", ""), "HEAD") == 0; }
+
+/* The program that was to answer ends this process: the visitor still gets an answer. (Another worker starts then, lyn_serve.c) */
+typedef struct { const Conn *c; const LynVal *req; } Asked;
+static void cut_off(void *ctx, const char *what) {
+    const Asked *a = ctx;
+    LynHttpResponse resp;
+    lyn_http_cut_off(a->c->srv->app, a->req, what, &resp);
+    send_response(a->c->fd, &resp, is_head(a->req));
+}
+
 static void *connection_thread(void *arg) {
     Conn *c = (Conn *)arg;
     LynVal *req = NULL;
@@ -512,9 +524,13 @@ static void *connection_thread(void *arg) {
         send_error(c->fd, status);
     } else if (status == 0) {
         LynHttpResponse resp;
+        Asked asked = {c, req};
+        LynAtEnd at_end = {cut_off, &asked, NULL};
+        lyn_cobrt_at_end(&at_end);
         lyn_http_handle(c->srv->app, req, &resp);
+        lyn_cobrt_went_well(&at_end);
         if (resp.stream) { keep_reserved(c, 0); run_stream(c, req, &resp); }
-        else send_response(c->fd, &resp, strcmp(lyn_obj_get_str(req, "method", ""), "HEAD") == 0);
+        else send_response(c->fd, &resp, is_head(req));
         lyn_http_resp_free(&resp);
     }
     lyn_free(req);

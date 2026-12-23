@@ -645,6 +645,39 @@ static void test_paths(void) {
     rm_rf(TMP "/paths");
 }
 
+/* Where a mistake is, and what it is, is for the developer at this computer: everybody else, also behind a tunnel that ends on
+ * this computer, gets what production gives, and reads where the developer finds it. told: what only the developer reads */
+static void ask_broken(LynApp *b, const char *const *told, const char *what) {
+    static const char *const HERE[][5] = {{NULL}, {"_ip", "::1", "Host", "[::1]:8080", NULL}, {"X-Forwarded-For", "127.0.0.1", NULL}};
+    static const char *const AWAY[][5] = {{"_ip", "192.0.2.7", NULL}, {"X-Forwarded-For", "192.0.2.7", NULL}, {"Host", "shop.example", NULL}, {"_ip", "192.0.2.7", "X-Forwarded-For", "127.0.0.1", NULL}};
+    static const struct { const char *method, *url, *accept; bool json; } ASK[] = {
+        {"GET", "/", NULL, false}, {"GET", "/orders", "text/html,application/xhtml+xml,*/*;q=0.8", false}, {"GET", "/api/orders", "*/*", false}, {"POST", "/orders", "text/html", false},
+        {"GET", "/_lyn/admin", "text/html", false}, {"GET", "/api/orders", "application/json", true}, {"PUT", "/api/orders", NULL, true}, {"POST", "/_lyn/rpc", "application/json", true},
+        {"GET", "/_lyn/live?channels=news", NULL, true}, {"GET", "/_lyn/admin/api/schema", "*/*", true}, {"POST", "/_lyn/admin/api/login", NULL, true}};
+    const size_t here = sizeof(HERE) / sizeof(*HERE), away = sizeof(AWAY) / sizeof(*AWAY);
+    for (int prod = 0; prod < 2; prod++) {
+        b->env.is_prod = prod;
+        for (size_t i = 0; i < sizeof(ASK) / sizeof(*ASK); i++)
+            for (size_t v = 0; v < here + away; v++) {
+                bool local = v < here && !prod;
+                const char *h[12];
+                size_t n = 0;
+                for (const char *const *k = v < here ? HERE[v] : AWAY[v - here]; *k; k++) h[n++] = *k;
+                if (ASK[i].accept) { h[n++] = "Accept"; h[n++] = ASK[i].accept; }
+                h[n] = NULL;
+                R r = go(b, ASK[i].method, ASK[i].url, strcmp(ASK[i].method, "GET") == 0 ? NULL : "{\"fn\":\"add\",\"args\":[]}", NULL, h);
+                size_t said = 0, all = 0;
+                for (; told[all]; all++) said += (ASK[i].json ? strstr(err_of(&r), told[all]) : strstr(r.body, told[all])) != NULL;
+                bool shape = ASK[i].json ? r.json && r.json->type == LYN_OBJ && r.json->u.o.len == 2 && lyn_obj_get(r.json, "ok") : !r.json && strstr(r.body, "<!DOCTYPE html>") != NULL;
+                bool plain = ASK[i].json ? strcmp(err_of(&r), "Server error") == 0 : strstr(r.body, "500 Server error") && (strstr(r.body, "in the terminal of this server") != NULL) == !prod;
+                CHECK(r.status == 500 && shape && (local ? said == all && !plain : !said && plain) && strcmp(lyn_obj_get_str(r.headers, "Cache-Control", ""), "no-store") == 0,
+                      "%s: %s %s for %s (%s %s)%s: %d %.300s", what, ASK[i].method, ASK[i].url, local ? "the developer" : "somebody else", h[0] ? h[0] : "-", h[0] ? h[1] : "-", prod ? " in production" : "", r.status, r.body);
+                done(&r);
+            }
+    }
+    b->env.is_prod = false;
+}
+
 /* lyn_app_load with a broken lyn.json says so, and loads nothing */
 static void test_broken_config(void) {
     printf("[3] a broken lyn.json\n");
@@ -668,7 +701,7 @@ static void test_broken_config(void) {
     }
     /* Studio still answers for an app that doesn't compile: its Diagnostics say why */
     put(TMP "/broken/lyn.json", "{\"name\": \"Broken\"}");
-    put(TMP "/broken/ui/pages/Index.lyncb", "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. Index.\n       PROCEDURE DIVISION.\n           RETURN ( <p>x</b> ).\n       END PROGRAM Index.\n");
+    put(TMP "/broken/ui/pages/Index.lyncb", "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. Index.\n       PROCEDURE DIVISION.\n           RETURN ( <p>{WS-NOWHERE}</p> ).\n       END PROGRAM Index.\n");
     LynVal *errs = NULL;
     LynApp *a = lyn_app_load(TMP "/broken", &errs);
     CHECK(!a && lyn_arr_len(errs) > 0, "a page that doesn't compile: no app");
@@ -676,6 +709,25 @@ static void test_broken_config(void) {
     R r = go(b, "GET", "/", NULL, NULL, NULL);
     CHECK(r.status == 500 && strstr(r.body, "This app doesn't compile"), "its pages say it doesn't compile");
     done(&r);
+    ask_broken(b, (const char *const[]){"ui/pages/Index.lyncb:4: ", "WS-NOWHERE", "This app doesn't compile", NULL}, "a page that doesn't compile");
+    /* what a message quotes is shown without the app's secrets, to the developer too */
+    LynVal *secret = json_of("[{\"file\":\"ui/Start.lyncb\",\"line\":7,\"code\":\"X\",\"message\":\"postgres://shop:geheim-wort@db.example/shop <said> no to 0123456789abcdef0123456789abcdef0123456789abcdef\"},"
+                             "{\"file\":\"\",\"line\":1,\"code\":\"X\",\"message\":\"and one without a file\"}]");
+    LynApp *m = lyn_app_broken(TMP "/broken", secret);
+    ask_broken(m, (const char *const[]){"ui/Start.lyncb:7: ", "@db.example/shop ", " no to ", "and one without a file", NULL}, "a message with a password in it");
+    r = go(m, "GET", "/", NULL, NULL, NULL);
+    CHECK(!strstr(r.body, "geheim") && !strstr(r.body, "0123456789") && strstr(r.body, "&lt;said&gt;") && !strstr(r.body, "<said>"), "the page hides the password and the key: %s", r.body);
+    done(&r);
+    r = go(m, "POST", "/_lyn/rpc", "{}", NULL, NULL);
+    CHECK(!strstr(r.body, "geheim") && !strstr(r.body, "0123456789") && err_of(&r)[strlen(err_of(&r)) - 1] == 'e', "and so does a function's answer: %s", r.body);
+    done(&r);
+    lyn_app_free(m);
+    lyn_free(secret);
+    LynVal *none = lyn_arr();
+    m = lyn_app_broken(TMP "/broken", none);
+    CHECK(status_of(m, "GET", "/", NULL, NULL, NULL) == 500 && status_of(m, "POST", "/_lyn/rpc", "{}", NULL, NULL) == 500, "without a reason it is a 500 as well");
+    lyn_app_free(m);
+    lyn_free(none);
     r = go(b, "GET", "/_lyn/studio/api/diagnostics", NULL, NULL, NULL);
     CHECK(r.status == 200 && lyn_arr_len(lyn_obj_get(r.json, "problems")) > 0, "Studio's Diagnostics list the problem: %s", r.body);
     done(&r);
@@ -685,6 +737,21 @@ static void test_broken_config(void) {
     r = go(b, "GET", "/_lyn/studio/api/overview", NULL, NULL, NULL);
     CHECK(r.status == 200 && lyn_obj_get_int(r.json, "pagesCount", -1) == 0, "and the overview: %s", r.body);
     done(&r);
+    /* and every other page of Studio: what needs the database says that there is none */
+    static const struct { const char *action, *body; int status; const char *has; } EACH[] = {
+        {"routes", NULL, 200, "\"pages\":[]"}, {"services", NULL, 200, "\"services\":[]"}, {"middlewares", NULL, 200, "\"global\":[]"}, {"impersonation", NULL, 200, "\"accounts\":[]"},
+        {"db/tables", NULL, 200, "\"connected\":false"}, {"migrations", NULL, 200, "\"connected\":false"}, {"queue", NULL, 200, "\"connected\":false"}, {"live", NULL, 200, "\"channels\":[]"},
+        {"schedules", NULL, 200, "\"tasks\":[]"}, {"mail", NULL, 200, "\"messages\":[]"}, {"cache", NULL, 200, "\"entries\":[]"}, {"profiler", NULL, 200, "\"entries\":[]"}, {"ui/catalog", NULL, 200, "\"catalog\":["},
+        {"live/send", "{\"channel\":\"news\",\"payload\":\"1\"}", 200, "\"ok\":true"}, {"live", NULL, 200, "\"news\""}, {"schedules/run", "{\"id\":\"0:X\"}", 404, "No task"}, {"mail/clear", "{}", 200, "\"ok\":true"},
+        {"cache/flush", "{}", 200, "\"ok\":true"}, {"queue/work", "{}", 400, "not connected"}, {"db/query", "{\"sql\":\"SELECT 1\"}", 400, "not connected"}, {"migrations/run", "{}", 400, "not connected"},
+        {"impersonation/start", "{\"id\":1}", 404, "no such account"}, {"profiler/clear", "{}", 200, "\"ok\":true"}};
+    for (size_t i = 0; i < sizeof(EACH) / sizeof(*EACH); i++) {
+        char url[80];
+        snprintf(url, sizeof(url), "/_lyn/studio/api/%s", EACH[i].action);
+        r = go(b, EACH[i].body ? "POST" : "GET", url, EACH[i].body, NULL, STUDIO);
+        CHECK(r.status == EACH[i].status && strstr(r.body, EACH[i].has), "Studio of an app that doesn't compile: %s: %d %.200s", EACH[i].action, r.status, r.body);
+        done(&r);
+    }
     lyn_app_free(b);
     lyn_free(errs);
     rm_rf(TMP "/broken");
@@ -3031,16 +3098,18 @@ static void test_admin_rbac_unreadable(LynApp *app, const char *sam) {
         {"GET", "/_lyn/admin/api/rbac", NULL, "The database can't be read: integer overflow"}, {"GET", "/_lyn/admin/api/rbac/inspect?userId=2", NULL, "The database can't be read: integer overflow"},
         {"GET", "/_lyn/admin/api/rbac/inspect?userId=2&check=reports.see", NULL, "The database can't be read: integer overflow"},
         {"GET", "/_lyn/admin/api/export.csv?table=lyn_roles", NULL, "The database can't be read: integer overflow"}};
-    for (int prod = 0; prod < 2; prod++) {
+    /* why the database fails is for the developer at this computer */
+    static const char *const WHO[] = {"", ", in production", ", from elsewhere", ", through a tunnel"};
+    for (int who = 0; who < 4; who++) {
         lyn_db_exec_script(app->db, "ALTER TABLE lyn_roles RENAME TO roles_kept; CREATE VIEW lyn_roles AS SELECT name, label, description, abs(-9223372036854775807 - (rid > 0)) AS rid FROM roles_kept");
         app->db->quiet = true;
-        app->env.is_prod = prod;
+        app->env.is_prod = who == 1;
         for (size_t i = 0; i < sizeof(ASK) / sizeof(*ASK); i++) {
-            R r = go(app, ASK[i].method, ASK[i].url, ASK[i].body, sam, ADMIN);
+            R r = go(app, ASK[i].method, ASK[i].url, ASK[i].body, sam, who == 2 ? HDR("X-Lyn-Admin", "1", "_ip", "192.0.2.7") : who == 3 ? HDR("X-Lyn-Admin", "1", "X-Forwarded-For", "192.0.2.7") : ADMIN);
             char want[80];
             snprintf(want, sizeof(want), "%s", ASK[i].said);
-            if (prod) *strchr(want, ':') = '\0';
-            CHECK(r.status == 500 && strcmp(err_of(&r), want) == 0, "roles that can't be read%s: %s %s: 500, %s: %d %.300s", prod ? ", in production" : "", ASK[i].method, ASK[i].url, want, r.status, r.body);
+            if (who) *strchr(want, ':') = '\0';
+            CHECK(r.status == 500 && strcmp(err_of(&r), want) == 0, "roles that can't be read%s: %s %s: 500, %s: %d %.300s", WHO[who], ASK[i].method, ASK[i].url, want, r.status, r.body);
             done(&r);
         }
         app->env.is_prod = false;

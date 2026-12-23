@@ -496,6 +496,45 @@ static void test_compiler_mistakes(void) {
     }
 }
 
+/* Every statement that the compiler takes over as it is keeps its line in the map, over all the example apps: a wrong line
+ * in the map is a wrong line in each error of cobc and of a running program */
+static void test_line_maps(void) {
+    static const char *const VERBS[] = {"MOVE ", "ADD ", "SUBTRACT ", "COMPUTE ", "IF ", "EVALUATE ", "PERFORM ", "CALL ", "DISPLAY ", "STRING ", "UNSTRING ", "SET ", "INITIALIZE ", "GOBACK", NULL};
+    LynVal *list = lyn_arr();
+    size_t seen = 0, wrong = 0, short_maps = 0;
+    lyn_source_files("examples", list);
+    size_t n = lyn_arr_len(list);
+    for (size_t f = 0; f < n; f++) {
+        const char *path = lyn_as_str(lyn_arr_get(list, f), "");
+        LynCompileResult *r = lyn_compile_file(path);
+        char *text = lyn_read_file_alloc(path, NULL);
+        const char **at = calloc(strlen(text) + 2, sizeof(char *));
+        size_t lines = 0, g = 0;
+        at[lines++] = text;
+        for (char *p = text; *p; p++) if (*p == '\n') at[lines++] = p + 1;
+        for (const char *l = r->cobol_src; *l; g++) {
+            const char *e = strchr(l, '\n');
+            size_t len = e ? (size_t)(e - l) : strlen(l), i = 0;
+            while (i < len && l[i] == ' ') i++;
+            bool verb = false, there = false;
+            for (int v = 0; VERBS[v]; v++) verb = verb || (len - i >= strlen(VERBS[v]) && !strncmp(l + i, VERBS[v], strlen(VERBS[v])));
+            for (size_t s = 0; verb && !there && s < lines; s++) there = !strncmp(at[s], l, len) && (at[s][len] == '\n' || !at[s][len]);
+            if (there && i > 6) { /* (what the compiler adds begins at the margin) */
+                int64_t line = lyn_obj_get_int(lyn_arr_get(r->line_map, g), "line", 0);
+                bool ok = line > 0 && (size_t)line <= lines && !strncmp(at[line - 1], l, len); /* (what follows may stand on a line of its own now) */
+                if (!ok && wrong++ < 5) fprintf(stderr, "  %s: line %zu of the COBOL is said to be %lld: %.*s\n", path, g + 1, (long long)line, (int)len, l);
+                seen++;
+            }
+            l += len + (e ? 1 : 0);
+        }
+        if (lyn_arr_len(r->line_map) < g) short_maps++;
+        free(at); free(text); lyn_compile_free(r);
+    }
+    lyn_free(list);
+    CHECK(seen > 400 && wrong == 0 && short_maps == 0, "each statement keeps its line");
+    if (seen <= 400 || wrong || short_maps) fprintf(stderr, "  %zu statements, %zu wrong, %zu maps too short\n", seen, wrong, short_maps);
+}
+
 static void test_compiler_and_lsp(void) {
     printf("[5] .lyncb Compiler (Valid COBOL + JSX, H-03, H-14 sendOnly, 0-byte static JS, cobc) & LSP 3.17...\n");
     LynCompileResult *r1 = lyn_compile_source(
@@ -1316,6 +1355,7 @@ int main(void) {
     test_db_auth_rbac();
     test_batteries();
     test_compiler_and_lsp();
+    test_line_maps();
     test_component_graph();
     test_demo_site();
     test_local_visitor();

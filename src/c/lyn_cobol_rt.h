@@ -40,6 +40,21 @@ void lyn_mangle_program_id(const char *prog_id, char *out, size_t cap);
 /* Invoke a compiled native GnuCOBOL program symbol with thread-safe libcob guard */
 int  lyn_cobrt_invoke(void *fn_ptr);
 
+/* "ui/pages/Shop.lyncb:39: " for the statement of the app that this thread is in, to put in front of what the terminal is
+ * told; "" outside the app's programs. It stands until the next call. */
+const char *lyn_cobrt_place(void);
+
+/* A program that goes wrong can end the whole process: libcob does that for a subscript outside its table, a file that
+ * isn't there, STOP RUN. Whoever has begun something in this thread says here what has to be done then, before the process
+ * is gone: answer a visitor, write down that a job failed. what: the app's file and line, and the reason. Innermost first. */
+typedef struct LynAtEnd {
+    void (*fn)(void *ctx, const char *what);
+    void *ctx;
+    struct LynAtEnd *outer;
+} LynAtEnd;
+void lyn_cobrt_at_end(LynAtEnd *mine);
+void lyn_cobrt_went_well(LynAtEnd *mine); /* it isn't needed any more */
+
 #ifdef __cplusplus
 }
 #endif

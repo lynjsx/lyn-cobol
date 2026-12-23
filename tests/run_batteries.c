@@ -803,8 +803,43 @@ static void test_shared(void) {
         char *all = lyn_json_stringify(seen);
         CHECK(strcmp(all, "[\"prices\",\"prices\"]") == 0, all);
         free(all);
-        lyn_db_close(d);
         lyn_free(seen);
+        /* In a transaction it hears of that after the COMMIT: earlier it would read the old rows, and hear nothing more. What is
+         * rolled back never comes. Calls with | between them (one with ; is a script), and what was heard before the last one and
+         * after it */
+        lyn_db_exec_script(d, "CREATE TABLE stock (id INTEGER PRIMARY KEY, n INTEGER UNIQUE); INSERT INTO stock VALUES (1, 1);"
+                              "CREATE TABLE part (price INTEGER REFERENCES prices(id) DEFERRABLE INITIALLY DEFERRED)");
+        static const struct { const char *calls, *before, *after, *what; } T[] = {
+            {"BEGIN|UPDATE prices SET n = 4|UPDATE stock SET n = 2|UPDATE prices SET n = 5|COMMIT", "[]", "[\"prices\",\"stock\"]", "a transaction: each of its tables once, after the COMMIT"},
+            {"BEGIN IMMEDIATE|UPDATE prices SET n = 4|ROLLBACK", "[]", "[]", "a transaction that is rolled back"},
+            {"UPDATE stock SET n = 3|BEGIN|COMMIT", "[\"stock\"]", "[\"stock\"]", "the statement after it stands for itself"},
+            {"BEGIN|UPDATE prices SET n = 4|INSERT OR ROLLBACK INTO stock VALUES (2, 3)", "[]", "[]", "a statement that takes the transaction with it"},
+            {"BEGIN|UPDATE stock SET n = 4|COMMIT", "[]", "[\"stock\"]", "and the next transaction has only its own"},
+            {"INSERT INTO stock VALUES (2, 4)", "[]", "[]", "a statement that fails"},
+            {"BEGIN|UPDATE stock SET n = 5|INSERT INTO stock VALUES (2, 5)|COMMIT", "[]", "[\"stock\"]", "one that fails in a transaction, whose rest is committed"},
+            {"SAVEPOINT a|UPDATE prices SET n = 6|RELEASE a", "[]", "[\"prices\"]", "a savepoint is a transaction too"},
+            {"BEGIN|INSERT INTO part VALUES (99)|COMMIT|ROLLBACK", "[]", "[]", "a COMMIT that fails, and the ROLLBACK after it"},
+            {"BEGIN|UPDATE prices SET n = 7|SELECT 1; COMMIT", "[]", "[\"prices\"]", "a COMMIT in a script"},
+            {"BEGIN|UPDATE prices SET n = 8|ROLLBACK; BEGIN; COMMIT", "[]", "[]", "a ROLLBACK in a script"},
+            {"BEGIN|UPDATE prices SET n = 8|<end>|UPDATE stock SET n = 9", "[]", "[\"stock\"]", "a transaction that the request leaves open"},
+        };
+        d->quiet = true;
+        for (size_t i = 0; i < sizeof(T) / sizeof(*T); i++) {
+            LynVal *heard = lyn_arr();
+            d->hook_ud = heard;
+            char *calls = lyn_strdup(T[i].calls), *before = NULL;
+            for (char *call = calls, *next; call; call = next) {
+                next = strchr(call, '|');
+                if (next) *next++ = '\0'; else before = lyn_json_stringify(heard);
+                if (strcmp(call, "<end>") == 0) lyn_db_end_request(d); else lyn_db_exec(d, call, NULL);
+            }
+            char *after = lyn_json_stringify(heard), msg[300];
+            snprintf(msg, sizeof(msg), "%s: %s, then %s", T[i].what, before, after);
+            CHECK(strcmp(before, T[i].before) == 0 && strcmp(after, T[i].after) == 0, msg);
+            free(before); free(after); free(calls);
+            lyn_free(heard);
+        }
+        lyn_db_close(d);
     }
 
 }

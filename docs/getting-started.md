@@ -16,7 +16,8 @@ make
 
 Open http://127.0.0.1:8080. The guides write `lyncb` for `./bin/lyncb`: put `bin` into your `PATH`, or make a link to it.
 
-`serve` compiles the app and compiles it again when a file changes; a mistake is shown in the browser.
+`serve` compiles the app and compiles it again when a file changes. A mistake is shown in the terminal and in the
+browser, [on this computer only](security.md#in-development).
 
 ## The files
 
