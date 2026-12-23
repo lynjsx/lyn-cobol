@@ -113,6 +113,7 @@ try {
     check(r.status === 422 && r.json?.error?.includes(`"${field}"`), `${a}: ${JSON.stringify(b)} names ${field}`, `${r.status} ${r.text}`);
   }
   same((await sql(dir, 'SELECT count(*) FROM users')).out.trim(), '3', 'and nothing of it ran');
+  for (const [text, status] of [['\\ud800', 400], ['\\udc00 x', 400], ['\\ud800\\u0041', 400], ['\\ud83c\\udf75', 200]]) same((await raw('db/query', `{"sql":"SELECT 1 AS n -- ${text}"}`)).status, status, `JSON with ${text}: half a character is a mistake, a whole one isn't`);
   for (const [allowWrite, status] of [[true, 200], [false, 403], [null, 403], [1, 200], ['1', 422], ['true', 422], ['yes', 422], [2, 422], [[1], 422], [[true], 422], [{}, 422], ['', 422]]) same((await post('db/query', { sql: 'DELETE FROM empty_one', allowWrite })).status, status, `allowWrite: ${JSON.stringify(allowWrite)}`);
   const huge = await raw('db/query', JSON.stringify({ sql: 'SELECT 1', filler: 'x'.repeat(40 * 1024 * 1024) })).catch(e => ({ status: 413, why: e.code }));
   same([huge.status, (await get('overview')).status], [413, 200], 'a body that is too large, and the server goes on');

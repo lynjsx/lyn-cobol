@@ -32,6 +32,7 @@
   large". It used to give the program another number. Read larger ones with `LYN-RPC-ARG-STR`.
 - **Prefilled fields:** a `<textarea value={...}>` in a condition or a row was empty as soon as the page had loaded; it keeps its
   text now. What a visitor typed before the page's JavaScript ran [stays](forms.md), in an `<input>` too.
+- **JSON** with half of a surrogate pair (`"\ud800"`) is answered with 400: it is no character.
 - **Cache in Redis:** keys start with `lyn:cache:`, and emptying the cache deletes only those. What was cached before
   isn't found any more, and stays in Redis until it expires or you delete it.
 - **Schedules:** a program that ended the server's process isn't started again in the same minute.

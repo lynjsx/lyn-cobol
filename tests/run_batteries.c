@@ -379,7 +379,7 @@ static void test_rules(void) {
         {"https://example.com/x?y=1", true}, {"http://93.184.216.34/", true}, {"http://localhost/", false}, {"http://LOCALHOST./", false}, {"http://127.1/", false}, {"http://2130706433/", false}, {"http://0x7f000001/", false},
         {"http://0177.0.0.1/", false}, {"http://10.1.2.3/", false}, {"http://172.31.0.1/", false}, {"http://172.32.0.1/", true}, {"http://192.168.1.1/", false}, {"http://169.254.169.254/", false}, {"http://[::1]/", false}, {"http://[::ffff:127.0.0.1]/", false},
         {"http://[64:ff9b::7f00:1]/", false}, {"http://[fd00::1]/", false}, {"http://[fe80::1]/", false}, {"http://0.0.0.0/", false}, {"http://user@example.com/", false}, {"http://example.com\\@127.0.0.1/", false}, {"http://intranet/", false},
-        {"http://db.internal/", false}, {"ftp://example.com/", false}, {"gopher://127.0.0.1/", false}, {"//example.com/", false}, {"http://exa mple.com/", false}, {"http://example.com/\r\nX: y", false}, {"http://", false}, {"", false}};
+        {"http://db.internal/", false}, {"http://localhost?x", false}, {"http://localhost#x", false}, {"http://a@b@localhost/", false}, {"http://127.0.0.1.?x", false}, {"http://fda.example/", true}, {"http://10.example/", true}, {"ftp://example.com/", false}, {"gopher://127.0.0.1/", false}, {"//example.com/", false}, {"http://exa mple.com/", false}, {"http://example.com/\r\nX: y", false}, {"http://", false}, {"", false}};
     for (size_t i = 0; i < sizeof(U) / sizeof(*U); i++) { char e[160]; CHECK(lyn_outbound_url_allowed(U[i].url, false, e, sizeof(e)) == U[i].ok, U[i].url); }
 
     LynRateLimiter rl;
