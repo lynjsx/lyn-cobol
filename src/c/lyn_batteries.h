@@ -169,6 +169,7 @@ typedef struct {
     pthread_mutex_t mu;
 } LynQueue;
 
+void    lyn_queue_ensure_schema(LynDb *db);
 void    lyn_queue_init(LynQueue *q, LynDb *db, LynLive *live);
 void    lyn_queue_free(LynQueue *q);
 /* The number of the job; with a unique_key that a waiting or running job has, the number of that one */

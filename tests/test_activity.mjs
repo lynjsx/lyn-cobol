@@ -10,6 +10,7 @@ import { LYNCB, app, ask, check, done, program, run, same, serve, sleep, ports }
 const PORT = await ports();
 const S = '/_lyn/studio/api/', X = { 'X-Lyn-Studio': '1', 'Content-Type': 'application/json' };
 const ADDRESS = 'redis://ada:S3cr/et@1@10.0.0.9:6379', HIDDEN = '••••••••', TOKEN = 'tok-12345678/x';
+const NOBODY = "The database can't be read, so Lyn can't tell who may come in here. The server's terminal or log has the details.";
 let s;
 const get = (action, headers = X) => ask(s, S + action, { headers });
 const post = (action, body = {}, headers = {}) => ask(s, S + action, { method: 'POST', headers: { ...X, ...headers }, body: typeof body === 'string' ? body : JSON.stringify(body) });
@@ -153,7 +154,7 @@ try {
     const r = await get(`${a}connection=${encodeURIComponent(c)}`);
     same([r.status, r.json], [404, { error: `No connection is called "${c}"` }], `${a} with ${JSON.stringify(c)}`);
   }
-  for (const [a, body] of [['db/query', { sql: 'DELETE FROM effects', allowWrite: true }], ['migrations/run', {}], ['migrations/rollback', {}]]) {
+  for (const [a, body] of [['db/query', { sql: 'PRAGMA user_version = 3', allowWrite: true }], ['migrations/run', {}], ['migrations/rollback', {}]]) {
     same((await post(a, { ...body, connection: 'other' })).json, { error: 'No connection is called "other"' }, `${a} on another connection`);
     for (const c of [5, true, ['default'], {}]) same([(await post(a, { ...body, connection: c })).status, (await post(a, { ...body, connection: c })).json], [422, { error: '"connection" has to be text' }], `${a} with ${JSON.stringify(c)}`);
     for (const c of [null, '', 'default']) same((await post(a, { ...body, connection: c })).status, 200, `${a} with ${JSON.stringify(c)}`);
@@ -496,8 +497,8 @@ try {
   same([kit.status, kit.json.catalog?.length > 0, kit.json.tables], [200, true, []], 'components can be added without the database');
   for (const a of ['db/rows?table=users', 'migrations', 'queue', 'impersonation']) { const r = await get(a); same([r.status, r.json.error], [500, why], `nor for ${a}`); }
   for (const [a, body] of [['queue/work', {}], ['queue/retry', { all: true }], ['queue/forget', { id: 1 }], ['impersonation/start', { id: 1 }], ['migrations/run', {}]]) { const r = await post(a, body); same([r.status, r.json.error], [500, why], `nor for ${a}`); }
-  for (const a of ['rbac', 'rbac/inspect?userId=1']) { const r = await ask(s, `/_lyn/admin/api/${a}`, { headers: { 'X-Lyn-Admin': '1' } }); same([r.status, r.json.error], [500, `The database can't be read: ${why}`], `nor for ${a} of the console`); }
-  for (const [a, body] of [['login', { email: 'ann@example.com', password: 'long-enough' }], ['dev-login', { id: 1 }], ['export.csv?table=users']]) { const r = await ask(s, `/_lyn/admin/api/${a}`, { method: body ? 'POST' : 'GET', headers: { 'X-Lyn-Admin': '1', 'Content-Type': 'application/json' }, body: body && JSON.stringify(body) }); same([r.status, r.json?.error], [500, `The database can't be read: ${why}`], `nor for ${a} of the console`); }
+  for (const a of ['rbac', 'rbac/inspect?userId=1']) { const r = await ask(s, `/_lyn/admin/api/${a}`, { headers: { 'X-Lyn-Admin': '1' } }); same([r.status, r.json.error], [503, NOBODY], `nor for ${a} of the console`); }
+  for (const [a, body] of [['login', { email: 'ann@example.com', password: 'long-enough' }], ['dev-login', { id: 1 }], ['export.csv?table=users']]) { const r = await ask(s, `/_lyn/admin/api/${a}`, { method: body ? 'POST' : 'GET', headers: { 'X-Lyn-Admin': '1', 'Content-Type': 'application/json' }, body: body && JSON.stringify(body) }); same([r.status, r.json?.error], [503, NOBODY], `nor for ${a} of the console`); }
   await damage("DELETE FROM sqlite_master WHERE name = 'half'; PRAGMA schema_version = 4243;");
   same([(await get('overview')).json.dbConnected, (await get('queue')).status, (await ask(s, '/_lyn/admin/api/rbac', { headers: { 'X-Lyn-Admin': '1' } })).status], [true, 200, 200], 'when it is well again, so is all of that, without a restart');
 } finally { await s.stop(); }
@@ -523,10 +524,10 @@ try {
       same([await title(), await each()], ['Sign In', all4(401, 'Unauthenticated')], `${where}: an app with accounts asks for a sign-in`);
       if (cookie) same(await each(cookie), open, 'and lets in who has signed in');
       await damage("INSERT INTO sqlite_master (type, name, tbl_name, rootpage, sql) VALUES ('table', 'half', 'half', 0, 'CREATE TABLE half ('); PRAGMA schema_version = 4242;", own);
-      const why = local ? "The database can't be read: malformed database schema (half) - incomplete input" : "The database can't be read";
-      same([await title(), await each()], ['Sign In', all4(500, why)], `${where}: a database that can't be read lets nobody in`);
-      check(/SQL: malformed database schema \(half\)/.test(s.log), 'the terminal has the reason', s.log.slice(-400));
-      if (cookie) same(await each(cookie), all4(500, why), 'nor who has signed in');
+      const password = !!env.LYN_ADMIN_PASSWORD; // which needs no account
+      same([await title(), await each()], password ? ['Sign In', all4(401, 'Unauthenticated')] : ['Access Denied', all4(503, NOBODY)], `${where}: a database that can't be read lets nobody in`);
+      if (!password) check(/SQL: malformed database schema \(half\)/.test(s.log), 'the terminal has the reason', s.log.slice(-400));
+      if (cookie) same(await each(cookie), all4(503, NOBODY), 'nor who has signed in');
       await damage("DELETE FROM sqlite_master WHERE name = 'half'; PRAGMA schema_version = 4243;", own);
       same([await title(), await each()], ['Sign In', all4(401, 'Unauthenticated')], `${where}: as before when it is well again`);
       if (cookie) same(await each(cookie), open, 'the sign-in from before too');

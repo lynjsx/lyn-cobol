@@ -35,6 +35,7 @@ typedef struct {
     LynVal *data;
     bool    dirty;
     LynDb  *store;   /* table lyn_sessions; NULL keeps the data in the cookie */
+    bool    unread;  /* the visitor has a session, and the table can't be read: this is an empty one in its place */
 } LynSession;
 
 bool        lyn_session_ensure_schema(LynDb *db);

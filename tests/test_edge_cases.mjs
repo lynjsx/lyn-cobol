@@ -340,16 +340,23 @@ try {
   const taken = await run(['serve', bare, '--port', String(PORT)], { timeout: 20000 });
   check(taken.code !== 0 && taken.out.includes(String(PORT)), 'a port in use is named', taken.out);
 } finally { await s.stop(); }
-/* The console of an app with accounts, whatever it asks for, while the database can't be read: nobody comes in */
+/* The console of an app with accounts, whatever it asks for, while the database can't be read: only who needs no account comes in */
 for (const [name, config, env, quick] of [['ability', { admin: { ability: 'console' } }, {}, false], ['password', {}, { LYN_ADMIN_PASSWORD: 'long-enough-pw' }, false], ['none', {}, {}, true]]) {
   const dir = app(`edge-down-${name}`, { 'ui/pages/Index.lyncb': INDEX }, { ...DATABASE, ...config });
   s = await serve(dir, PORT, { env: { ...OFFLINE, ...env } });
   try {
     await run(['-batch', path.join(dir, 'database/app.sqlite'), '.timeout 5000', '.dbconfig defensive off', "CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT, role TEXT); PRAGMA writable_schema = ON; INSERT INTO sqlite_master (type, name, tbl_name, rootpage, sql) VALUES ('table', 'half', 'half', 0, 'CREATE TABLE half ('); PRAGMA schema_version = 4242;"], { bin: 'sqlite3' });
-    const answers = [];
-    for (const [a, body] of [['rbac'], ['rbac/roles', { name: 'x' }], ['rbac/inspect?userId=1'], ['login', { email: 'admin', password: 'long-enough-pw' }], ...quick ? [['dev-login', { id: 1 }]] : []]) answers.push(await admin(a, body));
-    same(answers.map(r => [r.status, /^The database can't be read: malformed/.test(r.json?.error)]), answers.map(() => [500, true]), `the database is down, ${name}: 500 as JSON, with the reason`);
-    same([(await admin('schema')).status, (await admin('invoke', { id: 'x' })).status], [500, 500], `the database is down, ${name}: nobody comes in`);
+    const answers = [], SAID = /^The database can't be read, so Lyn can't tell who may come in here\. The server's terminal or log has the details\.$/, open = name === 'password';
+    for (const [a, body] of [['rbac'], ['rbac/roles', { name: 'x' }], ['rbac/inspect?userId=1'], ['schema'], ['invoke', { id: 'x' }], ['login', { email: 'ann@example.com', password: 'long-enough-pw' }], ...quick ? [['dev-login', { id: 1 }]] : []]) answers.push(await admin(a, body));
+    same(answers.map(r => [r.status, SAID.test(r.json?.error)]), answers.map(() => open ? [401, false] : [503, true]), `the database is down, ${name}: ${open ? 'the console asks for its own password' : '503 as JSON, without what the database said'}`);
+    const page = await ask(s, '/_lyn/admin', {});
+    same([page.status, page.text.includes('can&#39;t tell who may come in here'), page.text.includes('malformed')], [open ? 200 : 403, !open, false], `the database is down, ${name}: ${open ? 'the sign-in page' : 'the page that says no, with the reason'}`);
+    if (open) {
+      const inside = await admin('login', { email: 'admin', password: 'long-enough-pw' });
+      same([inside.status, !!inside.cookie], [200, true], 'the password of the settings needs no database');
+      const as = async a => ask(s, `/_lyn/admin/${a}`, { headers: { 'X-Lyn-Admin': '1', Cookie: inside.cookie } }), schema = await as('api/schema'), rbac = await as('api/rbac');
+      same([schema.status, schema.json.loggedIn, schema.json.rbacSummary, rbac.status, rbac.json.error, (await as('')).status], [200, true, { permissions: 0, roles: 0, groups: 0 }, 503, "The database can't be read. The server's terminal or log has the details.", 200], 'and what needs it says so');
+    }
   } finally { await s.stop(); }
 }
 

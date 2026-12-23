@@ -59,6 +59,10 @@ typedef struct {
     LynVal         *last_compile; /* {durationMs, compiledFiles, totalFiles, time, timestamp} for Studio */
     LynEnv          env;
     LynDb          *db;
+    bool            db_ready;     /* it could be read, and has Lyn's tables */
+    bool            setting_up;
+    unsigned        db_seen;      /* the connection, and the file, that it was got ready for */
+    int64_t         db_ino;
     LynPermissions *perms;
     LynRateLimiter  rl;
     LynCache        cache;
@@ -122,14 +126,19 @@ typedef struct {
     bool        too_deep;
     bool        dev;          /* this page reloads itself when the source changes */
     bool        inline_js;    /* the runtime's scripts stand in the page itself (Studio's demos: a frame without an address) */
+    bool        unknown;      /* there is a session, and the database that knows whose can't be read */
+    bool        no_db;        /* a program needed the database, and it can't be read: the answer is an error, whatever the program made of it */
     bool        threw;        /* a component stopped with CALL "LYN-RPC-THROW": the page is without it */
     char        threw_at[4096 + 32]; /* "ui/Card.lyncb:12: ", where a program said so last, for the terminal */
     int         retry_after;  /* seconds, after lyn_guard said 429 */
     LynVal     *route_info;   /* for Studio's profiler: {kind, pattern, handler, params} of what answered */
 } LynReqCtx;
 
+void    lyn_app_database(LynApp *app);
 void    lyn_req_init(LynReqCtx *rc, LynApp *app, LynVal *req_obj);
 void    lyn_req_free(LynReqCtx *rc);
+/* What everybody is told then; the reason is in the server's log and in Studio */
+#define LYN_NO_DATABASE "The database can't be read"
 
 /* Evaluate a registered function (supports RPC arg type checking H-24) */
 LynVal *lyn_eval_function(LynReqCtx *rc, const char *fn_name, const LynVal *args,

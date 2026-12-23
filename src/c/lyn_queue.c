@@ -57,7 +57,10 @@ void lyn_queue_init(LynQueue *q, LynDb *db, LynLive *live) {
     q->mem_jobs = lyn_arr();
     q->next_id = 1;
     pthread_mutex_init(&q->mu, NULL);
-    if (!db) return;
+    if (db && db->sqlite_handle && !db->bad_file) lyn_queue_ensure_schema(db);
+}
+
+void lyn_queue_ensure_schema(LynDb *db) {
     lyn_db_exec_script(db, QUEUE_SQL);
     /* a table made before jobs had leases */
     LynVal *cols = lyn_db_table_info(db, "lyn_jobs");

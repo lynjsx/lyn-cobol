@@ -8,7 +8,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 
 static double now_ms(void) {
     struct timespec ts;
@@ -69,26 +71,46 @@ static void detect_tables(const char *sql, LynVal *out) {
     }
 }
 
+/* SQLite asks this while it reads a statement: so the tables that it writes are known by their own names, whatever is in front of
+ * them (UPDATE OR IGNORE notes, main.notes), those of a trigger included */
+static int authorize(void *ud, int action, const char *a, const char *b, const char *schema, const char *trigger) {
+    LynDb *db = ud;
+    (void)b; (void)schema; (void)trigger;
+    if (action == SQLITE_TRANSACTION && db->one_transaction) { db->ended_it = true; return SQLITE_DENY; }
+    if ((action == SQLITE_INSERT || action == SQLITE_UPDATE || action == SQLITE_DELETE) && db->hook && a && a[0] != '_' && strncmp(a, "sqlite_", 7) != 0) {
+        if (!db->wrote) db->wrote = lyn_obj();
+        lyn_obj_set_bool(db->wrote, a, true);
+    }
+    return SQLITE_OK;
+}
+
+static void forget(LynVal **tables) { lyn_free(*tables); *tables = NULL; }
+
 /* With the database's lock, right after a statement: the tables that the hook hears of now. Those that a transaction writes are
  * held until it is committed: who is told earlier reads what was there before, and is never told again. After a ROLLBACK
- * there is nothing to tell. sql: NULL after a script, which may have ended the transaction. */
+ * there is nothing to tell (on_rollback). sql: NULL after a script. */
 static LynVal *to_tell(LynDb *db, const char *sql) {
     if (!db->hook) return NULL;
-    bool open = !sqlite3_get_autocommit((sqlite3 *)db->sqlite_handle);
     LynVal *out = lyn_arr(), *named = lyn_arr();
-    if (!db->rolled_back && !open) for (size_t i = 0; db->held && i < db->held->u.o.len; i++) name_table(out, db->held->u.o.entries[i].key, true);
-    if (db->rolled_back || !open) { lyn_free(db->held); db->held = NULL; }
-    db->rolled_back = false;
     detect_tables(sql, named);
     for (size_t i = 0; i < lyn_arr_len(named); i++) {
         const LynVal *t = lyn_arr_get(named, i);
         const char *table = lyn_as_str(lyn_arr_get(t, 0), "");
-        bool is_write = lyn_as_bool(lyn_arr_get(t, 1), false);
-        if (!open || !is_write) { name_table(out, table, is_write); continue; }
-        if (!db->held) db->held = lyn_obj();
-        lyn_obj_set_bool(db->held, table, true);
+        if (!lyn_as_bool(lyn_arr_get(t, 1), false)) { name_table(out, table, false); continue; }
+        /* a page may listen to the name as the program writes it: NOTES, of a table that was made as notes */
+        for (size_t k = 0; db->wrote && k < db->wrote->u.o.len; k++)
+            if (lyn_strcasecmp(db->wrote->u.o.entries[k].key, table) == 0) { lyn_obj_set_bool(db->wrote, table, true); break; }
     }
     lyn_free(named);
+    for (size_t i = 0; db->wrote && i < db->wrote->u.o.len; i++) {
+        if (!db->held) db->held = lyn_obj();
+        lyn_obj_set_bool(db->held, db->wrote->u.o.entries[i].key, true);
+    }
+    forget(&db->wrote);
+    if (sqlite3_get_autocommit((sqlite3 *)db->sqlite_handle)) {
+        for (size_t i = 0; db->held && i < db->held->u.o.len; i++) name_table(out, db->held->u.o.entries[i].key, true);
+        forget(&db->held);
+    }
     return out;
 }
 
@@ -101,45 +123,147 @@ static void tell(const LynDb *db, LynVal *tables) {
 }
 
 /* Also when a statement took the transaction with it (INSERT OR ROLLBACK) */
-static void on_rollback(void *db) { ((LynDb *)db)->rolled_back = true; }
+static void on_rollback(void *ud) { LynDb *db = ud; forget(&db->held); forget(&db->wrote); }
 
-LynDb *lyn_db_open(const char *path) {
-    if (!path) path = ":memory:";
-    if (strcmp(path, ":memory:") != 0) {
-        const char *slash = strrchr(path, '/');
-        if (slash && slash > path) {
-            char *dir = lyn_strndup(path, (size_t)(slash - path));
-            lyn_mkdir_p(dir);
-            free(dir);
-        }
-    }
+/* ---------------- The file, and the connection to it ----------------
+ * One connection serves the app for as long as it runs. The file may be damaged and mended meanwhile, or another one may be put
+ * in its place (a backup that is restored, by a rename): then the connection has the old file, whose rows it would go on showing,
+ * and what it writes would be lost with it. So lyn_db_refresh looks before each request. */
+
+static bool in_memory(const LynDb *db) { return strcmp(db->path, ":memory:") == 0; }
+
+static void beside(const LynDb *db, const char *suffix, char *out, size_t cap) { snprintf(out, cap, "%s%s", db->path, suffix); }
+
+/* The connection's file isn't at its place any more: another one is there, or none */
+static bool replaced(const LynDb *db) {
+    struct stat st;
+    return !in_memory(db) && (stat(db->path, &st) != 0 || (int64_t)st.st_dev != db->dev || (int64_t)st.st_ino != db->ino);
+}
+
+/* Somebody else writes: wait for 5 seconds, but not for a file that isn't the database any more */
+static int wait_for_the_lock(void *ud, int tries) {
+    LynDb *db = ud;
+    if (tries == 0) db->waiting_since = now_ms();
+    if (now_ms() - db->waiting_since > 5000) return 0;
+    struct timespec nap = {0, (tries < 10 ? 1 + tries * 2 : 25) * 1000000L};
+    nanosleep(&nap, NULL);
+    db->moved = replaced(db);
+    return !db->moved;
+}
+
+static void disconnect(LynDb *db) {
+    sqlite3 *h = db->sqlite_handle;
+    if (!h) return;
+    /* Closing takes the -wal file away, by its name. When somebody has put another one there, it belongs to the new file */
+    struct stat st;
+    char wal[4200];
+    int keep = 1;
+    beside(db, "-wal", wal, sizeof(wal));
+    if (!in_memory(db) && stat(wal, &st) == 0 && (int64_t)st.st_ino != db->wal_ino) sqlite3_file_control(h, NULL, SQLITE_FCNTL_PERSIST_WAL, &keep);
+    sqlite3_close(h);
+    db->sqlite_handle = NULL;
+    if (stat(wal, &st) != 0) db->wal_ino = 0; /* gone, so its number may be another file's soon */
+}
+
+/* Another program has the replaced file open too: then its -wal is still there, and SQLite would put those rows into the new file */
+static void remove_old_wal(const LynDb *db) {
+    struct stat st;
+    char f[4200];
+    if (!db->wal_ino || stat(db->path, &st) != 0 || ((int64_t)st.st_dev == db->dev && (int64_t)st.st_ino == db->ino)) return;
+    beside(db, "-wal", f, sizeof(f));
+    if (stat(f, &st) != 0 || (int64_t)st.st_ino != db->wal_ino) return;
+    unlink(f);
+    beside(db, "-shm", f, sizeof(f));
+    unlink(f);
+}
+
+/* A new connection. false: there is none, and last_err says why. A file that was there once isn't made anew: an empty one in its
+ * place would take the rows meant for the one that is moved back. */
+static bool connect_to(LynDb *db) {
+    disconnect(db);
     sqlite3 *h = NULL;
-    if (sqlite3_open(path, &h) != SQLITE_OK) {
-        if (h) sqlite3_close(h);
-        return NULL;
+    struct stat st;
+    char wal[4200];
+    db->opened++;
+    db->bad_file = db->moved = false;
+    if (db->was_there && stat(db->path, &st) != 0) {
+        snprintf(db->last_err, sizeof(db->last_err), "The database's file isn't there any more. Put it back, or start the server again to make a new one");
+        db->bad_file = true;
+        return false;
     }
-    sqlite3_busy_timeout(h, 5000);
-    sqlite3_exec(h, "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;", NULL, NULL, NULL);
-    LynDb *db = (LynDb *)calloc(1, sizeof(LynDb));
+    remove_old_wal(db);
+    if (sqlite3_open_v2(db->path, &h, SQLITE_OPEN_READWRITE | (db->was_there ? 0 : SQLITE_OPEN_CREATE), NULL) != SQLITE_OK) {
+        snprintf(db->last_err, sizeof(db->last_err), "%s", h ? sqlite3_errmsg(h) : "out of memory");
+        if (h) sqlite3_close(h);
+        db->bad_file = true;
+        return false;
+    }
+    sqlite3_busy_handler(h, wait_for_the_lock, db);
+    if (stat(db->path, &st) == 0) { db->dev = (int64_t)st.st_dev; db->ino = (int64_t)st.st_ino; db->was_there = !in_memory(db); }
+    sqlite3_exec(h, "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; SELECT 1 FROM sqlite_master LIMIT 1;", NULL, NULL, NULL);
+    beside(db, "-wal", wal, sizeof(wal));
+    db->wal_ino = stat(wal, &st) == 0 ? (int64_t)st.st_ino : 0;
+    sqlite3_rollback_hook(h, on_rollback, db);
+    sqlite3_set_authorizer(h, authorize, db);
     db->sqlite_handle = h;
+    return true;
+}
+
+LynDb *lyn_db_open_or_later(const char *path) {
+    if (!path) path = ":memory:";
+    LynDb *db = (LynDb *)calloc(1, sizeof(LynDb));
     db->path = lyn_strdup(path);
     pthread_mutex_init(&db->mu, NULL);
     db->query_log = lyn_arr();
     db->log_queries = true;
-    sqlite3_rollback_hook(h, on_rollback, db);
+    const char *slash = strrchr(path, '/');
+    if (slash && slash > path) {
+        char *dir = lyn_strndup(path, (size_t)(slash - path));
+        lyn_mkdir_p(dir);
+        free(dir);
+    }
+    connect_to(db);
     return db;
+}
+
+LynDb *lyn_db_open(const char *path) {
+    LynDb *db = lyn_db_open_or_later(path);
+    if (db->sqlite_handle) return db;
+    lyn_db_close(db);
+    return NULL;
+}
+
+unsigned lyn_db_refresh(LynDb *db) {
+    pthread_mutex_lock(&db->mu);
+    bool busy = db->sqlite_handle && !sqlite3_get_autocommit((sqlite3 *)db->sqlite_handle);
+    if (!busy && (!db->sqlite_handle || db->bad_file || replaced(db))) connect_to(db);
+    unsigned n = db->opened;
+    pthread_mutex_unlock(&db->mu);
+    return n;
+}
+
+/* After a statement that waited, and found that the file was replaced meanwhile: it runs on the new one. (In a transaction it
+ * can't: what was done before it is in the old file.) */
+static bool again(LynDb *db) {
+    return db->moved && sqlite3_get_autocommit((sqlite3 *)db->sqlite_handle) && connect_to(db);
+}
+
+/* The last error says something about the file, not about the statement: it is opened anew before the next request */
+static void look_at_error(LynDb *db) {
+    int code = db->sqlite_handle ? sqlite3_errcode((sqlite3 *)db->sqlite_handle) : SQLITE_CANTOPEN;
+    if (code == SQLITE_NOTADB || code == SQLITE_CORRUPT || code == SQLITE_IOERR || code == SQLITE_CANTOPEN) db->bad_file = true;
 }
 
 void lyn_db_close(LynDb *db) {
     if (!db) return;
     pthread_mutex_lock(&db->mu);
-    if (db->sqlite_handle) sqlite3_close((sqlite3 *)db->sqlite_handle);
-    db->sqlite_handle = NULL;
+    disconnect(db);
     pthread_mutex_unlock(&db->mu);
     pthread_mutex_destroy(&db->mu);
     free(db->path);
     lyn_free(db->query_log);
     lyn_free(db->held);
+    lyn_free(db->wrote);
     free(db);
 }
 
@@ -241,14 +365,37 @@ static void record_query(LynDb *db, const char *sql, const LynVal *params, int64
     db->query_count++;
 }
 
-/* A failed statement is always in the server's log; the visitor never sees its text */
+/* A failed statement is always in the server's log; the visitor never sees its text. Of a file that can't be read each statement
+ * says the same: once a minute is enough. The texts in a statement that has to do with a secret stay out. */
 static void db_failed(LynDb *db, const char *msg, const char *sql) {
-    snprintf(db->last_err, sizeof(db->last_err), "%s", msg);
-    char one_line[200];
-    size_t i = 0;
-    for (; sql[i] && i + 1 < sizeof(one_line); i++) one_line[i] = (unsigned char)sql[i] < 0x20 ? ' ' : sql[i];
-    one_line[i] = '\0';
-    if (!db->quiet) fprintf(stderr, "[lyn] %sSQL: %s in: %s\n", lyn_cobrt_place(), msg, one_line);
+    if (msg != db->last_err) snprintf(db->last_err, sizeof(db->last_err), "%s", msg);
+    look_at_error(db);
+    if (db->quiet) return;
+    double now = now_ms();
+    if (db->bad_file && strcmp(db->told, db->last_err) == 0 && now - db->told_at < 60000) return;
+    if (db->bad_file) { snprintf(db->told, sizeof(db->told), "%s", db->last_err); db->told_at = now; }
+    LynBuf b;
+    lynbuf_init(&b);
+    lynbuf_appendf(&b, "%s in: ", db->last_err);
+    bool secret = lyn_db_names_a_secret(sql), text = false;
+    size_t n = 0;
+    for (const char *p = sql; *p && n < 200; p++) {
+        if (*p == '\'') { text = !text; if (secret && !text) lynbuf_puts(&b, "..."); }
+        if (secret && text && *p != '\'') continue;
+        lynbuf_putc(&b, (unsigned char)*p < 0x20 ? ' ' : *p);
+        n++;
+    }
+    char *shown = db->mask ? db->mask(db->mask_with, b.data) : lyn_strdup(b.data);
+    fprintf(stderr, "[lyn] %sSQL: %s\n", lyn_cobrt_place(), shown);
+    free(shown);
+    lynbuf_free(&b);
+}
+
+/* No connection: whoever asks gets an error, never an answer as from an empty database */
+static bool connected(LynDb *db, const char *sql) {
+    if (db->sqlite_handle) return true;
+    db_failed(db, db->last_err, sql);
+    return false;
 }
 
 static __thread unsigned read_failures;
@@ -266,16 +413,25 @@ unsigned lyn_db_read_failures(const char **why) {
 }
 
 LynVal *lyn_db_query(LynDb *db, const char *sql, const LynVal *params) {
-    if (!db || !db->sqlite_handle || !sql) return lyn_arr();
+    if (!db || !sql) return lyn_arr();
     pthread_mutex_lock(&db->mu);
     double t0 = now_ms();
-    sqlite3 *h = (sqlite3 *)db->sqlite_handle;
     sqlite3_stmt *stmt = NULL;
     LynVal *rows = lyn_arr();
+    if (!db->sqlite_handle) {
+        read_failed(db, db->last_err, sql);
+        pthread_mutex_unlock(&db->mu);
+        return rows;
+    }
+    bool twice = false;
+once_more:;
+    sqlite3 *h = (sqlite3 *)db->sqlite_handle;
     db->last_err[0] = '\0';
+    db->moved = false;
 
     if (sqlite3_prepare_v2(h, sql, -1, &stmt, NULL) != SQLITE_OK) {
         read_failed(db, sqlite3_errmsg(h), sql);
+        forget(&db->wrote);
         pthread_mutex_unlock(&db->mu);
         return rows;
     }
@@ -297,9 +453,20 @@ LynVal *lyn_db_query(LynDb *db, const char *sql, const LynVal *params) {
         }
         lyn_arr_push(rows, row);
     }
-    if (step != SQLITE_DONE) read_failed(db, sqlite3_errmsg(h), sql);
+    if (step == SQLITE_BUSY && !twice && lyn_arr_len(rows) == 0) {
+        sqlite3_finalize(stmt);
+        stmt = NULL;
+        twice = true;
+        if (again(db)) goto once_more;
+        read_failed(db, db->sqlite_handle ? "database is locked" : db->last_err, sql);
+    } else if (step != SQLITE_DONE) read_failed(db, sqlite3_errmsg(h), sql);
     sqlite3_finalize(stmt);
     record_query(db, sql, params, (int64_t)lyn_arr_len(rows), now_ms() - t0);
+    if (step != SQLITE_DONE) {
+        forget(&db->wrote);
+        pthread_mutex_unlock(&db->mu);
+        return rows;
+    }
     LynVal *tables = to_tell(db, sql);
     pthread_mutex_unlock(&db->mu);
     tell(db, tables);
@@ -328,30 +495,43 @@ static bool more_sql(sqlite3 *h, const char *rest) {
 }
 
 int64_t lyn_db_exec(LynDb *db, const char *sql, const LynVal *params) {
-    if (!db || !db->sqlite_handle || !sql) return -1;
+    if (!db || !sql) return -1;
     pthread_mutex_lock(&db->mu);
     double t0 = now_ms();
+    if (!connected(db, sql)) { pthread_mutex_unlock(&db->mu); return -1; }
+    bool twice = false;
+once_more:;
     sqlite3 *h = (sqlite3 *)db->sqlite_handle;
     sqlite3_stmt *stmt = NULL;
     db->last_err[0] = '\0';
+    db->moved = false;
 
     const char *rest = NULL;
     if (sqlite3_prepare_v2(h, sql, -1, &stmt, &rest) != SQLITE_OK) {
         db_failed(db, sqlite3_errmsg(h), sql);
+        forget(&db->wrote);
         pthread_mutex_unlock(&db->mu);
         return -1;
     }
     if (more_sql(h, rest)) { /* LYN-DB-EXEC always has a list of values: a text in its SQL can't bring a second statement along */
         sqlite3_finalize(stmt);
+        forget(&db->wrote);
         if (params) db_failed(db, "this is more than one statement, and none of them ran: LYN-DB-EXEC-SCRIPT runs several, without values", sql);
         pthread_mutex_unlock(&db->mu);
         return !params && lyn_db_exec_script(db, sql) ? 0 : -1;
     }
     bind_params(stmt, params);
     int rc = sqlite3_step(stmt);
-    if (rc != SQLITE_DONE && rc != SQLITE_ROW) {
-        db_failed(db, sqlite3_errmsg(h), sql);
+    if (rc == SQLITE_BUSY && !twice) {
         sqlite3_finalize(stmt);
+        stmt = NULL;
+        twice = true;
+        if (again(db)) goto once_more;
+    }
+    if (rc != SQLITE_DONE && rc != SQLITE_ROW) {
+        db_failed(db, rc == SQLITE_BUSY && db->sqlite_handle ? "database is locked" : db->sqlite_handle ? sqlite3_errmsg(h) : db->last_err, sql);
+        sqlite3_finalize(stmt);
+        forget(&db->wrote);
         pthread_mutex_unlock(&db->mu);
         return -1;
     }
@@ -365,16 +545,24 @@ int64_t lyn_db_exec(LynDb *db, const char *sql, const LynVal *params) {
 }
 
 bool lyn_db_exec_script(LynDb *db, const char *sql) {
-    if (!db || !db->sqlite_handle || !sql) return false;
+    if (!db || !sql) return false;
     pthread_mutex_lock(&db->mu);
+    if (!connected(db, sql)) { pthread_mutex_unlock(&db->mu); return false; }
     sqlite3 *h = (sqlite3 *)db->sqlite_handle;
     char *err = NULL;
-    int rc = sqlite3_exec(h, sql, NULL, NULL, &err);
+    db->last_err[0] = '\0';
+    db->moved = false;
+    int before = sqlite3_total_changes(h), rc = sqlite3_exec(h, sql, NULL, NULL, &err);
+    if (rc == SQLITE_BUSY && sqlite3_total_changes(h) == before && again(db)) { /* (it had waited at its first change) */
+        sqlite3_free(err);
+        err = NULL;
+        rc = sqlite3_exec(db->sqlite_handle, sql, NULL, NULL, &err);
+    }
     if (err) {
         db_failed(db, err, sql);
         sqlite3_free(err);
     }
-    LynVal *tables = to_tell(db, NULL);
+    LynVal *tables = db->sqlite_handle ? to_tell(db, NULL) : NULL;
     pthread_mutex_unlock(&db->mu);
     tell(db, tables);
     return rc == SQLITE_OK;
@@ -383,7 +571,7 @@ bool lyn_db_exec_script(LynDb *db, const char *sql) {
 int64_t lyn_db_last_insert_id(LynDb *db) {
     if (!db || !db->sqlite_handle) return 0;
     pthread_mutex_lock(&db->mu);
-    int64_t id = sqlite3_last_insert_rowid((sqlite3 *)db->sqlite_handle);
+    int64_t id = db->sqlite_handle ? sqlite3_last_insert_rowid((sqlite3 *)db->sqlite_handle) : 0;
     pthread_mutex_unlock(&db->mu);
     return id;
 }
@@ -408,6 +596,18 @@ bool lyn_db_end_request(LynDb *db) {
 }
 
 bool lyn_db_is_keyword(const char *name) { return name && sqlite3_keyword_check(name, (int)strlen(name)) != 0; }
+
+/* Does the statement name a column that holds a secret? */
+bool lyn_db_names_a_secret(const char *sql) {
+    char word[128];
+    for (const char *p = sql; p && *p;) {
+        size_t n = 0;
+        while (is_ident_char(p[n])) n++;
+        if (n && n < sizeof(word)) { memcpy(word, p, n); word[n] = '\0'; if (lyn_db_is_secret_column(word)) return true; }
+        p += n ? n : 1;
+    }
+    return false;
+}
 
 /* A column that holds a secret: never in exports, Studio, the console or the signed-in user's data */
 bool lyn_db_is_secret_column(const char *name) {
@@ -474,7 +674,7 @@ static bool has_secret_column(LynDb *db, const char *table) {
     sqlite3_stmt *st = NULL;
     bool yes = true;
     pthread_mutex_lock(&db->mu);
-    if (sqlite3_prepare_v2((sqlite3 *)db->sqlite_handle, "SELECT name FROM pragma_table_info(?)", -1, &st, NULL) == SQLITE_OK) {
+    if (db->sqlite_handle && sqlite3_prepare_v2((sqlite3 *)db->sqlite_handle, "SELECT name FROM pragma_table_info(?)", -1, &st, NULL) == SQLITE_OK) {
         sqlite3_bind_text(st, 1, table, -1, SQLITE_TRANSIENT);
         for (yes = false; !yes && sqlite3_step(st) == SQLITE_ROW;) yes = lyn_db_is_secret_column((const char *)sqlite3_column_text(st, 0));
         sqlite3_finalize(st);
@@ -516,7 +716,7 @@ static bool all_columns_inside(LynDb *db, const char *sql) {
 }
 
 bool lyn_db_fills_a_secret(LynDb *db, const char *sql) {
-    if (!db || !db->sqlite_handle) return false;
+    if (!db) return false;
     if (all_columns_inside(db, sql)) return true;
     int into = 0;
     for (const char *p = sql; *p; p++) {
@@ -657,8 +857,11 @@ LynVal *lyn_migrate_dir(LynDb *db, const char *dir, bool back) {
         else if (back && !down) { snprintf(why, sizeof(why), "%s has no part \"-- down\"", name); ok = false; }
         else {
             if (!back && down) *down = '\0';
+            db->one_transaction = true; /* with a COMMIT of its own, what stands before it would stay when the rest fails */
+            db->ended_it = false;
             ok = lyn_db_exec_script(db, back ? down : sql);
-            if (!ok) snprintf(why, sizeof(why), "%s: %.400s", name, db->last_err);
+            db->one_transaction = false;
+            if (!ok) snprintf(why, sizeof(why), "%s: %.400s", name, db->ended_it ? "BEGIN, COMMIT and ROLLBACK can't stand in a migration: all that run together are one transaction" : db->last_err);
         }
         free(sql);
         if (!ok) break;
@@ -873,14 +1076,22 @@ static int too_late(void *until) { return time(NULL) > *(time_t *)until; }
 LynVal *lyn_db_query_readonly(LynDb *db, const char *sql, size_t keep, int64_t *count, char *why, size_t cap, bool *refused) {
     *refused = false;
     *count = 0;
-    if (!db || !db->sqlite_handle || !sql) { snprintf(why, cap, "no database"); return NULL; }
+    if (!db || !sql) { snprintf(why, cap, "no database"); return NULL; }
     char kw[16];
     const char *after = first_word(sql, kw, sizeof(kw));
     bool reading = strcmp(kw, "SELECT") == 0 || strcmp(kw, "WITH") == 0 || strcmp(kw, "VALUES") == 0 || strcmp(kw, "EXPLAIN") == 0;
     if (strcmp(kw, "PRAGMA") == 0) { if (pragma_problem(after, why, cap)) { *refused = true; return NULL; } reading = true; }
     if (!reading) { *refused = true; snprintf(why, cap, *kw ? "%s isn't a query that only reads" : "it is empty", kw); return NULL; }
-    pthread_mutex_lock(&db->mu);
-    sqlite3 *h = (sqlite3 *)db->sqlite_handle;
+    /* On a connection of its own, which holds nobody up: a query without an end would keep the app waiting. (One in memory has only one.) */
+    sqlite3 *h = NULL;
+    bool own = !in_memory(db);
+    if (own && sqlite3_open_v2(db->path, &h, SQLITE_OPEN_READWRITE, NULL) != SQLITE_OK) {
+        snprintf(why, cap, "%s", h ? sqlite3_errmsg(h) : "out of memory");
+        sqlite3_close(h);
+        return NULL;
+    }
+    if (own) sqlite3_busy_timeout(h, 5000);
+    else { pthread_mutex_lock(&db->mu); h = (sqlite3 *)db->sqlite_handle; }
     sqlite3_stmt *stmt = NULL;
     const char *tail = NULL;
     LynVal *rows = NULL;
@@ -920,6 +1131,8 @@ LynVal *lyn_db_query_readonly(LynDb *db, const char *sql, size_t keep, int64_t *
     sqlite3_exec(h, "PRAGMA query_only = OFF", NULL, NULL, NULL);
 out:
     if (stmt) sqlite3_finalize(stmt);
+    if (own) { sqlite3_close(h); return rows; }
+    forget(&db->wrote);
     pthread_mutex_unlock(&db->mu);
     return rows;
 }
@@ -927,15 +1140,22 @@ out:
 /* Any SQL, one statement or more (Studio's SQL Runner with "Allow write queries"); the rows it changed */
 bool lyn_db_run_sql(LynDb *db, const char *sql, int64_t *affected, char *why, size_t cap) {
     *affected = 0;
-    if (!db || !db->sqlite_handle || !sql) { snprintf(why, cap, "no database"); return false; }
+    if (!db || !sql) { snprintf(why, cap, "no database"); return false; }
     pthread_mutex_lock(&db->mu);
+    if (!connected(db, sql)) { snprintf(why, cap, "%s", db->last_err); pthread_mutex_unlock(&db->mu); return false; }
     sqlite3 *h = (sqlite3 *)db->sqlite_handle;
     int64_t before = sqlite3_total_changes64(h);
     char *msg = NULL;
-    bool ok = sqlite3_exec(h, sql, NULL, NULL, &msg) == SQLITE_OK;
-    if (!ok) snprintf(why, cap, "%s", msg ? msg : sqlite3_errmsg(h));
+    time_t until = time(NULL) + 10;
+    sqlite3_progress_handler(h, 100000, too_late, &until);
+    int rc = sqlite3_exec(h, sql, NULL, NULL, &msg);
+    sqlite3_progress_handler(h, 0, NULL, NULL);
+    if (rc != SQLITE_OK) snprintf(why, cap, "%s", rc == SQLITE_INTERRUPT ? "Stopped: it took more than 10 seconds" : msg ? msg : sqlite3_errmsg(h));
+    look_at_error(db);
     sqlite3_free(msg);
     *affected = sqlite3_total_changes64(h) - before;
+    LynVal *tables = to_tell(db, NULL); /* (also those of the statements before the one with a mistake) */
     pthread_mutex_unlock(&db->mu);
-    return ok;
+    tell(db, tables);
+    return rc == SQLITE_OK;
 }

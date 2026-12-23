@@ -64,7 +64,8 @@ static bool one_job(LynApp *app) {
  * at its end, which would undo that the job was taken, or that it is done. It would run twice. */
 bool lyn_work_one_job(LynApp *app) {
     lyn_cobol_lock();
-    bool did = one_job(app);
+    lyn_app_database(app);
+    bool did = (!app->db || app->db_ready) && one_job(app);
     lyn_cobol_unlock();
     return did;
 }

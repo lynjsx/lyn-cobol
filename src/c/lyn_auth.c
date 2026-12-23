@@ -4,6 +4,7 @@
 #include "lyn_cobol_abi.h"
 
 #include <ctype.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -188,10 +189,54 @@ static LynVal *params1(const char *a) { LynVal *p = lyn_arr(); lyn_arr_push(p, l
 /* A database that leaks holds no usable session id */
 static void store_key(const char *sid, char out[65]) { lyn_sha256_hex((const uint8_t *)sid, strlen(sid), out); }
 
+/* The Admin Console's own sign-in (LYN_ADMIN_PASSWORD) needs no accounts, so it goes on while the database can't be read or
+ * written: those sessions, and only those, are kept in memory then. */
+enum { MEMORY_SESSIONS = 32 };
+static struct { char key[65]; char *data; int64_t born, seen; } memory[MEMORY_SESSIONS];
+static pthread_mutex_t memory_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static void memory_delete(const char *key) {
+    pthread_mutex_lock(&memory_mu);
+    for (int i = 0; i < MEMORY_SESSIONS; i++)
+        if (memory[i].data && !strcmp(memory[i].key, key)) { free(memory[i].data); memory[i].data = NULL; }
+    pthread_mutex_unlock(&memory_mu);
+}
+
+static bool memory_save(const LynSession *s, const char *key, const char *json, int64_t now) {
+    if (strcmp(lyn_obj_get_str(lyn_obj_get(s->data, "_lyn_admin_auth"), "id", ""), "env-admin") != 0) return false;
+    memory_delete(key);
+    pthread_mutex_lock(&memory_mu);
+    int at = 0;
+    for (int i = 0; i < MEMORY_SESSIONS; i++) {
+        if (!memory[i].data) { at = i; break; }
+        if (memory[i].seen < memory[at].seen) at = i;
+    }
+    free(memory[at].data);
+    memory[at].data = lyn_strdup(json);
+    snprintf(memory[at].key, sizeof(memory[at].key), "%s", key);
+    memory[at].born = lyn_obj_get_int(s->data, "_born", now);
+    memory[at].seen = now;
+    pthread_mutex_unlock(&memory_mu);
+    return true;
+}
+
+static LynVal *memory_load(const char *key, int64_t now) {
+    LynVal *data = NULL;
+    pthread_mutex_lock(&memory_mu);
+    for (int i = 0; i < MEMORY_SESSIONS && !data; i++) {
+        if (!memory[i].data || strcmp(memory[i].key, key) != 0 || memory[i].seen < now - SESSION_IDLE || memory[i].born < now - SESSION_MAX) continue;
+        memory[i].seen = now;
+        data = lyn_json_parse(memory[i].data, NULL, 0);
+    }
+    pthread_mutex_unlock(&memory_mu);
+    return data;
+}
+
 static void store_delete(LynSession *s) {
     if (!s->store) return;
     char key[65];
     store_key(lyn_obj_get_str(s->data, "_sid", ""), key);
+    memory_delete(key);
     LynVal *p = params1(key);
     lyn_db_exec(s->store, "DELETE FROM lyn_sessions WHERE id = ?", p);
     lyn_free(p);
@@ -204,7 +249,8 @@ void lyn_session_end_all(LynDb *db, const char *user_id) {
     lyn_free(p);
 }
 
-static void store_save(LynSession *s) {
+/* False: it is kept nowhere, so a cookie would stand for nothing */
+static bool store_save(LynSession *s) {
     int64_t now = (int64_t)time(NULL);
     char key[65];
     store_key(lyn_obj_get_str(s->data, "_sid", ""), key);
@@ -214,12 +260,13 @@ static void store_save(LynSession *s) {
     LynVal *p = lyn_arr();
     lyn_arr_push(p, lyn_str(key)); lyn_arr_push(p, lyn_str(uid)); lyn_arr_push(p, lyn_str(json));
     lyn_arr_push(p, lyn_int(lyn_obj_get_int(s->data, "_born", now))); lyn_arr_push(p, lyn_int(now));
-    lyn_db_exec(s->store, "INSERT OR REPLACE INTO lyn_sessions (id, user_id, data, born, seen) VALUES (?, ?, ?, ?, ?)", p);
+    bool kept = lyn_db_exec(s->store, "INSERT OR REPLACE INTO lyn_sessions (id, user_id, data, born, seen) VALUES (?, ?, ?, ?, ?)", p) >= 0 || memory_save(s, key, json, now);
     lyn_free(p); free(json); free(uid);
     p = lyn_arr();
     lyn_arr_push(p, lyn_int(now - SESSION_IDLE)); lyn_arr_push(p, lyn_int(now - SESSION_MAX));
     lyn_db_exec(s->store, "DELETE FROM lyn_sessions WHERE seen < ? OR born < ?", p);
     lyn_free(p);
+    return kept;
 }
 
 static LynVal *store_load(LynSession *s, const char *sid) {
@@ -227,8 +274,14 @@ static LynVal *store_load(LynSession *s, const char *sid) {
     char key[65];
     store_key(sid, key);
     LynVal *p = params1(key);
+    unsigned failures = lyn_db_read_failures(NULL);
     LynVal *row = lyn_db_query_one(s->store, "SELECT data, born, seen FROM lyn_sessions WHERE id = ?", p);
     lyn_free(p);
+    if (!row) {
+        LynVal *kept = memory_load(key, now);
+        s->unread = !kept && lyn_db_read_failures(NULL) != failures;
+        return kept;
+    }
     LynVal *data = NULL;
     if (row && lyn_obj_get_int(row, "seen", 0) >= now - SESSION_IDLE && lyn_obj_get_int(row, "born", 0) >= now - SESSION_MAX)
         data = lyn_json_parse(lyn_obj_get_str(row, "data", ""), NULL, 0);
@@ -288,7 +341,7 @@ char *lyn_session_cookie_header(LynSession *s) {
     int64_t end = lyn_obj_get_int(s->data, "_born", (int64_t)time(NULL)) + SESSION_MAX;
     LynVal *pay_v = s->store ? lyn_obj() : lyn_clone(s->data);
     if (s->store) {
-        store_save(s);
+        if (!store_save(s)) { lyn_free(pay_v); return NULL; }
         lyn_obj_set_str(pay_v, "_sid", lyn_obj_get_str(s->data, "_sid", ""));
     }
     lyn_obj_set_int(pay_v, "_exp", end);
@@ -585,11 +638,17 @@ void lyn_perms_number_roles(LynDb *db) {
     for (int guard = 0; guard < 100000; guard++) {
         LynVal *row = lyn_db_query_one(db, "SELECT name FROM lyn_roles WHERE rid IS NULL ORDER BY rowid LIMIT 1", NULL);
         if (!row) return;
-        LynVal *a = lyn_arr();
-        lyn_arr_push(a, lyn_str(lyn_obj_get_str(row, "name", "")));
-        lyn_db_exec(db, "UPDATE lyn_roles SET rid = (SELECT COALESCE(MAX(rid), 0) + 1 FROM lyn_roles) WHERE name = ?", a);
-        lyn_free(a);
+        /* An id is never given twice: a console that is still open would change the new role with the id of the one deleted */
+        LynVal *next = lyn_db_query_one(db, "INSERT INTO lyn_counters (name, value) VALUES ('role', 1 + (SELECT COALESCE(MAX(rid), 0) FROM lyn_roles)) "
+                                            "ON CONFLICT(name) DO UPDATE SET value = MAX(value, (SELECT COALESCE(MAX(rid), 0) FROM lyn_roles)) + 1 RETURNING value", NULL);
+        LynVal *b = lyn_arr();
+        lyn_arr_push(b, lyn_int(lyn_obj_get_int(next, "value", 0)));
+        lyn_arr_push(b, lyn_str(lyn_obj_get_str(row, "name", "")));
+        bool ok = next && lyn_db_exec(db, "UPDATE lyn_roles SET rid = ? WHERE name = ? AND rid IS NULL", b) >= 0;
+        lyn_free(b);
+        lyn_free(next);
         lyn_free(row);
+        if (!ok) return;
     }
 }
 
@@ -601,6 +660,7 @@ bool lyn_perms_ensure_schema(LynPermissions *p) {
     add_column(p->db, "lyn_permissions", "label", "TEXT DEFAULT ''");
     add_column(p->db, "lyn_permissions", "is_custom", "INTEGER DEFAULT 0");
     bool ok = lyn_db_exec_script(p->db,
+        "CREATE TABLE IF NOT EXISTS lyn_counters (name TEXT PRIMARY KEY, value INTEGER NOT NULL);"
         "CREATE TABLE IF NOT EXISTS lyn_user_groups (id INTEGER PRIMARY KEY AUTOINCREMENT, slug TEXT NOT NULL UNIQUE, name TEXT NOT NULL, description TEXT DEFAULT '');"
         "CREATE TABLE IF NOT EXISTS lyn_user_group_roles (group_id INTEGER NOT NULL, role_name TEXT NOT NULL, PRIMARY KEY (group_id, role_name));"
         "CREATE TABLE IF NOT EXISTS lyn_user_group_members (group_id INTEGER NOT NULL, user_id TEXT NOT NULL, PRIMARY KEY (group_id, user_id));");

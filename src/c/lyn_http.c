@@ -667,7 +667,7 @@ static void handle_page(LynReqCtx *rc, LynHttpResponse *resp, const LynVal *rout
     }
     if (st) {
         if (st == 429) set_retry_after(rc, resp);
-        plain_page(resp, st, st == 401 ? "Sign in first" : st == 429 ? "Too Many Requests" : "Forbidden");
+        plain_page(resp, st, st == 503 ? "Service Unavailable" : st == 401 ? "Sign in first" : st == 429 ? "Too Many Requests" : "Forbidden");
         return;
     }
     /* Route parameters, then query values that don't hide one, are the page's props */
@@ -966,6 +966,18 @@ void lyn_http_cut_off(LynApp *app, const LynVal *req, const char *what, LynHttpR
     free(page);
 }
 
+/* A program that needed the database: its page would look as if there were no rows */
+static void no_database(LynApp *app, const LynVal *req, LynHttpResponse *resp) {
+    char what[700];
+    snprintf(what, sizeof(what), LYN_NO_DATABASE ": %s", app->db->last_err[0] ? app->db->last_err : app->db->told);
+    char *text = lyn_mask_message(&app->env, what), *page = lyn_error_page(LYN_NO_DATABASE, text);
+    lyn_http_resp_free(resp);
+    lyn_http_resp_init(resp);
+    error_answer(app, req, "", text, page, resp);
+    free(text);
+    free(page);
+}
+
 void lyn_http_handle(LynApp *app, LynVal *req, LynHttpResponse *resp) {
     lyn_http_resp_init(resp);
     struct timespec t0, t1;
@@ -1028,10 +1040,11 @@ void lyn_http_handle(LynApp *app, LynVal *req, LynHttpResponse *resp) {
         for (size_t i = 0; i < lyn_arr_len(rc.page.set_cookies); i++)
             lyn_arr_push(resp->set_cookies, lyn_clone(lyn_arr_get(rc.page.set_cookies, i)));
         if (rc.session.dirty) {
-            char *ck = lyn_session_cookie_header(&rc.session);
-            lyn_arr_push(resp->set_cookies, lyn_str(ck));
+            char *ck = rc.unknown && !lyn_session_get(&rc.session, "_lyn_admin_auth") ? NULL : lyn_session_cookie_header(&rc.session); /* (the visitor's own stays for later) */
+            if (ck) lyn_arr_push(resp->set_cookies, lyn_str(ck));
             free(ck);
         }
+        if (rc.no_db) no_database(app, req, resp);
         /* Pages differ per visitor: no shared cache may keep one */
         if (!lyn_obj_has(resp->headers, "Cache-Control")) lyn_obj_set_str(resp->headers, "Cache-Control", "private, no-cache");
         lyn_req_free(&rc);

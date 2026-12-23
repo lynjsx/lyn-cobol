@@ -304,6 +304,8 @@ static int route_priority_cmp(const void *a, const void *b) {
     return strcmp(pa, pb);
 }
 
+static char *mask_message(const void *env, const char *text) { return lyn_mask_message((const LynEnv *)env, text); }
+
 static void db_table_live_hook(const char *table, bool is_write, void *ud) {
     LynApp *app = (LynApp *)ud;
     if (is_write && app) {
@@ -1005,10 +1007,30 @@ static void run_inits(LynApp *app) {
     }
 }
 
+/* Before every request, job and task: the database may have come back, or be another file (lyn_db_refresh). Then it gets Lyn's
+ * tables, and @Init runs as it does at a start, since the app may make its own tables there. */
+void lyn_app_database(LynApp *app) {
+    if (!app || !app->db || app->setting_up) return;
+    if (lyn_db_refresh(app->db) == app->db_seen) return;
+    app->db_seen = app->db->opened;
+    if (lyn_db_unreadable(app->db)) { app->db_ready = false; return; }
+    bool other = !app->db_ready || app->db->ino != app->db_ino;
+    app->setting_up = true;
+    app->db_ready = true;
+    app->db_ino = app->db->ino;
+    if (other) fprintf(stderr, "[lyn] The database is there again\n");
+    lyn_session_ensure_schema(app->db);
+    lyn_perms_ensure_schema(app->perms);
+    lyn_queue_ensure_schema(app->db);
+    if (other) run_inits(app);
+    app->setting_up = false;
+}
+
 /* What an app has beside its database and its programs. An app that doesn't compile has it too, for Studio */
 static void open_parts(LynApp *app, bool check) {
     lyn_live_init(&app->live); /* first: what the others write into their tables is told as live events */
-    app->perms = lyn_perms_create(app->db);
+    app->perms = lyn_perms_create(app->db_ready ? app->db : NULL);
+    app->perms->db = app->db;
     lyn_rl_init(&app->rl);
     open_cache(app);
     if (!check) lyn_disk_init(&app->disk, app->paths->storage, lyn_env_app_key(&app->env));
@@ -1090,17 +1112,21 @@ static LynApp *load(const char *root_dir, bool check, LynVal **errors_out) {
         snprintf(parent, sizeof(parent), "%s", db);
         char *slash = strrchr(parent, '/');
         if (slash && slash != parent) { *slash = '\0'; lyn_mkdir_p(parent); } /* database/ of a new app */
-        app->db = lyn_db_open(path);
-        if (!app->db) {
-            char msg[PATH_MAX + 64];
-            snprintf(msg, sizeof(msg), "The database %s can't be opened", path);
-            add_error(errors, "DB", NULL, 0, msg);
-            ok = false;
-        }
+        app->db = lyn_db_open_or_later(path);
     }
-    if (app->db) lyn_session_ensure_schema(app->db);
-    if (app->db) app->db->log_queries = !lyn_env_is_prod(&app->env); /* Studio's profiler, in development */
-    if (app->db) lyn_db_set_hook(app->db, db_table_live_hook, app);
+    app->db->mask = mask_message;
+    app->db->mask_with = &app->env;
+    app->db->log_queries = !lyn_env_is_prod(&app->env); /* Studio's profiler, in development */
+    lyn_db_set_hook(app->db, db_table_live_hook, app);
+    app->db_ready = !lyn_db_unreadable(app->db);
+    if (app->db_ready) lyn_session_ensure_schema(app->db);
+    else { /* pages that need none are served, and Studio says why there is none */
+        char *why = lyn_mask_message(&app->env, app->db->last_err);
+        fprintf(stderr, "[lyn] The database %s can't be read: %s. The app starts without it and looks again at each request\n", path, why);
+        free(why);
+    }
+    app->db_seen = app->db->opened;
+    app->db_ino = app->db->ino;
     open_parts(app, check);
 
     ok = ok && compile_app(app, errors) && !wrong_keys; /* the programs are checked too */

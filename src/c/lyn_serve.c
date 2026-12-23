@@ -256,9 +256,11 @@ int lyn_queue_work(const char *dir, bool once) {
         if (once) break;
         nap_ms(500);
     }
-    printf("%d job%s done\n", done, done == 1 ? "" : "s");
+    bool readable = app->db_ready; /* (at the start it was said why it isn't) */
+    if (readable) printf("%d job%s done\n", done, done == 1 ? "" : "s");
+    else fprintf(stderr, "The database can't be read, so its jobs didn't run\n");
     lyn_app_free(app);
-    return 0;
+    return readable ? 0 : 1;
 }
 
 typedef struct { int out; const char *status; double ms; char err[512]; } Result;

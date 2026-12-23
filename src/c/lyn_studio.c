@@ -663,6 +663,8 @@ static void api_db_first_rows(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp)
 
 static void api_db_query(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
     if (!app->db) { fail(app, resp, 400, "Database is not connected"); return; }
+    const LynVal *sent = lyn_obj_get(lyn_body(rc->req), "sql");
+    if (sent && sent->type != LYN_STR && sent->type != LYN_NULL) { fail(app, resp, 422, "\"sql\" has to be text"); return; }
     char wrong[160] = "", *sql = lyn_body_text(lyn_body(rc->req), "sql", wrong, sizeof(wrong));
     bool allow_write = lyn_body_flag(lyn_body(rc->req), "allowWrite", wrong, sizeof(wrong));
     if (*wrong) { free(sql); fail(app, resp, 422, wrong); return; }
@@ -674,7 +676,10 @@ static void api_db_query(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
     char why[600] = "";
     bool refused_ = false;
     int64_t count = 0;
+    bool in_file = *app->paths->database != '\0';
+    if (in_file) lyn_cobol_unlock(); /* it has a connection of its own: the app answers others meanwhile */
     LynVal *rows = lyn_db_query_readonly(app->db, sql, 200, &count, why, sizeof(why), &refused_);
+    if (in_file) lyn_cobol_lock();
     if (rows) {
         lyn_dev_cells(rows);
         LynVal *o = lyn_obj();

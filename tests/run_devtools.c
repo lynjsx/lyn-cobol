@@ -3127,11 +3127,11 @@ static void test_admin_rbac_unreadable(LynApp *app, const char *sam) {
     snprintf(role, sizeof(role), "{\"id\":%lld,\"name\":\"Viewers\",\"permissions\":[\"reports.see\"]}", (long long)lyn_obj_get_int(g, "rid", 0));
     lyn_free(g);
     CHECK(status_of(app, "DELETE", group, NULL, sam, ADMIN) == 403, "a group of a role with more isn't Sam's to delete: 403");
+    const char *UNREAD = "The database can't be read. The server's terminal or log has the details.";
     const struct { const char *method, *url, *body, *said; } ASK[] = {
         {"DELETE", group, NULL, "Nothing was saved: integer overflow"}, {"POST", "/_lyn/admin/api/rbac/roles", role, "Nothing was saved: integer overflow"},
-        {"GET", "/_lyn/admin/api/rbac", NULL, "The database can't be read: integer overflow"}, {"GET", "/_lyn/admin/api/rbac/inspect?userId=2", NULL, "The database can't be read: integer overflow"},
-        {"GET", "/_lyn/admin/api/rbac/inspect?userId=2&check=reports.see", NULL, "The database can't be read: integer overflow"},
-        {"GET", "/_lyn/admin/api/export.csv?table=lyn_roles", NULL, "The database can't be read: integer overflow"}};
+        {"GET", "/_lyn/admin/api/rbac", NULL, UNREAD}, {"GET", "/_lyn/admin/api/rbac/inspect?userId=2", NULL, UNREAD},
+        {"GET", "/_lyn/admin/api/rbac/inspect?userId=2&check=reports.see", NULL, UNREAD}, {"GET", "/_lyn/admin/api/export.csv?table=lyn_roles", NULL, UNREAD}};
     /* why the database fails is for the developer at this computer */
     static const char *const WHO[] = {"", ", in production", ", from elsewhere", ", through a tunnel"};
     for (int who = 0; who < 4; who++) {
@@ -3142,8 +3142,9 @@ static void test_admin_rbac_unreadable(LynApp *app, const char *sam) {
             R r = go(app, ASK[i].method, ASK[i].url, ASK[i].body, sam, who == 2 ? HDR("X-Lyn-Admin", "1", "_ip", "192.0.2.7") : who == 3 ? HDR("X-Lyn-Admin", "1", "X-Forwarded-For", "192.0.2.7") : ADMIN);
             char want[80];
             snprintf(want, sizeof(want), "%s", ASK[i].said);
-            if (who) *strchr(want, ':') = '\0';
-            CHECK(r.status == 500 && strcmp(err_of(&r), want) == 0, "roles that can't be read%s: %s %s: 500, %s: %d %.300s", WHO[who], ASK[i].method, ASK[i].url, want, r.status, r.body);
+            bool saving = ASK[i].said != UNREAD;
+            if (who && saving) *strchr(want, ':') = '\0';
+            CHECK(r.status == (saving ? 500 : 503) && strcmp(err_of(&r), want) == 0, "roles that can't be read%s: %s %s: %s: %d %.300s", WHO[who], ASK[i].method, ASK[i].url, want, r.status, r.body);
             done(&r);
         }
         app->env.is_prod = false;
@@ -3544,7 +3545,7 @@ static void test_project_odds(void) {
     if (a) lyn_app_free(a);
     lyn_free(errs);
     rm_rf(TMP "/dup");
-    /* the database is a folder */
+    /* the database is a folder: the app starts, and says so */
     rm_rf(TMP "/nodb");
     put(TMP "/nodb/.env", KEY);
     put(TMP "/nodb/lyn.json", "{\"database\": \"ui/pages\"}");
@@ -3552,10 +3553,9 @@ static void test_project_odds(void) {
     errs = NULL;
     stderr_to(TMP "/nodb.err");
     a = lyn_app_load(TMP "/nodb", &errs);
-    free(stderr_back(TMP "/nodb.err"));
-    e = lyn_arr_get(errs, 0);
-    CHECK(!a && strcmp(lyn_obj_get_str(e, "code", ""), "DB") == 0 && strstr(lyn_obj_get_str(e, "message", ""), "can't be opened"), "a database that is a folder: a DB error: %s",
-          errs ? lyn_json_stringify(errs) : "");
+    char *said = stderr_back(TMP "/nodb.err");
+    CHECK(a && lyn_arr_len(errs) == 0 && !a->db_ready && lyn_db_unreadable(a->db) && strstr(said, "The app starts without it"), "a database that is a folder: the app starts without it: %s", said);
+    free(said);
     if (a) lyn_app_free(a);
     lyn_free(errs);
     rm_rf(TMP "/nodb");

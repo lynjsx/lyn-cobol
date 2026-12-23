@@ -76,19 +76,20 @@ static void fail_db(const LynReqCtx *rc, LynHttpResponse *resp, const char *what
     fail_masked(rc->app, resp, 500, msg);
 }
 
-/* Who somebody is stands in the database, sessions too: when it can't be read nobody comes in, and it is said why */
+#define WHERE_WHY "The server's terminal or log has the details."
+#define NO_DATABASE "The database can't be read. " WHERE_WHY
+#define NO_ACCOUNTS "The database can't be read, so Lyn can't tell who may come in here. " WHERE_WHY
+
 static bool database_down(const LynReqCtx *rc, LynHttpResponse *resp) {
-    LynDb *db = rc->app->db;
-    if (!db || !lyn_db_unreadable(db)) return false;
-    fail_db(rc, resp, "The database can't be read", db->last_err);
+    if (!rc->app->db || !lyn_db_unreadable(rc->app->db)) return false;
+    fail(resp, 503, NO_DATABASE);
     return true;
 }
 
 /* A list that is short of what couldn't be read isn't shown: the page would save it like that. failures: the number before */
-static bool reads_failed(const LynReqCtx *rc, LynHttpResponse *resp, unsigned failures) {
-    const char *why;
-    if (lyn_db_read_failures(&why) == failures) return false;
-    fail_db(rc, resp, "The database can't be read", why);
+static bool reads_failed(LynHttpResponse *resp, unsigned failures) {
+    if (lyn_db_read_failures(NULL) == failures) return false;
+    fail(resp, 503, NO_DATABASE);
     return true;
 }
 
@@ -178,6 +179,18 @@ static bool loopback_dev(const LynApp *app) { return !lyn_env_is_prod(&app->env)
 static bool users_table(const LynApp *app) {
     char t[97];
     return lyn_accounts_known(app, t) != 0;
+}
+
+/* Nobody can say who the accounts are: neither whether there are any, nor who is an administrator. Then only what needs none
+ * of them lets somebody in: LYN_ADMIN_PASSWORD, LYN_ADMIN_TOKEN. (A table that isn't there is an app without accounts.) */
+static bool accounts_unreadable(const LynApp *app) {
+    char t[97], sql[128];
+    unsigned failures = lyn_db_read_failures(NULL);
+    if (lyn_accounts_known(app, t) > 0) {
+        snprintf(sql, sizeof(sql), "SELECT 1 FROM \"%s\" LIMIT 1", t);
+        lyn_free(lyn_db_query(app->db, sql, NULL));
+    }
+    return lyn_db_read_failures(NULL) != failures;
 }
 
 static bool login_required(const LynApp *app) { return env_credentials(app) || ability_of(app) || users_table(app); }
@@ -303,6 +316,7 @@ static const LynVal *admin_session_user(const LynApp *app, LynReqCtx *rc) {
     if (!u || u->type != LYN_OBJ) return NULL;
     const LynVal *mark = lyn_session_get(&rc->session, MARK_KEY);
     bool valid = false;
+    unsigned failures = lyn_db_read_failures(NULL);
     size_t ql = strlen(QUICK_MARK);
     if (mark && mark->type == LYN_STR && strncmp(mark->u.s.ptr, QUICK_MARK, ql) == 0) {
         char *now = dev_login_allowed(app, rc) ? current_mark(app, u, NULL) : NULL;
@@ -313,6 +327,7 @@ static const LynVal *admin_session_user(const LynApp *app, LynReqCtx *rc) {
         valid = now && lyn_ct_equal(now, strlen(now), mark->u.s.ptr, mark->u.s.len);
         free(now);
     }
+    if (!valid && lyn_db_read_failures(NULL) != failures) return NULL; /* nobody knows: it may count again when the table can be read */
     if (!valid) {
         lyn_session_del(&rc->session, SESSION_KEY);
         lyn_session_del(&rc->session, MARK_KEY);
@@ -467,8 +482,14 @@ static bool admin_call(LynReqCtx *rc, LynHttpResponse *resp) {
     return true;
 }
 
+static void refuse_all(const LynApp *app, LynHttpResponse *resp, bool api) {
+    if (api) fail(resp, 503, NO_ACCOUNTS);
+    else forbidden_page(app, resp, NO_ACCOUNTS);
+}
+
 static void unauthenticated(const LynApp *app, LynReqCtx *rc, LynHttpResponse *resp, bool api) {
-    if (api) { if (!database_down(rc, resp)) fail(resp, 401, "Unauthenticated"); }
+    if (!env_credentials(app) && accounts_unreadable(app)) refuse_all(app, resp, api);
+    else if (api) fail(resp, 401, "Unauthenticated");
     else login_page(app, rc, resp, is_method(rc, "HEAD"));
 }
 
@@ -480,9 +501,11 @@ static bool access_refused(const LynApp *app, LynReqCtx *rc, LynHttpResponse *re
     if (ability) {
         if (!session && !rc->user) { unauthenticated(app, rc, resp, api); return true; }
         /* the console's own account (LYN_ADMIN_PASSWORD) is the administrator */
+        unsigned failures = lyn_db_read_failures(NULL);
         bool ok = (session && strcmp(lyn_obj_get_str(session, "id", ""), "env-admin") == 0) || user_can(app, rc->user ? rc->user : session, ability);
         if (!ok) {
-            if (api) fail(resp, 403, "Forbidden");
+            if (lyn_db_read_failures(NULL) != failures) refuse_all(app, resp, api); /* what the account may do can't be read */
+            else if (api) fail(resp, 403, "Forbidden");
             else {
                 char reason[300];
                 snprintf(reason, sizeof(reason), "Signed-in account lacks the required '%.200s' permission.", ability);
@@ -566,7 +589,7 @@ static void api_login(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
 
     const LynVal *b = body_of(rc);
     if (wrong_type(resp, b, "email", true) || wrong_type(resp, b, "username", true) || wrong_type(resp, b, "password", false)) return;
-    if (database_down(rc, resp)) return;
+    if (!env_credentials(app) && accounts_unreadable(app)) { fail(resp, 503, NO_ACCOUNTS); return; }
     const LynVal *idv = lyn_obj_get(b, "email");
     if (!idv || idv->type == LYN_NULL || (idv->type == LYN_STR && !idv->u.s.len)) idv = lyn_obj_get(b, "username");
     const LynVal *pwv = lyn_obj_get(b, "password");
@@ -674,7 +697,8 @@ static void api_logout(LynReqCtx *rc, LynHttpResponse *resp) {
 static void api_dev_login(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
     if (!is_method(rc, "POST")) { not_allowed(resp, "POST"); return; }
     if (!dev_login_allowed(app, rc)) { fail(resp, 403, "Quick admin picker is only available on localhost in development"); return; }
-    if (wrong_type(resp, body_of(rc), "id", true) || database_down(rc, resp)) return;
+    if (wrong_type(resp, body_of(rc), "id", true)) return;
+    if (accounts_unreadable(app)) { fail(resp, 503, NO_ACCOUNTS); return; }
     const LynVal *idv = lyn_obj_get(body_of(rc), "id");
     char *id = idv && (idv->type == LYN_STR || idv->type == LYN_INT) ? lyn_to_cstr_alloc(idv) : lyn_strdup("");
     if (!*id) { free(id); fail(resp, 422, "Specify an admin account id"); return; }
@@ -1384,7 +1408,7 @@ static void api_rbac(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
     lyn_obj_set(o, "roles", lyn_rbac_roles(app->db));
     lyn_obj_set(o, "groups", lyn_rbac_groups(app->db));
     lyn_obj_set(o, "users", lyn_rbac_users(app));
-    if (reads_failed(rc, resp, failures)) lyn_free(o);
+    if (reads_failed(resp, failures)) lyn_free(o);
     else reply(resp, 200, o);
 }
 
@@ -1478,7 +1502,7 @@ static void api_rbac_inspect(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) 
     char *check = lyn_trim_alloc(lyn_obj_get_str(q, "check", ""));
     unsigned failures = lyn_db_read_failures(NULL);
     LynVal *o = lyn_rbac_inspect(app, uid, check);
-    if (reads_failed(rc, resp, failures)) lyn_free(o);
+    if (reads_failed(resp, failures)) lyn_free(o);
     else if (o) reply(resp, 200, o);
     else {
         char msg[300];
@@ -1510,7 +1534,7 @@ static void api_export_csv(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
     snprintf(sql, sizeof(sql), "SELECT * FROM \"%s\" LIMIT 5000", t);
     unsigned failures = lyn_db_read_failures(NULL);
     LynVal *rows = lyn_db_query(app->db, sql, NULL);
-    if (reads_failed(rc, resp, failures)) { lyn_free(rows); return; }
+    if (reads_failed(resp, failures)) { lyn_free(rows); return; }
     lyn_db_drop_secrets(rows);
     char *csv = lyn_csv_from_rows(rows);
     lyn_free(rows);

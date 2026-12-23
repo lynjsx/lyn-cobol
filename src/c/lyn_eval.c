@@ -35,12 +35,14 @@ void lyn_req_init(LynReqCtx *rc, LynApp *app, LynVal *req_obj) {
     const char *secret = app ? lyn_env_app_key(&app->env) : ""; /* no app: no session is accepted */
     bool secure = app ? lyn_env_is_prod(&app->env) : false;
     lyn_session_init(&rc->session, cname, secret, secure);
+    lyn_app_database(app);
     if (app && app->db) lyn_session_use_store(&rc->session, app->db);
 
     LynVal *cookies = lyn_obj_get(rc->req, "cookies");
     if (cookies) {
         const char *cval = lyn_obj_get_str(cookies, cname, "");
         if (cval && *cval) lyn_session_load(&rc->session, cval);
+        rc->unknown = rc->session.unread;
     }
     LynVal *su = lyn_session_get(&rc->session, "_user");
     if (su && su->type == LYN_OBJ && session_counts(rc, su)) {
@@ -94,8 +96,15 @@ static void password_mark(const LynVal *row, char out[17]) {
 
 static void refresh_user(LynReqCtx *rc) {
     if (!has_user_table(rc)) return;
+    unsigned failures = lyn_db_read_failures(NULL);
     LynVal *row = user_row(rc, lyn_obj_get(rc->user, "id"));
     char mark[17];
+    if (!row && lyn_db_read_failures(NULL) != failures) { /* not gone: nobody knows. The session stays for when the table can be read */
+        lyn_free(rc->user);
+        rc->user = NULL;
+        rc->unknown = true;
+        return;
+    }
     password_mark(row, mark);
     if (!row || strcmp(mark, lyn_obj_get_str(rc->session.data, "_pwm", "")) != 0) {
         lyn_free(row);
@@ -198,6 +207,7 @@ int lyn_guard(LynReqCtx *rc, const LynVal *anns, const char *what, char *err, si
             return 429;
         }
     }
+    if (!rc->user && rc->unknown && (lyn_obj_has(anns, "Auth") || lyn_obj_has(anns, "Permission"))) { snprintf(err, cap, LYN_NO_DATABASE); return 503; }
     if (lyn_obj_has(anns, "Auth")) {
         if (!rc->user) { snprintf(err, cap, "Sign in first"); return 401; }
         const LynVal *roles = ann_args(anns, "Auth");
