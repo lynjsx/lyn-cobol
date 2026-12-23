@@ -112,6 +112,14 @@ LynVal *lyn_rbac_effective(LynDb *db, const char *uid, const char *role);
 LynVal *lyn_rbac_users(const LynApp *app);                      /* [{id, name, email, role}] */
 LynVal *lyn_rbac_inspect(LynApp *app, const char *uid, const char *check); /* NULL: no user has the id */
 bool    lyn_rbac_matches(const char *grant, const char *needed);
+bool    lyn_rbac_holds(LynDb *db, const char *uid, const char *role, const char *key); /* so may hand it out: nothing of it is denied to them */
+void    lyn_rbac_role_keys(LynDb *db, int64_t id, LynVal *keys);     /* adds what the role gives and what it denies */
+void    lyn_rbac_audit(LynDb *db, const char *actor, const char *action, const char *target, const char *detail);
+/* A change of the console: all of it or nothing. end(db, true) is false when a statement (or the commit) failed; error()
+ * then says why, NULL without one */
+bool        lyn_rbac_begin(LynDb *db);
+bool        lyn_rbac_end(LynDb *db, bool keep);
+const char *lyn_rbac_error(void);
 
 #ifdef __cplusplus
 }

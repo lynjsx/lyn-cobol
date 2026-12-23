@@ -2299,7 +2299,17 @@ static void test_admin_env_and_token(LynApp *app) {
     CHECK(r.status == 200 && strstr(r.body, "\"devAccounts\":[]"), "guarded: no quick sign-in offered");
     done(&r);
     CHECK(status_of(app, "POST", "/_lyn/admin/api/dev-login", "{\"id\":1}", NULL, ADMIN) == 403, "and dev-login refused");
-    CHECK(status_of(app, "GET", "/_lyn/admin/login", NULL, NULL, HDR("Host", "admin.example.org")) == 200, "guarded without LYN_ADMIN_HOSTS: any host name");
+    CHECK(status_of(app, "GET", "/_lyn/admin/login", NULL, NULL, HDR("Host", "admin.example.org")) == 403, "in development a password doesn't let another host name in");
+    setenv("LYN_ADMIN_HOSTS", "admin.example.org", 1);
+    CHECK(status_of(app, "GET", "/_lyn/admin/login", NULL, NULL, HDR("Host", "admin.example.org")) == 200, "one of LYN_ADMIN_HOSTS is");
+    CHECK(status_of(app, "GET", "/_lyn/admin/login", NULL, NULL, HDR("Host", "localhost:8080")) == 200, "and localhost stays in");
+    unsetenv("LYN_ADMIN_HOSTS");
+    app->env.is_prod = true;
+    CHECK(status_of(app, "GET", "/_lyn/admin/login", NULL, NULL, HDR("Host", "admin.example.org")) == 200, "on a server with a password: any host name");
+    setenv("LYN_ADMIN_HOSTS", "admin.example.org", 1);
+    CHECK(status_of(app, "GET", "/_lyn/admin/login", NULL, NULL, HDR("Host", "other.example.org")) == 403, "but only those of LYN_ADMIN_HOSTS, when it names any");
+    unsetenv("LYN_ADMIN_HOSTS");
+    app->env.is_prod = false;
     CHECK(status_of(app, "GET", "/_lyn/admin/login", NULL, NULL, HDR("_ip", "10.1.2.3")) == 200, "and from another computer");
     CHECK(status_of(app, "POST", "/_lyn/admin/api/login", "{\"email\":\"boss@example.com\",\"password\":\"correct horse 2\"}", NULL, ADMIN_IP("127.0.5.1")) == 401, "a wrong password: 401");
     CHECK(status_of(app, "POST", "/_lyn/admin/api/login", "{\"email\":\"ann@example.com\",\"password\":\"ann-password-1\"}", NULL, ADMIN_IP("127.0.5.1")) == 401,
@@ -2591,6 +2601,75 @@ static void test_admin_csv(LynApp *app, const char *cookie) {
     lyn_db_exec_script(app->db, "DROP TABLE cells;");
 }
 
+static size_t rows_in(LynDb *db, const char *sql) {
+    LynVal *rows = lyn_db_query(db, sql, NULL);
+    size_t n = lyn_arr_len(rows);
+    lyn_free(rows);
+    return n;
+}
+
+/* A change of Access Control is all of it or nothing, is written down, and leaves nobody with what no role gives */
+static void test_admin_rbac_changes(LynApp *app, const char *cookie, int64_t rid, int64_t gid) {
+    LynDb *db = app->db;
+    char body[300];
+    R r;
+    static const char *const BADPERMS[][2] = {{"[\"tasks.delete\",\"has space\"]", "Invalid permission key 'has space'."}, {"[\"\"]", "Invalid permission key ''."},
+                                              {"[\"a|b\"]", "Invalid permission key 'a|b'."}, {"[true]", "\"permissions\" has to be a list"}, {"\"*\"", "\"permissions\" has to be a list"}};
+    for (size_t i = 0; i < sizeof(BADPERMS) / sizeof(BADPERMS[0]); i++) {
+        snprintf(body, sizeof(body), "{\"id\":%lld,\"name\":\"Changed\",\"slug\":\"changed\",\"permissions\":%s}", (long long)rid, BADPERMS[i][0]);
+        r = go(app, "POST", "/_lyn/admin/api/rbac/roles", body, cookie, ADMIN);
+        CHECK(r.status == 422 && strstr(err_of(&r), BADPERMS[i][1]), "a role with permissions %s: 422: %d %s", BADPERMS[i][0], r.status, r.body);
+        done(&r);
+    }
+    CHECK(rows_in(db, "SELECT 1 FROM lyn_roles WHERE name = 'changed'") == 0 && rows_in(db, "SELECT 1 FROM lyn_role_permissions WHERE role_name = 'writers_room'") == 2,
+          "and the role is as it was");
+    /* a key that code gave the role stays, though this page wouldn't make it; what is denied to the role stays too */
+    lyn_db_exec_script(db, "INSERT INTO lyn_role_permissions (role_name, permission_name, effect) VALUES ('writers_room', 'odd key', 'allow'), ('writers_room', 'tasks.wipe', 'deny');");
+    snprintf(body, sizeof(body), "{\"id\":%lld,\"name\":\"Writers\",\"permissions\":[\"reports.see\",\"tasks.delete\",\"odd key\"]}", (long long)rid);
+    CHECK(status_of(app, "POST", "/_lyn/admin/api/rbac/roles", body, cookie, ADMIN) == 200 &&
+          rows_in(db, "SELECT 1 FROM lyn_role_permissions WHERE role_name = 'writers_room' AND permission_name IN ('odd key', 'tasks.wipe')") == 2, "a key of the code's stays, and so does a deny");
+    /* a statement that fails: 500, and nothing of the change stays */
+    lyn_db_exec_script(db, "CREATE TRIGGER no_more BEFORE INSERT ON lyn_role_permissions BEGIN SELECT RAISE(ABORT, 'no S3cr/et@1 more'); END;");
+    snprintf(body, sizeof(body), "{\"id\":%lld,\"name\":\"Halfway\",\"slug\":\"halfway\",\"permissions\":[\"tasks.delete\"]}", (long long)rid);
+    lyn_obj_set_str(app->env.vars, "MAIL_PASSWORD", "S3cr/et@1");
+    r = go(app, "POST", "/_lyn/admin/api/rbac/roles", body, cookie, ADMIN);
+    CHECK(r.status == 500 && strncmp(err_of(&r), "Nothing was saved: ", 19) == 0 && !strstr(r.body, "S3cr"), "a statement that fails: 500, masked: %d %s", r.status, r.body);
+    done(&r);
+    CHECK(rows_in(db, "SELECT 1 FROM lyn_roles WHERE name = 'writers_room' AND label = 'Writers'") == 1 && rows_in(db, "SELECT 1 FROM lyn_role_permissions WHERE role_name = 'writers_room'") == 5 - 1,
+          "and the role has its name and its permissions");
+    CHECK(status_of(app, "POST", "/_lyn/admin/api/rbac/roles", "{\"name\":\"New one\",\"permissions\":[\"tasks.delete\"]}", cookie, ADMIN) == 500 &&
+          rows_in(db, "SELECT 1 FROM lyn_roles WHERE name = 'new_one'") == 0, "nor is there half a new role");
+    lyn_obj_del(app->env.vars, "MAIL_PASSWORD");
+    lyn_db_exec_script(db, "DROP TRIGGER no_more; CREATE TRIGGER keep BEFORE DELETE ON lyn_user_groups BEGIN SELECT RAISE(ABORT, 'kept'); END;");
+    snprintf(body, sizeof(body), "/_lyn/admin/api/rbac/groups?id=%lld", (long long)gid);
+    CHECK(status_of(app, "DELETE", body, NULL, cookie, ADMIN) == 500 && rows_in(db, "SELECT 1 FROM lyn_user_group_members") == 3, "a group that can't be deleted keeps its members");
+    lyn_db_exec_script(db, "DROP TRIGGER keep; DELETE FROM lyn_role_permissions WHERE permission_name IN ('odd key', 'tasks.wipe');");
+    /* rows of roles and groups that aren't there: not listed, and nobody may do anything through them */
+    lyn_db_exec_script(db, "INSERT INTO lyn_user_group_roles VALUES (777, 'writers_room'); INSERT INTO lyn_user_group_members VALUES (777, '3');"
+                           "INSERT INTO lyn_user_group_roles VALUES (1, 'ghost'); INSERT INTO lyn_role_permissions (role_name, permission_name) VALUES ('ghost', 'ghost.walk');"
+                           "INSERT INTO lyn_user_roles (user_id, role_name) VALUES ('3', 'ghost');");
+    r = go(app, "GET", "/_lyn/admin/api/rbac", NULL, cookie, ADMIN);
+    const LynVal *role = find_by(lyn_obj_get(r.json, "roles"), "slug", "writers_room");
+    CHECK(lyn_obj_get_int(role, "groupCount", 0) == 1 && lyn_arr_len(lyn_obj_get(role, "groupIds")) == 1 && !strstr(r.body, "777") && !strstr(r.body, "ghost"), "a group and a role that aren't there: not listed: %s", r.body);
+    done(&r);
+    r = go(app, "GET", "/_lyn/admin/api/rbac/inspect?userId=3&check=ghost.walk", NULL, cookie, ADMIN);
+    CHECK(r.status == 200 && !lyn_obj_get_bool(lyn_obj_get(r.json, "check"), "allowed", true) && !strstr(r.body, "tasks.delete") && !strstr(r.body, "writers"), "and give nobody a permission: %s", r.body);
+    done(&r);
+    lyn_db_exec_script(db, "DELETE FROM lyn_user_group_roles WHERE group_id = 777 OR role_name = 'ghost'; DELETE FROM lyn_user_group_members WHERE group_id = 777;"
+                           "DELETE FROM lyn_role_permissions WHERE role_name = 'ghost'; DELETE FROM lyn_user_roles WHERE role_name = 'ghost';");
+    /* who changed what is written down */
+    CHECK(rows_in(db, "SELECT 1 FROM lyn_permission_audit WHERE actor = 'ann@example.com' AND action = 'create_group' AND target = 'night_shift'") == 1 &&
+          rows_in(db, "SELECT 1 FROM lyn_permission_audit WHERE action = 'update_role' AND target = 'halfway'") == 0, "who made the group is written down, and nothing that wasn't saved");
+    /* a permission that code defines keeps being code's */
+    CHECK(status_of(app, "POST", "/_lyn/admin/api/rbac/permissions", "{\"key\":\"reports.see\",\"label\":\"See\"}", cookie, ADMIN) == 200, "code's permission given another label");
+    r = go(app, "DELETE", "/_lyn/admin/api/rbac/permissions?key=reports.see", NULL, cookie, ADMIN);
+    CHECK(r.status == 200 && !lyn_obj_get_bool(r.json, "deleted", true) && rows_in(db, "SELECT 1 FROM lyn_role_permissions WHERE permission_name = 'reports.see' AND role_name = 'staff'") == 1,
+          "it can't be deleted here, and its roles keep it: %s", r.body);
+    done(&r);
+    static const char *const NOKEY[] = {"{}", "{\"key\":\"\"}", "{\"key\":\"  \"}", "{\"key\":null}", NULL};
+    for (int i = 0; NOKEY[i]; i++) CHECK(status_of(app, "DELETE", "/_lyn/admin/api/rbac/permissions", NOKEY[i], cookie, ADMIN) == 400, "delete permission %s: 400", NOKEY[i]);
+}
+
 static void test_admin_rbac(LynApp *app, const char *cookie) {
     printf("[18] Admin: Access Control and Docs\n");
     test_admin_csv(app, cookie);
@@ -2604,7 +2683,7 @@ static void test_admin_rbac(LynApp *app, const char *cookie) {
     static const char *const BADKEY[] = {"{}", "{\"key\":\"\"}", "{\"key\":\"has space\"}", "{\"key\":\"\xF0\x9F\x98\x80\"}", "{\"key\":\"a</script>\"}", "{\"key\":5}", NULL};
     for (int i = 0; BADKEY[i]; i++) {
         r = go(app, "POST", "/_lyn/admin/api/rbac/permissions", BADKEY[i], cookie, ADMIN);
-        CHECK(r.status == 422 && strstr(err_of(&r), "Invalid permission key"), "permission %s: 422 (%s)", BADKEY[i], r.body);
+        CHECK(r.status == 422 && strstr(err_of(&r), strstr(BADKEY[i], ":5") ? "\"key\" has to be text" : "Invalid permission key"), "permission %s: 422 (%s)", BADKEY[i], r.body);
         done(&r);
     }
     CHECK(status_of(app, "POST", "/_lyn/admin/api/rbac/permissions", "[\"tasks.delete\"]", cookie, ADMIN) == 400, "a list for a body: 400");
@@ -2663,13 +2742,35 @@ static void test_admin_rbac(LynApp *app, const char *cookie) {
     lyn_db_exec(app->db, "DELETE FROM lyn_user_permissions WHERE user_id = '3'", NULL);
     /* groups */
     for (int i = 0; NONAME[i]; i++) CHECK(status_of(app, "POST", "/_lyn/admin/api/rbac/groups", NONAME[i], cookie, ADMIN) == 422, "group %s: 422", NONAME[i]);
-    snprintf(body, sizeof(body), "{\"name\":\"Night shift\",\"roleIds\":[%lld, \"x\", 99999],\"memberIds\":[1, \"2\", 9007199254740993, null]}", (long long)rid);
+    static const char *const BADGROUP[][2] = {
+        {"\"roleIds\":[99999]", "Role #99999 not found."}, {"\"roleIds\":[%lld,\"x\"]", "Role #x not found."}, {"\"roleIds\":[\"%lldx\"]", "not found."},
+        {"\"roleIds\":[-1]", "Role #-1 not found."}, {"\"roleIds\":[1.5]", "\"roleIds\" has to be a list"}, {"\"roleIds\":\"1\"", "\"roleIds\" has to be a list"},
+        {"\"memberIds\":[1,null]", "\"memberIds\" has to be a list"}, {"\"memberIds\":{\"0\":1}", "\"memberIds\" has to be a list"},
+        {"\"slug\":7", "\"slug\" has to be text"}, {"\"id\":\"7x\"", "\"id\" has to be a whole number"}, {"\"id\":true", "\"id\" has to be a whole number"}};
+    for (size_t i = 0; i < sizeof(BADGROUP) / sizeof(BADGROUP[0]); i++) {
+        char part[120];
+        snprintf(part, sizeof(part), BADGROUP[i][0], (long long)rid);
+        snprintf(body, sizeof(body), "{\"name\":\"Night shift\",%s}", part);
+        r = go(app, "POST", "/_lyn/admin/api/rbac/groups", body, cookie, ADMIN);
+        CHECK(r.status == 422 && strstr(err_of(&r), BADGROUP[i][1]), "a group with %s: 422: %d %s", part, r.status, r.body);
+        done(&r);
+    }
+    CHECK(rows_in(app->db, "SELECT id FROM lyn_user_groups") == 0, "and none of them was made");
+    snprintf(body, sizeof(body), "{\"name\":\"Night shift\",\"roleIds\":[%lld, \"%lld\"],\"memberIds\":[1, \"2\", 9007199254740993, \" \"]}", (long long)rid, (long long)rid);
     r = go(app, "POST", "/_lyn/admin/api/rbac/groups", body, cookie, ADMIN);
     const LynVal *grp = lyn_obj_get(r.json, "group");
     int64_t gid = lyn_obj_get_int(grp, "id", 0);
     CHECK(r.status == 200 && gid > 0 && strcmp(lyn_obj_get_str(grp, "slug", ""), "night_shift") == 0, "a group with odd role and member ids: %s", r.body);
     done(&r);
     CHECK(status_of(app, "POST", "/_lyn/admin/api/rbac/groups", "{\"name\":\"Night Shift\"}", cookie, ADMIN) == 422, "the same slug: 422");
+    /* refused: not even the name in the same request changes, and the group keeps its roles */
+    snprintf(body, sizeof(body), "{\"id\":%lld,\"name\":\"Renamed\",\"slug\":\"renamed\",\"roleIds\":[99999],\"memberIds\":[]}", (long long)gid);
+    r = go(app, "POST", "/_lyn/admin/api/rbac/groups", body, cookie, ADMIN);
+    CHECK(r.status == 422 && strcmp(err_of(&r), "Role #99999 not found.") == 0, "an unknown role: 422: %s", r.body);
+    done(&r);
+    CHECK(rows_in(app->db, "SELECT 1 FROM lyn_user_groups WHERE name = 'Night shift' AND slug = 'night_shift'") == 1 &&
+          rows_in(app->db, "SELECT 1 FROM lyn_user_group_roles") == 1 && rows_in(app->db, "SELECT 1 FROM lyn_user_group_members") == 3, "and nothing changed");
+    test_admin_rbac_changes(app, cookie, rid, gid);
     /* inspect a member of the group: the group's roles, and where they come from */
     r = go(app, "GET", "/_lyn/admin/api/rbac/inspect?userId=2", NULL, cookie, ADMIN);
     CHECK(r.status == 200 && strstr(r.body, "\"night_shift\"") && strstr(r.body, "group: Night shift"), "inspect Sam, in Night shift: %.400s", r.body);
@@ -2816,6 +2917,17 @@ static void test_admin_ability(LynApp *app) {
     CHECK(r.status == 200 && vid > 0, "a role of what Sam holds: 200");
     done(&r);
     CHECK(status_of(app, "POST", "/_lyn/admin/api/rbac/roles", "{\"name\":\"Gods\",\"permissions\":[\"*\"]}", sam, ADMIN) == 403, "a role of everything: 403");
+    /* what is denied to Sam isn't Sam's to give, also under a wider rule */
+    lyn_db_exec_script(app->db, "INSERT INTO lyn_role_permissions (role_name, permission_name, effect) VALUES ('staff', 'tasks.*', 'allow');"
+                                "INSERT INTO lyn_user_permissions (user_id, permission_name, effect) VALUES ('2', 'tasks.delete', 'deny');");
+    static const struct { const char *perms; int status; } GIVE[] = {{"[\"tasks.edit\"]", 200}, {"[\"tasks.delete\"]", 403}, {"[\"TASKS.Delete\"]", 403}, {"[\"tasks.*\"]", 403}, {"[\"tasks.edit\",\"tasks.delete\"]", 403}};
+    for (size_t i = 0; i < sizeof(GIVE) / sizeof(GIVE[0]); i++) {
+        char give[200];
+        snprintf(give, sizeof(give), "{\"name\":\"Give %zu\",\"permissions\":%s}", i, GIVE[i].perms);
+        CHECK(status_of(app, "POST", "/_lyn/admin/api/rbac/roles", give, sam, ADMIN) == GIVE[i].status, "Sam has tasks.* without tasks.delete, and gives %s: %d", GIVE[i].perms, GIVE[i].status);
+    }
+    CHECK(rows_in(app->db, "SELECT 1 FROM lyn_roles WHERE name LIKE 'give%'") == 1, "only the first one was made");
+    lyn_db_exec_script(app->db, "DELETE FROM lyn_role_permissions WHERE role_name = 'staff' AND permission_name = 'tasks.*'; DELETE FROM lyn_user_permissions WHERE user_id = '2';");
     char body[200];
     snprintf(body, sizeof(body), "{\"name\":\"Mine\",\"roleIds\":[%lld]}", (long long)vid);
     CHECK(status_of(app, "POST", "/_lyn/admin/api/rbac/groups", body, sam, ADMIN) == 200, "a group of a role Sam may hand out");

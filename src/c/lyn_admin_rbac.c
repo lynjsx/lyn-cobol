@@ -114,6 +114,55 @@ static void sort_strs(LynVal *arr) {
 static LynVal *params1(LynVal *v) { LynVal *a = lyn_arr(); lyn_arr_push(a, v); return a; }
 
 /* =========================================================================
+ * A change: all of its statements, or none
+ * ========================================================================= */
+
+static __thread bool change_failed;
+static __thread char change_error[512];
+
+/* A statement of the change; the first one that fails is remembered, and nothing of the change stays */
+static int64_t run(LynDb *db, const char *sql, const LynVal *args) {
+    int64_t n = lyn_db_exec(db, sql, args);
+    if (n < 0 && !change_failed) {
+        change_failed = true;
+        snprintf(change_error, sizeof(change_error), "%s", db->last_err);
+    }
+    return n;
+}
+
+bool lyn_rbac_begin(LynDb *db) {
+    change_failed = false;
+    change_error[0] = '\0';
+    if (lyn_db_begin(db)) return true;
+    change_failed = true;
+    snprintf(change_error, sizeof(change_error), "%s", db->last_err);
+    return false;
+}
+
+const char *lyn_rbac_error(void) { return change_failed ? change_error : NULL; }
+
+bool lyn_rbac_end(LynDb *db, bool keep) {
+    if (keep && !change_failed) {
+        if (lyn_db_commit(db)) return true;
+        change_failed = true;
+        snprintf(change_error, sizeof(change_error), "%s", db->last_err);
+        return false;
+    }
+    lyn_db_end_request(db); /* rolls back */
+    return false;
+}
+
+void lyn_rbac_audit(LynDb *db, const char *actor, const char *action, const char *target, const char *detail) {
+    LynVal *a = lyn_arr();
+    lyn_arr_push(a, lyn_str(actor));
+    lyn_arr_push(a, lyn_str(action));
+    lyn_arr_push(a, lyn_str(target));
+    lyn_arr_push(a, lyn_str(detail));
+    run(db, "INSERT INTO lyn_permission_audit (actor, action, target, detail) VALUES (?, ?, ?, ?)", a);
+    lyn_free(a);
+}
+
+/* =========================================================================
  * Permission objects: from the source, and the database's
  * ========================================================================= */
 
@@ -327,9 +376,9 @@ LynVal *lyn_rbac_save_permission(LynDb *db, const LynVal *body, char *err, size_
     lyn_arr_push(a, lyn_str(label));
     lyn_arr_push(a, lyn_str(cat));
     lyn_arr_push(a, lyn_str(desc));
-    lyn_db_exec(db, "INSERT INTO lyn_permissions (name, label, group_name, description, is_custom) VALUES (?, ?, ?, ?, 1) "
+    run(db, "INSERT INTO lyn_permissions (name, label, group_name, description, is_custom) VALUES (?, ?, ?, ?, 1) "
                     "ON CONFLICT(name) DO UPDATE SET label = excluded.label, group_name = excluded.group_name, "
-                    "description = excluded.description, is_custom = 1", a);
+                    "description = excluded.description", a); /* (one that code defines stays code's: it can't be deleted here) */
     lyn_free(a);
     LynVal *o = lyn_obj();
     lyn_obj_set_str(o, "key", key);
@@ -347,8 +396,8 @@ bool lyn_rbac_delete_permission(LynDb *db, const char *raw) {
     bool deleted = false;
     if (*key) {
         LynVal *a = params1(lyn_str(key));
-        deleted = lyn_db_exec(db, "DELETE FROM lyn_permissions WHERE name = ? AND is_custom = 1", a) > 0;
-        lyn_db_exec(db, "DELETE FROM lyn_role_permissions WHERE permission_name = ?", a);
+        deleted = run(db, "DELETE FROM lyn_permissions WHERE name = ? AND is_custom = 1", a) > 0;
+        if (deleted) run(db, "DELETE FROM lyn_role_permissions WHERE permission_name = ?", a);
         lyn_free(a);
     }
     free(key);
@@ -377,7 +426,7 @@ static LynVal *role_object(LynDb *db, const LynVal *r) {
     const char *slug = lyn_obj_get_str(r, "name", ""), *label = lyn_obj_get_str(r, "label", "");
     LynVal *o = lyn_obj(), *perms = role_perms(db, slug), *gids = lyn_arr();
     LynVal *a = params1(lyn_str(slug));
-    LynVal *rows = lyn_db_query(db, "SELECT DISTINCT group_id FROM lyn_user_group_roles WHERE role_name = ? ORDER BY group_id", a);
+    LynVal *rows = lyn_db_query(db, "SELECT DISTINCT group_id FROM lyn_user_group_roles WHERE role_name = ? AND group_id IN (SELECT id FROM lyn_user_groups) ORDER BY group_id", a);
     for (size_t i = 0; i < lyn_arr_len(rows); i++) lyn_arr_push(gids, lyn_int(lyn_obj_get_int(lyn_arr_get(rows, i), "group_id", 0)));
     lyn_free(rows);
     lyn_free(a);
@@ -413,22 +462,35 @@ LynVal *lyn_rbac_role(LynDb *db, int64_t id) {
     return o;
 }
 
-/* The role's allow rules become exactly perms (its deny rules stay) */
-static void set_role_perms(LynDb *db, const char *slug, const LynVal *perms) {
-    LynVal *a = params1(lyn_str(slug));
-    lyn_db_exec(db, "DELETE FROM lyn_role_permissions WHERE role_name = ? AND effect = 'allow'", a);
-    lyn_free(a);
+/* The keys a role is to have, as they are stored; NULL and err for one that is none. What the role already has (code may
+ * have given it a key this page wouldn't make) can stay. */
+static LynVal *wanted_perms(LynDb *db, const char *slug, const LynVal *perms, char *err, size_t cap) {
+    LynVal *want = lyn_arr(), *has = slug ? role_perms(db, slug) : lyn_arr();
     for (size_t i = 0; i < lyn_arr_len(perms); i++) {
         char *raw = lyn_to_cstr_alloc(lyn_arr_get(perms, i)), *k = norm_key(raw);
+        bool ok = valid_key(k);
+        for (size_t j = 0; j < lyn_arr_len(has) && !ok; j++) ok = strcmp(lyn_as_str(lyn_arr_get(has, j), ""), k) == 0;
+        if (ok) push_unique(want, k);
+        else snprintf(err, cap, "Invalid permission key '%.200s'.", raw);
         free(raw);
-        if (valid_key(k)) {
-            LynVal *b = lyn_arr();
-            lyn_arr_push(b, lyn_str(slug));
-            lyn_arr_push(b, lyn_str(k));
-            lyn_db_exec(db, "INSERT OR IGNORE INTO lyn_role_permissions (role_name, permission_name, effect) VALUES (?, ?, 'allow')", b);
-            lyn_free(b);
-        }
         free(k);
+        if (!ok) { lyn_free(want); want = NULL; break; }
+    }
+    lyn_free(has);
+    return want;
+}
+
+/* The role's allow rules become exactly want (its deny rules stay) */
+static void set_role_perms(LynDb *db, const char *slug, const LynVal *want) {
+    LynVal *a = params1(lyn_str(slug));
+    run(db, "DELETE FROM lyn_role_permissions WHERE role_name = ? AND effect = 'allow'", a);
+    lyn_free(a);
+    for (size_t i = 0; i < lyn_arr_len(want); i++) {
+        LynVal *b = lyn_arr();
+        lyn_arr_push(b, lyn_str(slug));
+        lyn_arr_push(b, lyn_clone(lyn_arr_get(want, i)));
+        run(db, "INSERT OR IGNORE INTO lyn_role_permissions (role_name, permission_name, effect) VALUES (?, ?, 'allow')", b);
+        lyn_free(b);
     }
 }
 
@@ -437,8 +499,8 @@ LynVal *lyn_rbac_save_role(LynDb *db, const LynVal *body, char *err, size_t cap)
     char *name = lyn_trim_alloc(lyn_obj_get_str(body, "name", "")), *desc = lyn_trim_alloc(lyn_obj_get_str(body, "description", ""));
     const char *slug_in = lyn_obj_get_str(body, "slug", "");
     const LynVal *perms = lyn_obj_get(body, "permissions");
-    LynVal *out = NULL;
-    if (!*name) { snprintf(err, cap, "Role name is required."); goto done; }
+    LynVal *out = NULL, *want = NULL;
+    bool set = perms && perms->type == LYN_ARR;
     if (id > 0) {
         LynVal *a = params1(lyn_int(id));
         LynVal *row = lyn_db_query_one(db, "SELECT name FROM lyn_roles WHERE rid = ?", a);
@@ -446,6 +508,8 @@ LynVal *lyn_rbac_save_role(LynDb *db, const LynVal *body, char *err, size_t cap)
         if (!row) { snprintf(err, cap, "Role #%lld not found.", (long long)id); goto done; }
         char *old = lyn_strdup(lyn_obj_get_str(row, "name", ""));
         lyn_free(row);
+        if (!*name) { snprintf(err, cap, "Role name is required."); free(old); goto done; }
+        if (set && !(want = wanted_perms(db, old, perms, err, cap))) { free(old); goto done; }
         char *sl = lyn_trim_alloc(slug_in), *slug = *sl ? slugify(sl) : lyn_strdup(old);
         free(sl);
         if (strcmp(slug, old) != 0) {
@@ -459,7 +523,7 @@ LynVal *lyn_rbac_save_role(LynDb *db, const LynVal *body, char *err, size_t cap)
                 LynVal *b = lyn_arr();
                 lyn_arr_push(b, lyn_str(slug));
                 lyn_arr_push(b, lyn_str(old));
-                lyn_db_exec(db, RENAME[i], b);
+                run(db, RENAME[i], b);
                 lyn_free(b);
             }
         }
@@ -467,13 +531,15 @@ LynVal *lyn_rbac_save_role(LynDb *db, const LynVal *body, char *err, size_t cap)
         lyn_arr_push(u, lyn_str(name));
         lyn_arr_push(u, lyn_str(desc));
         lyn_arr_push(u, lyn_int(id));
-        lyn_db_exec(db, "UPDATE lyn_roles SET label = ?, description = ? WHERE rid = ?", u);
+        run(db, "UPDATE lyn_roles SET label = ?, description = ? WHERE rid = ?", u);
         lyn_free(u);
-        if (perms && perms->type == LYN_ARR) set_role_perms(db, slug, perms);
+        if (set) set_role_perms(db, slug, want);
         free(slug);
         free(old);
         out = lyn_rbac_role(db, id);
     } else {
+        if (!*name) { snprintf(err, cap, "Role name is required."); goto done; }
+        if (set && !(want = wanted_perms(db, NULL, perms, err, cap))) goto done;
         char *slug = slugify(*slug_in ? slug_in : name);
         LynVal *c = params1(lyn_str(slug));
         LynVal *clash = lyn_db_query_one(db, "SELECT rid FROM lyn_roles WHERE name = ?", c);
@@ -483,10 +549,10 @@ LynVal *lyn_rbac_save_role(LynDb *db, const LynVal *body, char *err, size_t cap)
         lyn_arr_push(b, lyn_str(slug));
         lyn_arr_push(b, lyn_str(name));
         lyn_arr_push(b, lyn_str(desc));
-        lyn_db_exec(db, "INSERT INTO lyn_roles (name, label, description) VALUES (?, ?, ?)", b);
+        run(db, "INSERT INTO lyn_roles (name, label, description) VALUES (?, ?, ?)", b);
         lyn_free(b);
         lyn_perms_number_roles(db);
-        if (perms && perms->type == LYN_ARR) set_role_perms(db, slug, perms);
+        if (set) set_role_perms(db, slug, want);
         LynVal *s = params1(lyn_str(slug));
         LynVal *row = lyn_db_query_one(db, "SELECT rid, name, label, description FROM lyn_roles WHERE name = ?", s);
         lyn_free(s);
@@ -496,6 +562,7 @@ LynVal *lyn_rbac_save_role(LynDb *db, const LynVal *body, char *err, size_t cap)
         if (!out) snprintf(err, cap, "The role can't be saved");
     }
 done:
+    lyn_free(want);
     free(name);
     free(desc);
     return out;
@@ -507,10 +574,10 @@ bool lyn_rbac_delete_role(LynDb *db, int64_t id) {
     lyn_free(a);
     if (!row) return false;
     LynVal *s = params1(lyn_str(lyn_obj_get_str(row, "name", "")));
-    lyn_db_exec(db, "DELETE FROM lyn_role_permissions WHERE role_name = ?", s);
-    lyn_db_exec(db, "DELETE FROM lyn_user_roles WHERE role_name = ?", s);
-    lyn_db_exec(db, "DELETE FROM lyn_user_group_roles WHERE role_name = ?", s);
-    bool deleted = lyn_db_exec(db, "DELETE FROM lyn_roles WHERE name = ?", s) > 0;
+    run(db, "DELETE FROM lyn_role_permissions WHERE role_name = ?", s);
+    run(db, "DELETE FROM lyn_user_roles WHERE role_name = ?", s);
+    run(db, "DELETE FROM lyn_user_group_roles WHERE role_name = ?", s);
+    bool deleted = run(db, "DELETE FROM lyn_roles WHERE name = ?", s) > 0;
     lyn_free(s);
     lyn_free(row);
     return deleted;
@@ -578,22 +645,46 @@ LynVal *lyn_rbac_group(LynDb *db, int64_t id) {
     return found;
 }
 
+/* 7 or "7"; 0 for what is no id: "7x", -1 */
+static int64_t id_of(const LynVal *v) {
+    if (v && v->type == LYN_INT) return v->u.i > 0 ? v->u.i : 0;
+    const char *t = lyn_as_str(v, "");
+    return *t && strlen(t) < 19 && strspn(t, "0123456789") == strlen(t) ? (int64_t)strtoll(t, NULL, 10) : 0;
+}
+
+/* false and err when one of the ids is no role's: a role that gets the id later would go to the group unchecked */
+static bool roles_exist(LynDb *db, const LynVal *ids, char *err, size_t cap) {
+    if (!ids || ids->type != LYN_ARR) return true;
+    for (size_t i = 0; i < lyn_arr_len(ids); i++) {
+        int64_t rid = id_of(lyn_arr_get(ids, i));
+        LynVal *a = params1(lyn_int(rid)), *row = rid > 0 ? lyn_db_query_one(db, "SELECT rid FROM lyn_roles WHERE rid = ?", a) : NULL;
+        lyn_free(a);
+        if (!row) {
+            char *said = lyn_to_cstr_alloc(lyn_arr_get(ids, i));
+            snprintf(err, cap, "Role #%.60s not found.", said);
+            free(said);
+            return false;
+        }
+        lyn_free(row);
+    }
+    return true;
+}
+
 static void set_group_links(LynDb *db, int64_t gid, const LynVal *role_ids, const LynVal *member_ids) {
     LynVal *g = params1(lyn_int(gid));
     if (role_ids && role_ids->type == LYN_ARR) {
-        lyn_db_exec(db, "DELETE FROM lyn_user_group_roles WHERE group_id = ?", g);
+        run(db, "DELETE FROM lyn_user_group_roles WHERE group_id = ?", g);
         for (size_t i = 0; i < lyn_arr_len(role_ids); i++) {
-            int64_t rid = lyn_as_int(lyn_arr_get(role_ids, i), 0);
-            if (rid <= 0) continue;
+            int64_t rid = id_of(lyn_arr_get(role_ids, i));
             LynVal *b = lyn_arr();
             lyn_arr_push(b, lyn_int(gid));
             lyn_arr_push(b, lyn_int(rid));
-            lyn_db_exec(db, "INSERT OR IGNORE INTO lyn_user_group_roles (group_id, role_name) SELECT ?, name FROM lyn_roles WHERE rid = ?", b);
+            run(db, "INSERT OR IGNORE INTO lyn_user_group_roles (group_id, role_name) SELECT ?, name FROM lyn_roles WHERE rid = ?", b);
             lyn_free(b);
         }
     }
     if (member_ids && member_ids->type == LYN_ARR) {
-        lyn_db_exec(db, "DELETE FROM lyn_user_group_members WHERE group_id = ?", g);
+        run(db, "DELETE FROM lyn_user_group_members WHERE group_id = ?", g);
         for (size_t i = 0; i < lyn_arr_len(member_ids); i++) {
             char *raw = lyn_to_cstr_alloc(lyn_arr_get(member_ids, i)), *uid = lyn_trim_alloc(raw);
             free(raw);
@@ -601,7 +692,7 @@ static void set_group_links(LynDb *db, int64_t gid, const LynVal *role_ids, cons
                 LynVal *b = lyn_arr();
                 lyn_arr_push(b, lyn_int(gid));
                 lyn_arr_push(b, lyn_str(uid));
-                lyn_db_exec(db, "INSERT OR IGNORE INTO lyn_user_group_members (group_id, user_id) VALUES (?, ?)", b);
+                run(db, "INSERT OR IGNORE INTO lyn_user_group_members (group_id, user_id) VALUES (?, ?)", b);
                 lyn_free(b);
             }
             free(uid);
@@ -622,6 +713,7 @@ LynVal *lyn_rbac_save_group(LynDb *db, const LynVal *body, char *err, size_t cap
         lyn_free(a);
         if (!row) { snprintf(err, cap, "User group #%lld not found.", (long long)id); goto done; }
         lyn_free(row);
+        if (!roles_exist(db, lyn_obj_get(body, "roleIds"), err, cap)) goto done;
         if (*slug_in) {
             char *slug = slugify(slug_in);
             LynVal *c = params1(lyn_str(slug));
@@ -637,7 +729,7 @@ LynVal *lyn_rbac_save_group(LynDb *db, const LynVal *body, char *err, size_t cap
             LynVal *b = lyn_arr();
             lyn_arr_push(b, lyn_str(slug));
             lyn_arr_push(b, lyn_int(id));
-            lyn_db_exec(db, "UPDATE lyn_user_groups SET slug = ? WHERE id = ?", b);
+            run(db, "UPDATE lyn_user_groups SET slug = ? WHERE id = ?", b);
             lyn_free(b);
             free(slug);
         }
@@ -645,11 +737,12 @@ LynVal *lyn_rbac_save_group(LynDb *db, const LynVal *body, char *err, size_t cap
         lyn_arr_push(u, lyn_str(name));
         lyn_arr_push(u, lyn_str(desc));
         lyn_arr_push(u, lyn_int(id));
-        lyn_db_exec(db, "UPDATE lyn_user_groups SET name = ?, description = ? WHERE id = ?", u);
+        run(db, "UPDATE lyn_user_groups SET name = ?, description = ? WHERE id = ?", u);
         lyn_free(u);
         set_group_links(db, id, lyn_obj_get(body, "roleIds"), lyn_obj_get(body, "memberIds"));
         out = lyn_rbac_group(db, id);
     } else {
+        if (!roles_exist(db, lyn_obj_get(body, "roleIds"), err, cap)) goto done;
         char *slug = slugify(*slug_in ? slug_in : name);
         LynVal *c = params1(lyn_str(slug));
         LynVal *clash = lyn_db_query_one(db, "SELECT id FROM lyn_user_groups WHERE slug = ?", c);
@@ -659,7 +752,7 @@ LynVal *lyn_rbac_save_group(LynDb *db, const LynVal *body, char *err, size_t cap
         lyn_arr_push(b, lyn_str(slug));
         lyn_arr_push(b, lyn_str(name));
         lyn_arr_push(b, lyn_str(desc));
-        lyn_db_exec(db, "INSERT INTO lyn_user_groups (slug, name, description) VALUES (?, ?, ?)", b);
+        run(db, "INSERT INTO lyn_user_groups (slug, name, description) VALUES (?, ?, ?)", b);
         lyn_free(b);
         free(slug);
         int64_t gid = lyn_db_last_insert_id(db);
@@ -676,9 +769,9 @@ done:
 
 bool lyn_rbac_delete_group(LynDb *db, int64_t id) {
     LynVal *a = params1(lyn_int(id));
-    lyn_db_exec(db, "DELETE FROM lyn_user_group_roles WHERE group_id = ?", a);
-    lyn_db_exec(db, "DELETE FROM lyn_user_group_members WHERE group_id = ?", a);
-    bool deleted = lyn_db_exec(db, "DELETE FROM lyn_user_groups WHERE id = ?", a) > 0;
+    run(db, "DELETE FROM lyn_user_group_roles WHERE group_id = ?", a);
+    run(db, "DELETE FROM lyn_user_group_members WHERE group_id = ?", a);
+    bool deleted = run(db, "DELETE FROM lyn_user_groups WHERE id = ?", a) > 0;
     lyn_free(a);
     return deleted;
 }
@@ -687,11 +780,8 @@ bool lyn_rbac_delete_group(LynDb *db, int64_t id) {
  * What a user may do
  * ========================================================================= */
 
-/* The permission keys a user holds (wildcards as they are): their roles' allow rules and their own, without the
- * keys a deny rule names */
-LynVal *lyn_rbac_effective(LynDb *db, const char *uid, const char *role) {
-    LynVal *out = lyn_arr();
-    if (!db || !uid || !*uid) return out;
+/* The rules of a user: those of their roles, their groups' roles and their own */
+static LynVal *rules_of(LynDb *db, const char *uid, const char *role) {
     LynVal *a = lyn_arr();
     lyn_arr_push(a, lyn_str(uid));
     lyn_arr_push(a, lyn_str(uid));
@@ -699,11 +789,48 @@ LynVal *lyn_rbac_effective(LynDb *db, const char *uid, const char *role) {
     lyn_arr_push(a, lyn_str(uid));
     LynVal *rows = lyn_db_query(db,
         "WITH r(name) AS (SELECT role_name FROM lyn_user_roles WHERE user_id = ?1 "
-        "UNION SELECT gr.role_name FROM lyn_user_group_roles gr JOIN lyn_user_group_members gm ON gm.group_id = gr.group_id WHERE gm.user_id = ?2 "
+        "UNION SELECT gr.role_name FROM lyn_user_group_roles gr JOIN lyn_user_group_members gm ON gm.group_id = gr.group_id "
+        "JOIN lyn_user_groups g ON g.id = gr.group_id WHERE gm.user_id = ?2 "
         "UNION SELECT ?3 WHERE ?3 <> '') "
-        "SELECT permission_name AS k, effect FROM lyn_role_permissions WHERE role_name IN (SELECT name FROM r) "
+        "SELECT permission_name AS k, effect FROM lyn_role_permissions WHERE role_name IN (SELECT name FROM r) AND role_name IN (SELECT name FROM lyn_roles) "
         "UNION ALL SELECT permission_name, effect FROM lyn_user_permissions WHERE user_id = ?4", a);
     lyn_free(a);
+    return rows;
+}
+
+/* May a user hand out key? They hold it, and nothing it covers is denied to them: someone with tasks.* but without
+ * tasks.delete gives away neither tasks.delete nor tasks.* */
+bool lyn_rbac_holds(LynDb *db, const char *uid, const char *role, const char *key) {
+    char *k = norm_key(key);
+    bool given = false, denied = !valid_key(k);
+    LynVal *rows = denied ? NULL : rules_of(db, uid, role);
+    for (size_t i = 0; i < lyn_arr_len(rows) && !denied; i++) {
+        const LynVal *r = lyn_arr_get(rows, i);
+        const char *rule = lyn_obj_get_str(r, "k", "");
+        if (strcmp(lyn_obj_get_str(r, "effect", "allow"), "deny") != 0) { given = given || lyn_rbac_matches(rule, k); continue; }
+        /* two patterns may meet anywhere: then no */
+        denied = lyn_rbac_matches(rule, k) || lyn_rbac_matches(k, rule) || (strchr(k, '*') && strchr(rule, '*'));
+    }
+    lyn_free(rows);
+    free(k);
+    return given && !denied;
+}
+
+/* All that a role says: what it gives and what it denies */
+void lyn_rbac_role_keys(LynDb *db, int64_t id, LynVal *keys) {
+    LynVal *a = params1(lyn_int(id));
+    LynVal *rows = lyn_db_query(db, "SELECT p.permission_name AS k FROM lyn_role_permissions p JOIN lyn_roles r ON r.name = p.role_name WHERE r.rid = ?", a);
+    for (size_t i = 0; i < lyn_arr_len(rows); i++) push_unique(keys, lyn_obj_get_str(lyn_arr_get(rows, i), "k", ""));
+    lyn_free(rows);
+    lyn_free(a);
+}
+
+/* The permission keys a user holds (wildcards as they are): their roles' allow rules and their own, without the
+ * keys a deny rule names */
+LynVal *lyn_rbac_effective(LynDb *db, const char *uid, const char *role) {
+    LynVal *out = lyn_arr();
+    if (!db || !uid || !*uid) return out;
+    LynVal *rows = rules_of(db, uid, role);
     LynVal *deny = lyn_arr();
     for (size_t i = 0; i < lyn_arr_len(rows); i++) {
         const LynVal *r = lyn_arr_get(rows, i);
@@ -770,7 +897,7 @@ LynVal *lyn_rbac_inspect(LynApp *app, const char *uid, const char *check) {
         lyn_obj_set_str(user, "id", uid);
     }
     const char *role = lyn_obj_get_str(user, "role", "");
-    char *role_slug = norm_key(role);
+    char *role_slug = lyn_strdup(role); /* as the check reads it: capitals count */
     LynVal *groups = lyn_arr(), *roles = lyn_arr(), *sources = lyn_obj();
     LynVal *all_roles = lyn_rbac_roles(db), *all_groups = lyn_rbac_groups(db);
     for (size_t i = 0; i < lyn_arr_len(all_groups); i++) {

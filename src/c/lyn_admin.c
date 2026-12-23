@@ -15,6 +15,7 @@
 #include "lyn_crypto.h"
 #include "lyn_devtools.h"
 #include "lyn_batteries.h"
+#include "lyn_activity.h"
 
 #include <ctype.h>
 #include <limits.h>
@@ -58,6 +59,21 @@ static void fail(LynHttpResponse *resp, int status, const char *msg) {
     lyn_obj_set_bool(e, "ok", false);
     lyn_obj_set_str(e, "error", msg);
     reply(resp, status, e);
+}
+
+/* A message of the app or the database: without the app's secrets */
+static void fail_masked(const LynApp *app, LynHttpResponse *resp, int status, const char *msg) {
+    char *m = lyn_mask_message(&app->env, msg);
+    fail(resp, status, m);
+    free(m);
+}
+
+/* What the database said is only for developers */
+static void fail_db(const LynApp *app, LynHttpResponse *resp, const char *what, const char *why) {
+    char msg[700];
+    bool tell = !lyn_env_is_prod(&app->env) && why && *why;
+    snprintf(msg, sizeof(msg), "%s%s%s", what, tell ? ": " : "", tell ? why : "");
+    fail_masked(app, resp, 500, msg);
 }
 
 static void not_allowed(LynHttpResponse *resp, const char *allow) {
@@ -189,7 +205,7 @@ static LynVal *account_row(const LynApp *app, const LynVal *id) {
     lyn_arr_push(a, lyn_clone(id));
     LynVal *row = lyn_db_query_one(app->db, sql, a);
     lyn_free(a);
-    if (row && strcmp(idc, "id") != 0 && !lyn_obj_has(row, "id")) lyn_obj_set(row, "id", lyn_clone(lyn_obj_get(row, idc)));
+    if (row && strcmp(idc, "id") != 0 && lyn_obj_has(row, idc)) lyn_obj_set(row, "id", lyn_clone(lyn_obj_get(row, idc))); /* also over a column "id", which isn't theirs */
     return row;
 }
 
@@ -400,18 +416,20 @@ static void forbidden_page(const LynApp *app, LynHttpResponse *resp, const char 
  * Guards
  * ========================================================================= */
 
-/* The Host: names that can't be pointed here by another site's DNS, unless a setting guards the console */
+/* The Host: names that can't be pointed here by another site's DNS. In development also when a password is set: it doesn't
+ * stop another site's page from reaching this computer under a name of its own. With an ability, or a password on a
+ * server, only LYN_ADMIN_HOSTS counts, if it names any. */
 static bool host_refused(const LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
     const char *raw = lyn_http_header(headers_of(rc), "Host");
     char *list = env_str(app, "LYN_ADMIN_HOSTS");
-    bool have_list = list != NULL;
+    bool have_list = list != NULL, any_name = ability_of(app) || (guarded(app) && lyn_env_is_prod(&app->env));
     free(list);
-    if (guarded(app) && !have_list) return false;
+    if (any_name && !have_list) return false;
     if (!raw || !*raw) return false;
     char name[256];
     lyn_host_name(raw, name, sizeof(name));
     if (*name && lyn_host_in_env_list(app, "LYN_ADMIN_HOSTS", name)) return false;
-    if (*name && !guarded(app) && lyn_host_is_local_name(name)) return false;
+    if (*name && !any_name && lyn_host_is_local_name(name)) return false;
     char msg[600];
     snprintf(msg, sizeof(msg), "Lyn Admin does not answer to Host '%.200s'. Add LYN_ADMIN_HOSTS=%.200s to .env.", *name ? name : raw, *name ? name : raw);
     fail(resp, 403, msg);
@@ -538,7 +556,7 @@ static LynVal *find_account(const LynApp *app, const char *identity) {
         lyn_free(a);
     }
     const char *idc = id_column(app);
-    if (row && strcmp(idc, "id") != 0 && !lyn_obj_has(row, "id")) lyn_obj_set(row, "id", lyn_clone(lyn_obj_get(row, idc)));
+    if (row && strcmp(idc, "id") != 0 && lyn_obj_has(row, idc)) lyn_obj_set(row, "id", lyn_clone(lyn_obj_get(row, idc))); /* also over a column "id", which isn't theirs */
     return row;
 }
 
@@ -1250,7 +1268,9 @@ static void api_invoke(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
         }
         lyn_obj_set_bool(o, "ok", false);
         lyn_obj_set_int(o, "status", status);
-        lyn_obj_set_str(o, "error", *err ? err : "The program failed");
+        char *said = lyn_mask_message(&app->env, *err ? err : "The program failed");
+        lyn_obj_set_str(o, "error", said);
+        free(said);
         if (status == 422) lyn_obj_set(o, "errors", lyn_obj());
         lyn_obj_set_double(o, "durationMs", ms);
         reply(resp, status, o);
@@ -1278,34 +1298,83 @@ static bool may_use_rbac(LynApp *app, LynReqCtx *rc) { return unlimited(app, rc)
 static bool grantable(LynApp *app, LynReqCtx *rc, const LynVal *keys, LynHttpResponse *resp) {
     if (unlimited(app, rc)) return true;
     char *uid = lyn_to_cstr_alloc(lyn_obj_get(rc->user, "id"));
-    LynVal *held = lyn_rbac_effective(app->db, uid, lyn_obj_get_str(rc->user, "role", ""));
-    free(uid);
-    for (size_t i = 0; i < lyn_arr_len(keys); i++) {
+    bool ok = true;
+    for (size_t i = 0; i < lyn_arr_len(keys) && ok; i++) {
         char *k = lyn_to_cstr_alloc(lyn_arr_get(keys, i));
-        bool covered = false;
-        for (size_t j = 0; j < lyn_arr_len(held) && !covered; j++) covered = lyn_rbac_matches(lyn_as_str(lyn_arr_get(held, j), ""), k);
-        if (!covered) {
+        if (!(ok = lyn_rbac_holds(app->db, uid, lyn_obj_get_str(rc->user, "role", ""), k))) {
             char msg[300];
             snprintf(msg, sizeof(msg), "This needs the '%.200s' permission, which your account doesn't have.", k);
-            free(k);
-            lyn_free(held);
             fail(resp, 403, msg);
-            return false;
         }
         free(k);
     }
-    lyn_free(held);
-    return true;
+    free(uid);
+    return ok;
 }
 
 static bool need_db(LynApp *app, LynHttpResponse *resp) {
-    if (app->db) return true;
-    fail(resp, 422, "Access Control needs a database: set \"database\" in lyn.json");
+    if (!app->db) fail(resp, 422, "Access Control needs a database: set \"database\" in lyn.json");
+    else if (lyn_db_unreadable(app->db)) fail_db(app, resp, "The database can't be read", app->db->last_err);
+    else return true;
     return false;
+}
+
+/* Fields that are what they have to be: texts, a whole number as id, lists of texts or numbers. A list that is none would
+ * otherwise look like one that wasn't sent, and an id that is none like a new role. */
+static const LynVal *rbac_body(LynReqCtx *rc, LynHttpResponse *resp) {
+    static const char *const TEXTS[] = {"key", "label", "category", "name", "slug", "description", NULL}, *const LISTS[] = {"permissions", "roleIds", "memberIds", NULL};
+    const LynVal *b = body_of(rc);
+    char err[160] = "";
+    if (!b) { fail(resp, 400, "JSON payload required"); return NULL; }
+    for (int i = 0; TEXTS[i]; i++) {
+        const LynVal *v = lyn_obj_get(b, TEXTS[i]);
+        free(lyn_body_text(b, TEXTS[i], err, sizeof(err)));
+        if (v && (v->type == LYN_INT || v->type == LYN_DOUBLE) && !*err) snprintf(err, sizeof(err), "\"%s\" has to be text", TEXTS[i]);
+    }
+    lyn_body_int(b, "id", 0, 1, err, sizeof(err));
+    for (int i = 0; LISTS[i] && !*err; i++) {
+        const LynVal *l = lyn_obj_get(b, LISTS[i]);
+        bool ok = !l || l->type == LYN_NULL || l->type == LYN_ARR;
+        for (size_t j = 0; ok && l && l->type == LYN_ARR && j < lyn_arr_len(l); j++) ok = lyn_arr_get(l, j)->type == LYN_STR || lyn_arr_get(l, j)->type == LYN_INT;
+        if (!ok) snprintf(err, sizeof(err), "\"%s\" has to be a list of texts or numbers", LISTS[i]);
+    }
+    if (!*err) return b;
+    fail(resp, 422, err);
+    return NULL;
+}
+
+/* What is checked is still so when it is changed: check and change are one transaction, from here to end_change */
+static bool begin_change(LynApp *app, LynHttpResponse *resp) {
+    if (lyn_rbac_begin(app->db)) return true;
+    fail_db(app, resp, "Nothing was saved", lyn_rbac_error());
+    return false;
+}
+
+/* Keeps the change and answers with {ok, key: value}; without a value it was refused, and err (when it isn't answered) says why */
+static void end_change(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp, const char *action, const char *target, const char *key, LynVal *value, const char *err) {
+    if (value && !(value->type == LYN_BOOL && !value->u.b)) {
+        const LynVal *s = admin_session_user(app, rc), *u = s ? s : rc->user;
+        char *id = u && u->type == LYN_OBJ ? lyn_to_cstr_alloc(lyn_obj_get(u, "id")) : lyn_strdup(token_passes(app, rc) ? "token" : "local");
+        const char *mail = lyn_obj_get_str(u, "email", "");
+        lyn_rbac_audit(app->db, *mail ? mail : id, action, target, "");
+        free(id);
+    }
+    if (value && lyn_rbac_end(app->db, true)) {
+        LynVal *o = lyn_obj();
+        lyn_obj_set_bool(o, "ok", true);
+        lyn_obj_set(o, key, value);
+        reply(resp, 200, o);
+        return;
+    }
+    lyn_free(value);
+    lyn_rbac_end(app->db, false);
+    if (lyn_rbac_error()) fail_db(app, resp, "Nothing was saved", lyn_rbac_error());
+    else if (err) fail(resp, 422, err);
 }
 
 static void api_rbac(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
     if (!is_method(rc, "GET")) { not_allowed(resp, "GET"); return; }
+    if (app->db && !need_db(app, resp)) return; /* no empty lists for a database that can't be read */
     LynVal *o = lyn_obj();
     lyn_obj_set_bool(o, "ok", true);
     lyn_obj_set_bool(o, "dbAvailable", app->db != NULL);
@@ -1316,130 +1385,85 @@ static void api_rbac(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
     reply(resp, 200, o);
 }
 
-/* The id of a DELETE: in the JSON body, else the query */
+/* The id of a DELETE: in the JSON body, else the query; 0 for what is none ("7x", -1) */
 static int64_t delete_id(LynReqCtx *rc) {
     const LynVal *b = body_of(rc);
-    if (b && lyn_obj_has(b, "id")) return lyn_as_int(lyn_obj_get(b, "id"), 0);
-    return lyn_as_int(lyn_obj_get(lyn_obj_get(rc->req, "query"), "id"), 0);
+    char err[160] = "";
+    return lyn_body_int(b && lyn_obj_has(b, "id") ? b : lyn_obj_get(rc->req, "query"), "id", 0, 1, err, sizeof(err));
 }
 
 static void api_rbac_permissions(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
-    char err[400] = "";
-    if (is_method(rc, "POST")) {
-        const LynVal *b = body_of(rc);
-        if (!b) { fail(resp, 400, "JSON payload required"); return; }
-        if (!need_db(app, resp)) return;
-        LynVal *keys = lyn_arr();
-        lyn_arr_push(keys, lyn_str(lyn_obj_get_str(b, "key", "")));
-        bool ok = grantable(app, rc, keys, resp);
-        lyn_free(keys);
-        if (!ok) return;
-        LynVal *p = lyn_rbac_save_permission(app->db, b, err, sizeof(err));
-        if (!p) { fail(resp, 422, err); return; }
-        LynVal *o = lyn_obj();
-        lyn_obj_set_bool(o, "ok", true);
-        lyn_obj_set(o, "permission", p);
-        reply(resp, 200, o);
-    } else if (is_method(rc, "DELETE")) {
-        if (!need_db(app, resp)) return;
-        const LynVal *b = body_of(rc);
-        const char *key = b && lyn_obj_has(b, "key") ? lyn_obj_get_str(b, "key", "") : lyn_obj_get_str(lyn_obj_get(rc->req, "query"), "key", "");
-        LynVal *keys = lyn_arr();
+    bool del = is_method(rc, "DELETE");
+    if (!del && !is_method(rc, "POST")) { not_allowed(resp, "POST, DELETE"); return; }
+    const LynVal *b = del ? body_of(rc) : rbac_body(rc, resp);
+    if (!del && !b) return;
+    if (!need_db(app, resp)) return;
+    char *key = lyn_trim_alloc(!del || (b && lyn_obj_has(b, "key")) ? lyn_obj_get_str(b, "key", "") : lyn_obj_get_str(lyn_obj_get(rc->req, "query"), "key", ""));
+    if (del && !*key) fail(resp, 400, "Permission key is required");
+    else if (begin_change(app, resp)) {
+        char err[400] = "";
+        LynVal *keys = lyn_arr(), *done = NULL;
         lyn_arr_push(keys, lyn_str(key));
-        bool ok = grantable(app, rc, keys, resp);
+        if (!del && !*key) lyn_free(lyn_rbac_save_permission(app->db, b, err, sizeof(err))); /* says what a key is */
+        else if (grantable(app, rc, keys, resp)) done = del ? lyn_bool(lyn_rbac_delete_permission(app->db, key)) : lyn_rbac_save_permission(app->db, b, err, sizeof(err));
         lyn_free(keys);
-        if (!ok) return;
-        LynVal *o = lyn_obj();
-        lyn_obj_set_bool(o, "ok", true);
-        lyn_obj_set_bool(o, "deleted", lyn_rbac_delete_permission(app->db, key));
-        reply(resp, 200, o);
-    } else not_allowed(resp, "POST, DELETE");
+        end_change(app, rc, resp, del ? "delete_permission" : "save_permission", key, del ? "deleted" : "permission", done, *err ? err : NULL);
+    }
+    free(key);
+}
+
+static void push_all(LynVal *to, const LynVal *from) {
+    for (size_t i = 0; from && from->type == LYN_ARR && i < lyn_arr_len(from); i++) lyn_arr_push(to, lyn_clone(lyn_arr_get(from, i)));
 }
 
 static void api_rbac_roles(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
+    bool del = is_method(rc, "DELETE");
+    if (!del && !is_method(rc, "POST")) { not_allowed(resp, "POST, DELETE"); return; }
+    const LynVal *b = del ? NULL : rbac_body(rc, resp);
+    if (!del && !b) return;
+    int64_t id = del ? delete_id(rc) : lyn_as_int(lyn_obj_get(b, "id"), 0);
+    if (del && id <= 0) { fail(resp, 400, "Role id is required"); return; }
+    if (!need_db(app, resp) || !begin_change(app, resp)) return;
+    /* whoever changes a role changes it for all that have it: they need what it had and what it gets */
     char err[400] = "";
-    if (is_method(rc, "POST")) {
-        const LynVal *b = body_of(rc);
-        if (!b) { fail(resp, 400, "JSON payload required"); return; }
-        if (!need_db(app, resp)) return;
-        LynVal *keys = lyn_arr();
-        const LynVal *ps = lyn_obj_get(b, "permissions");
-        for (size_t i = 0; ps && ps->type == LYN_ARR && i < lyn_arr_len(ps); i++) lyn_arr_push(keys, lyn_clone(lyn_arr_get(ps, i)));
-        int64_t id = lyn_as_int(lyn_obj_get(b, "id"), 0);
-        LynVal *old = id > 0 ? lyn_rbac_role(app->db, id) : NULL;
-        const LynVal *ops = lyn_obj_get(old, "permissions");
-        for (size_t i = 0; i < lyn_arr_len(ops); i++) lyn_arr_push(keys, lyn_clone(lyn_arr_get(ops, i)));
-        lyn_free(old);
-        bool ok = grantable(app, rc, keys, resp);
-        lyn_free(keys);
-        if (!ok) return;
-        LynVal *role = lyn_rbac_save_role(app->db, b, err, sizeof(err));
-        if (!role) { fail(resp, 422, err); return; }
-        LynVal *o = lyn_obj();
-        lyn_obj_set_bool(o, "ok", true);
-        lyn_obj_set(o, "role", role);
-        reply(resp, 200, o);
-    } else if (is_method(rc, "DELETE")) {
-        int64_t id = delete_id(rc);
-        if (id <= 0) { fail(resp, 400, "Role id is required"); return; }
-        if (!need_db(app, resp)) return;
-        LynVal *old = lyn_rbac_role(app->db, id);
-        bool ok = grantable(app, rc, lyn_obj_get(old, "permissions"), resp);
-        lyn_free(old);
-        if (!ok) return;
-        LynVal *o = lyn_obj();
-        lyn_obj_set_bool(o, "ok", true);
-        lyn_obj_set_bool(o, "deleted", lyn_rbac_delete_role(app->db, id));
-        reply(resp, 200, o);
-    } else not_allowed(resp, "POST, DELETE");
+    LynVal *keys = lyn_arr(), *old = lyn_rbac_role(app->db, id), *done = NULL;
+    if (old) lyn_rbac_role_keys(app->db, id, keys);
+    push_all(keys, lyn_obj_get(b, "permissions"));
+    char *slug = lyn_strdup(lyn_obj_get_str(old, "slug", ""));
+    if (grantable(app, rc, keys, resp)) {
+        done = del ? lyn_bool(lyn_rbac_delete_role(app->db, id)) : lyn_rbac_save_role(app->db, b, err, sizeof(err));
+        if (!del && done) { free(slug); slug = lyn_strdup(lyn_obj_get_str(done, "slug", "")); }
+    }
+    lyn_free(keys);
+    end_change(app, rc, resp, del ? "delete_role" : old ? "update_role" : "create_role", slug, del ? "deleted" : "role", done, *err ? err : NULL);
+    lyn_free(old);
+    free(slug);
 }
 
 static void api_rbac_groups(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
+    bool del = is_method(rc, "DELETE");
+    if (!del && !is_method(rc, "POST")) { not_allowed(resp, "POST, DELETE"); return; }
+    const LynVal *b = del ? NULL : rbac_body(rc, resp);
+    if (!del && !b) return;
+    int64_t id = del ? delete_id(rc) : lyn_as_int(lyn_obj_get(b, "id"), 0);
+    if (del && id <= 0) { fail(resp, 400, "User group id is required"); return; }
+    if (!need_db(app, resp) || !begin_change(app, resp)) return;
+    /* what the group's roles say, and what they said before */
     char err[400] = "";
-    if (is_method(rc, "POST")) {
-        const LynVal *b = body_of(rc);
-        if (!b) { fail(resp, 400, "JSON payload required"); return; }
-        if (!need_db(app, resp)) return;
-        /* what the group's roles give, and what it gave before */
-        LynVal *keys = lyn_arr(), *roles = lyn_rbac_roles(app->db);
-        const LynVal *rids = lyn_obj_get(b, "roleIds");
-        for (size_t i = 0; rids && rids->type == LYN_ARR && i < lyn_arr_len(rids); i++) {
-            int64_t rid = lyn_as_int(lyn_arr_get(rids, i), 0);
-            for (size_t j = 0; j < lyn_arr_len(roles); j++) {
-                const LynVal *r = lyn_arr_get(roles, j);
-                if (lyn_obj_get_int(r, "id", 0) != rid) continue;
-                const LynVal *ps = lyn_obj_get(r, "permissions");
-                for (size_t k = 0; k < lyn_arr_len(ps); k++) lyn_arr_push(keys, lyn_clone(lyn_arr_get(ps, k)));
-            }
-        }
-        lyn_free(roles);
-        int64_t id = lyn_as_int(lyn_obj_get(b, "id"), 0);
-        LynVal *old = id > 0 ? lyn_rbac_group(app->db, id) : NULL;
-        const LynVal *ops = lyn_obj_get(old, "effectivePermissions");
-        for (size_t i = 0; i < lyn_arr_len(ops); i++) lyn_arr_push(keys, lyn_clone(lyn_arr_get(ops, i)));
-        lyn_free(old);
-        bool ok = grantable(app, rc, keys, resp);
-        lyn_free(keys);
-        if (!ok) return;
-        LynVal *g = lyn_rbac_save_group(app->db, b, err, sizeof(err));
-        if (!g) { fail(resp, 422, err); return; }
-        LynVal *o = lyn_obj();
-        lyn_obj_set_bool(o, "ok", true);
-        lyn_obj_set(o, "group", g);
-        reply(resp, 200, o);
-    } else if (is_method(rc, "DELETE")) {
-        int64_t id = delete_id(rc);
-        if (id <= 0) { fail(resp, 400, "User group id is required"); return; }
-        if (!need_db(app, resp)) return;
-        LynVal *old = lyn_rbac_group(app->db, id);
-        bool ok = grantable(app, rc, lyn_obj_get(old, "effectivePermissions"), resp);
-        lyn_free(old);
-        if (!ok) return;
-        LynVal *o = lyn_obj();
-        lyn_obj_set_bool(o, "ok", true);
-        lyn_obj_set_bool(o, "deleted", lyn_rbac_delete_group(app->db, id));
-        reply(resp, 200, o);
-    } else not_allowed(resp, "POST, DELETE");
+    LynVal *keys = lyn_arr(), *old = id > 0 ? lyn_rbac_group(app->db, id) : NULL, *done = NULL;
+    const LynVal *lists[] = {lyn_obj_get(old, "roleIds"), lyn_obj_get(b, "roleIds")};
+    for (int l = 0; l < 2; l++)
+        for (size_t i = 0; lists[l] && lists[l]->type == LYN_ARR && i < lyn_arr_len(lists[l]); i++)
+            lyn_rbac_role_keys(app->db, lyn_as_int(lyn_arr_get(lists[l], i), 0), keys);
+    char *slug = lyn_strdup(lyn_obj_get_str(old, "slug", ""));
+    if (grantable(app, rc, keys, resp)) {
+        done = del ? lyn_bool(lyn_rbac_delete_group(app->db, id)) : lyn_rbac_save_group(app->db, b, err, sizeof(err));
+        if (!del && done) { free(slug); slug = lyn_strdup(lyn_obj_get_str(done, "slug", "")); }
+    }
+    lyn_free(keys);
+    end_change(app, rc, resp, del ? "delete_group" : old ? "update_group" : "create_group", slug, del ? "deleted" : "group", done, *err ? err : NULL);
+    lyn_free(old);
+    free(slug);
 }
 
 static void api_rbac_inspect(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
@@ -1447,6 +1471,7 @@ static void api_rbac_inspect(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) 
     const LynVal *q = lyn_obj_get(rc->req, "query");
     char *uid = lyn_trim_alloc(lyn_obj_get_str(q, "userId", ""));
     if (!*uid) { free(uid); fail(resp, 400, "Specify userId"); return; }
+    if (app->db && !need_db(app, resp)) { free(uid); return; }
     char *check = lyn_trim_alloc(lyn_obj_get_str(q, "check", ""));
     LynVal *o = lyn_rbac_inspect(app, uid, check);
     if (o) reply(resp, 200, o);
