@@ -638,7 +638,7 @@ static void test_compiler_and_lsp(void) {
     LynVal *sp = lyn_obj_get(comp, "send_props");
     CHECK(lyn_arr_len(ss) == 1 && strcmp(lyn_as_str(lyn_arr_get(ss, 0), ""), "WS-COUNT") == 0, "H-14 projects ONLY used state WS-COUNT");
     CHECK(lyn_arr_len(sp) == 1 && strcmp(lyn_as_str(lyn_arr_get(sp, 0), ""), "WS-PUB-PROP") == 0, "H-14 projects ONLY used prop WS-PUB-PROP");
-    lyn_compile_free(rp);
+    lyn_compile_free(rk);
 
     /* LSP 3.17 */
     LynVal *init_req = lyn_json_parse("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}", NULL, 0);

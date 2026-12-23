@@ -825,7 +825,6 @@ static void test_shared(void) {
         char *all = lyn_json_stringify(seen);
         CHECK(strcmp(all, "[\"prices\",\"prices\"]") == 0, all);
         free(all);
-        lyn_free(seen);
         /* In a transaction it hears of that after the COMMIT: earlier it would read the old rows, and hear nothing more. What is
          * rolled back never comes. Calls with | between them (one with ; is a script), and what was heard before the last one and
          * after it */
@@ -862,6 +861,7 @@ static void test_shared(void) {
             lyn_free(heard);
         }
         lyn_db_close(d);
+        lyn_free(seen);
     }
 
 }
