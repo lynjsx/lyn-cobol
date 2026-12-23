@@ -406,8 +406,41 @@ static bool has_secret_column(LynDb *db, const char *table) {
     return yes;
 }
 
+/* WHERE (SELECT * FROM accounts) = ?: a query in brackets that gives all columns, so what it is compared with may be a secret.
+ * True when a table that the statement names has one. (COUNT(*) gives none, and the * of a product has a value before it.) */
+static bool all_columns_inside(LynDb *db, const char *sql) {
+    LynBuf name;
+    lynbuf_init(&name);
+    int depth = 0, words = 0;
+    bool all = false, secret = false;
+    char before = '\0'; /* the sign before, or a for a word after which a * is all columns, or x for any other */
+    for (const char *p = sql; *p && !(secret && all);) {
+        char end = *p == '"' || *p == '`' || *p == '\'' ? *p : *p == '[' ? ']' : '\0';
+        if (isspace((unsigned char)*p)) { p++; continue; }
+        if (p[0] == '-' && p[1] == '-') { p += strcspn(p, "\n"); continue; }
+        if (p[0] == '/' && p[1] == '*') { const char *e = strstr(p + 2, "*/"); if (!e) break; p = e + 2; continue; }
+        if (end || is_ident_char(*p) || (unsigned char)*p >= 0x80) {
+            bool text = *p == '\'';
+            lynbuf_clear(&name);
+            if (end) for (p++; *p && (*p != end || (end != ']' && p[1] == end)); p++) { if (*p == end) p++; lynbuf_putc(&name, *p); }
+            else while (is_ident_char(*p) || (unsigned char)*p >= 0x80) lynbuf_putc(&name, *p++);
+            if (end && *p) p++;
+            before = !end && name.data && (!lyn_strcasecmp(name.data, "SELECT") || !lyn_strcasecmp(name.data, "DISTINCT") || !lyn_strcasecmp(name.data, "ALL")) ? 'a' : 'x';
+            if (before == 'x' && !text && !secret && name.len) secret = ++words > 200 || has_secret_column(db, name.data); /* (so many: not read any further) */
+            continue;
+        }
+        if (*p == '(') depth++;
+        else if (*p == ')') depth--;
+        else if (*p == '*' && depth > 0 && strchr("a,.", before) && before) all = true;
+        before = *p++;
+    }
+    lynbuf_free(&name);
+    return all && secret;
+}
+
 bool lyn_db_fills_a_secret(LynDb *db, const char *sql) {
     if (!db || !db->sqlite_handle) return false;
+    if (all_columns_inside(db, sql)) return true;
     int into = 0;
     for (const char *p = sql; *p; p++) {
         if (lyn_strncasecmp(p, "INTO", 4) != 0 || is_ident_char(p[4]) || (p > sql && is_ident_char(p[-1]))) continue;

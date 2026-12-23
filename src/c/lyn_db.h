@@ -39,7 +39,8 @@ int64_t lyn_db_changes(LynDb *db);
 bool    lyn_db_end_request(LynDb *db);
 bool    lyn_db_is_secret_column(const char *name);
 bool    lyn_db_is_keyword(const char *name);  /* a word of SQL ("order"): a column of this name goes in [] */
-/* INSERT INTO accounts VALUES (?, ?): it names no column, and one of the table's is a secret. Not in the query log. */
+/* INSERT INTO accounts VALUES (?, ?): it names no column, and one of the table's is a secret; nor does
+ * WHERE ? IN (SELECT * FROM accounts). Not in the query log. */
 bool    lyn_db_fills_a_secret(LynDb *db, const char *sql);
 void    lyn_db_drop_secrets(LynVal *row_or_rows);
 bool    lyn_db_begin(LynDb *db);

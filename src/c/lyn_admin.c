@@ -76,6 +76,13 @@ static void fail_db(const LynApp *app, LynHttpResponse *resp, const char *what, 
     fail_masked(app, resp, 500, msg);
 }
 
+/* Who somebody is stands in the database, sessions too: when it can't be read nobody comes in, and it is said why */
+static bool database_down(const LynApp *app, LynHttpResponse *resp) {
+    if (!app->db || !lyn_db_unreadable(app->db)) return false;
+    fail_db(app, resp, "The database can't be read", app->db->last_err);
+    return true;
+}
+
 static void not_allowed(LynHttpResponse *resp, const char *allow) {
     lyn_obj_set_str(resp->headers, "Allow", allow);
     fail(resp, 405, "Method Not Allowed");
@@ -456,7 +463,7 @@ static bool admin_call(LynReqCtx *rc, LynHttpResponse *resp) {
 }
 
 static void unauthenticated(const LynApp *app, LynReqCtx *rc, LynHttpResponse *resp, bool api) {
-    if (api) fail(resp, 401, "Unauthenticated");
+    if (api) { if (!database_down(app, resp)) fail(resp, 401, "Unauthenticated"); }
     else login_page(app, rc, resp, is_method(rc, "HEAD"));
 }
 
@@ -560,6 +567,16 @@ static LynVal *find_account(const LynApp *app, const char *identity) {
     return row;
 }
 
+/* A field of the body that isn't text (or, with number, a number): said by its name. False when it is, or isn't there */
+static bool wrong_type(LynHttpResponse *resp, const LynVal *b, const char *name, bool number) {
+    const LynVal *v = lyn_obj_get(b, name);
+    if (!v || v->type == LYN_NULL || v->type == LYN_STR || (number && v->type == LYN_INT)) return false;
+    char msg[120];
+    snprintf(msg, sizeof(msg), "\"%s\" has to be %s", name, number ? "text or a number" : "text");
+    fail(resp, 422, msg);
+    return true;
+}
+
 static void api_login(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
     if (!is_method(rc, "POST")) { not_allowed(resp, "POST"); return; }
     const char *ip = lyn_obj_get_str(rc->req, "ip", "?");
@@ -569,6 +586,8 @@ static void api_login(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
     if (!lyn_rl_allow(&app->rl, bucket, 10, 60, &retry)) { too_many(resp, retry); return; }
 
     const LynVal *b = body_of(rc);
+    if (wrong_type(resp, b, "email", true) || wrong_type(resp, b, "username", true) || wrong_type(resp, b, "password", false)) return;
+    if (database_down(app, resp)) return;
     const LynVal *idv = lyn_obj_get(b, "email");
     if (!idv || idv->type == LYN_NULL || (idv->type == LYN_STR && !idv->u.s.len)) idv = lyn_obj_get(b, "username");
     const LynVal *pwv = lyn_obj_get(b, "password");
@@ -674,6 +693,7 @@ static void api_logout(LynReqCtx *rc, LynHttpResponse *resp) {
 static void api_dev_login(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
     if (!is_method(rc, "POST")) { not_allowed(resp, "POST"); return; }
     if (!dev_login_allowed(app, rc)) { fail(resp, 403, "Quick admin picker is only available on localhost in development"); return; }
+    if (wrong_type(resp, body_of(rc), "id", true) || database_down(app, resp)) return;
     const LynVal *idv = lyn_obj_get(body_of(rc), "id");
     char *id = idv && (idv->type == LYN_STR || idv->type == LYN_INT) ? lyn_to_cstr_alloc(idv) : lyn_strdup("");
     if (!*id) { free(id); fail(resp, 422, "Specify an admin account id"); return; }
@@ -1193,6 +1213,7 @@ static void api_schema(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
 static void api_invoke(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
     if (!is_method(rc, "POST")) { not_allowed(resp, "POST"); return; }
     const LynVal *b = body_of(rc), *idv = lyn_obj_get(b, "id");
+    if (wrong_type(resp, b, "id", false)) return;
     char *id = idv && idv->type == LYN_STR ? lyn_trim_alloc(idv->u.s.ptr) : lyn_strdup("");
     if (!*id) { free(id); fail(resp, 400, "Specify an admin item id"); return; }
     const LynVal *args = lyn_obj_get(b, "args");
@@ -1200,7 +1221,7 @@ static void api_invoke(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
     if (args && args->type == LYN_ARR && lyn_arr_len(args) == 0) args = NULL;
     if (args && args->type != LYN_OBJ && args->type != LYN_NULL) {
         free(id);
-        fail(resp, 422, "args must be an object of the form's values");
+        fail(resp, 422, "\"args\" must be an object of the form's values");
         return;
     }
     LynVal *all = discover(app);
@@ -1314,8 +1335,7 @@ static bool grantable(LynApp *app, LynReqCtx *rc, const LynVal *keys, LynHttpRes
 
 static bool need_db(LynApp *app, LynHttpResponse *resp) {
     if (!app->db) fail(resp, 422, "Access Control needs a database: set \"database\" in lyn.json");
-    else if (lyn_db_unreadable(app->db)) fail_db(app, resp, "The database can't be read", app->db->last_err);
-    else return true;
+    else if (!database_down(app, resp)) return true;
     return false;
 }
 
@@ -1489,6 +1509,7 @@ static void api_rbac_inspect(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) 
 static void api_export_csv(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
     if (!is_method(rc, "GET")) { not_allowed(resp, "GET"); return; }
     if (!app->db) { fail(resp, 400, "Database is not connected"); return; }
+    if (database_down(app, resp)) return;
     const char *t = lyn_obj_get_str(lyn_obj_get(rc->req, "query"), "table", "");
     bool valid = *t && strlen(t) <= 64 && strcmp(t, "lyn_sessions") != 0;
     for (const char *p = t; *p && valid; p++) valid = isalnum((unsigned char)*p) || *p == '_';

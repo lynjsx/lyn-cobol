@@ -83,6 +83,7 @@ bool    lyn_sensitive_key(const char *key);                         /* password,
 void    lyn_secrets_remember(LynVal *secrets, const LynVal *value);
 void    lyn_secrets_collect(LynVal *secrets, const LynVal *v, const char *key, int depth); /* under sensitive keys */
 char   *lyn_secrets_forget(const LynVal *secrets, const char *text);
+char   *lyn_secrets_forget_url(const LynVal *secrets, const char *url);
 char   *lyn_redact_text(const LynVal *secrets, const char *text);    /* text that isn't parsed: forms, URLs, cut JSON */
 LynVal *lyn_sanitize(const LynVal *v, int depth);                   /* sensitive keys hidden, long values cut */
 LynVal *lyn_profile_body(LynVal *secrets, const LynApp *app, const LynVal *req); /* server function arguments by name */

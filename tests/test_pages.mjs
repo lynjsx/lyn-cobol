@@ -3,6 +3,7 @@
 // activity.js once more in jsdom (`npm ci --ignore-scripts` in tests/pages), which reads and writes HTML as browsers do.
 //   node tests/test_pages.mjs
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import { ROOT, app, ask, check, done, hub, program, rpc, run, same, serve } from './lib.mjs';
 
@@ -153,4 +154,36 @@ await pages([...casesOf('pages.js', 'access.js'), ...activity].sort(), './dom.js
 if (fs.existsSync(path.join(ROOT, 'tests/pages/node_modules/jsdom'))) await pages(activity, './jsdom.js', 'activity');
 else if (process.env.CI) check(false, 'CI has jsdom: npm ci --ignore-scripts in tests/pages');
 else console.log('  no jsdom here (npm ci --ignore-scripts in tests/pages): the cases of activity.js ran in dom.js only');
+
+// ---------------------------------------------------------------------------------------------------------------------
+// A page of an app, not of Studio: what a <textarea value={...}> has in it when the browser's code has started. Browsers drop
+// the first line break of a textarea, and a textarea in a condition or a list is made anew by the browser.
+// ---------------------------------------------------------------------------------------------------------------------
+if (fs.existsSync(path.join(ROOT, 'tests/pages/node_modules/jsdom'))) {
+  const { JSDOM } = createRequire(path.join(ROOT, 'tests/pages/package.json'))('jsdom');
+  const texts = { break: 'X"0A" "after a break"', two: 'X"0A" X"0A" "after two"', plain: '"plain </textarea><b>text</b>"' }, want = { break: '\nafter a break', two: '\n\nafter two', plain: 'plain </textarea><b>text</b>' };
+  const fields = Object.keys(texts).map(n => `       01 WS-${n.toUpperCase().padEnd(16)} PIC X(60)   VALUE SPACES IS STATE.`).join('\n') + '\n       01 WS-ON              PIC 9       VALUE 1 IS STATE.\n       01 WS-ROWS            PIC X(200)  VALUE \'[{"t":"one"},{"t":"two\\nlines"}]\' IS JSON IS STATE.';
+  const area = n => `<textarea id="${n}" value={WS-${n.toUpperCase()}}></textarea>{WS-ON = 1 ? <textarea id="if-${n}" value={WS-${n.toUpperCase()}}></textarea> : null}`;
+  const dir = app('pages-textarea', { 'ui/pages/Index.lyncb': program('Index', fields, `${Object.entries(texts).map(([n, v]) => `           STRING ${v} DELIMITED BY SIZE INTO WS-${n.toUpperCase()}`).join('\n')}
+           RETURN ( <main>${Object.keys(texts).map(area).join('')}{WS-ROWS.map((r) => (<textarea class="row" value={r.t}></textarea>))}<button onClick={COMPUTE WS-ON = 1 - WS-ON}>{WS-ON}</button></main> ).`) });
+  s = await serve(dir, PORT, { env: { LYN_JOBS: 'off' } });
+  try {
+    const html = (await ask(s, '/')).text;
+    check(html.includes('>\n\nafter a break') && html.includes('>\n\n\nafter two') && html.includes('>plain &lt;/textarea'), 'the server writes one line break more', html.slice(html.indexOf('<main'), html.indexOf('<main') + 900));
+    const errors = [], dom = await JSDOM.fromURL(`${s.base}/`, { runScripts: 'dangerously', resources: 'usable', beforeParse: w => { w.addEventListener('error', e => errors.push(String(e.message))); w.fetch = () => new Promise(() => {}); w.scrollTo = () => {}; } });
+    const d = dom.window.document;
+    await new Promise(r => { if (d.readyState === 'complete') r(); else dom.window.addEventListener('load', r); });
+    for (let i = 0; i < 50 && !d.querySelector('button').textContent.includes('1'); i++) await new Promise(r => setTimeout(r, 50));
+    const values = () => Object.fromEntries([...d.querySelectorAll('textarea[id]')].map(t => [t.id, t.value]));
+    const all = Object.fromEntries(Object.entries(want).flatMap(([n, v]) => [[n, v], [`if-${n}`, v]]));
+    same([values(), [...d.querySelectorAll('.row')].map(t => t.value)], [all, ['one', 'two\nlines']], 'each has its whole text when the page has started');
+    d.querySelector('#if-plain').value = 'typed meanwhile';
+    const click = async () => { d.querySelector('button').click(); await new Promise(r => setTimeout(r, 100)); };
+    await click();
+    same([d.querySelectorAll('textarea[id]').length, values()], [3, want], 'the state works: those in a condition are gone, the others are as they were');
+    await click();
+    same([values(), errors], [all, []], 'and come back with their text');
+    dom.window.close();
+  } finally { await s.stop(); }
+}
 done('The shared pages in use');

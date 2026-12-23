@@ -2155,11 +2155,24 @@ static void test_admin_signin(LynApp *app) {
     printf("[14] Admin: sign-in, sessions, accounts that change\n");
     /* the users table: administrators sign in with their password */
     static const char *const MISSING[] = {"{}", "{\"email\":\"\",\"password\":\"x\"}", "{\"email\":\"ann@example.com\"}", "{\"email\":\"ann@example.com\",\"password\":\"\"}",
-                                          "{\"email\":\"ann@example.com\",\"password\":5}", "{\"email\":[1],\"password\":\"x\"}", "{\"email\":null,\"username\":null,\"password\":\"x\"}",
+                                          "{\"email\":null,\"username\":null,\"password\":\"x\"}",
                                           "{\"email\":\"   \",\"password\":\"x\"}", "", NULL};
     for (int i = 0; MISSING[i]; i++) {
         R r = go(app, "POST", "/_lyn/admin/api/login", MISSING[i], NULL, ADMIN_IP("127.0.1.1"));
         CHECK(r.status == 422 && strstr(err_of(&r), "required"), "login with %s: 422 (%d)", MISSING[i], r.status);
+        done(&r);
+    }
+    static const struct { const char *path, *body, *says; } ODD[] = {
+        {"login", "{\"email\":\"ann@example.com\",\"password\":5}", "\"password\" has to be text"},
+        {"login", "{\"email\":[1],\"password\":\"x\"}", "\"email\" has to be text or a number"},
+        {"login", "{\"username\":{},\"password\":\"x\"}", "\"username\" has to be text or a number"},
+        {"dev-login", "{\"id\":true}", "\"id\" has to be text or a number"},
+    };
+    for (size_t i = 0; i < sizeof(ODD) / sizeof(ODD[0]); i++) {
+        char url[80];
+        snprintf(url, sizeof(url), "/_lyn/admin/api/%s", ODD[i].path);
+        R r = go(app, "POST", url, ODD[i].body, NULL, ADMIN_IP(strcmp(ODD[i].path, "dev-login") == 0 ? "127.0.0.1" : "127.0.1.2"));
+        CHECK(r.status == 422 && strcmp(err_of(&r), ODD[i].says) == 0, "%s with %s: 422 (%d %s)", ODD[i].path, ODD[i].body, r.status, err_of(&r));
         done(&r);
     }
     /* a body that isn't a JSON object is a mistake, not {}: every call of the console */
@@ -2457,7 +2470,10 @@ static void test_admin_schema(LynApp *app, const char *cookie) {
 
 static void test_admin_invoke(LynApp *app, const char *cookie) {
     printf("[17] Admin: invoke\n");
-    static const char *const NOID[] = {"{}", "{\"id\":5}", "{\"id\":\"  \"}", "{\"id\":null}", "", NULL};
+    R odd = go(app, "POST", "/_lyn/admin/api/invoke", "{\"id\":5}", cookie, ADMIN);
+    CHECK(odd.status == 422 && strcmp(err_of(&odd), "\"id\" has to be text") == 0, "invoke with a number for an id: 422");
+    done(&odd);
+    static const char *const NOID[] = {"{}", "{\"id\":\"  \"}", "{\"id\":null}", "", NULL};
     for (int i = 0; NOID[i]; i++) {
         R r = go(app, "POST", "/_lyn/admin/api/invoke", NOID[i], cookie, ADMIN);
         CHECK(r.status == 400 && strcmp(err_of(&r), "Specify an admin item id") == 0, "invoke with %s: 400", NOID[i]);
@@ -2488,7 +2504,7 @@ static void test_admin_invoke(LynApp *app, const char *cookie) {
         char body[200];
         snprintf(body, sizeof(body), "{\"id\":\"admin_rpc:ADMIN-POKE\",\"args\":%s}", BADARGS[i]);
         r = go(app, "POST", "/_lyn/admin/api/invoke", body, cookie, ADMIN);
-        CHECK(r.status == 422 && strstr(err_of(&r), "args must be an object"), "args %s: 422", BADARGS[i]);
+        CHECK(r.status == 422 && strstr(err_of(&r), "\"args\" must be an object"), "args %s: 422", BADARGS[i]);
         done(&r);
     }
     static const char *const NOARGS[] = {"", ",\"args\":null", ",\"args\":{}", ",\"args\":[]", NULL};
@@ -3783,6 +3799,11 @@ static void test_profiler_units(void) {
         {"<input name=\"token\" value=\"\">", "<input name=\"token\" value=\"\">"},
         {"<x data-name=\"token\" value=\"v\">", "<x data-name=\"token\" value=\"" M "\">"},
         {"<x dataname=\"token\" value=\"v\">", "<x dataname=\"token\" value=\"v\">"},
+        {"<a><password>abc</password><b>x</b></a>", "<a><password>" M "</password><b>x</b></a>"},
+        {"<s:apiKey kind=\"a\">k1", "<s:apiKey kind=\"a\">" M},
+        {"<token><![CDATA[a<b]]></token><token/><c>1</c>", "<token>" M "</token><token/><c>1</c>"},
+        {"<token><![CDATA[a<b", "<token>" M},
+        {"<token></token><tokens><t>1</t></tokens><password", "<token></token><tokens><t>1</t></tokens><password"},
         {"hash $2y$10$abcdefghijk end", "hash " M " end"},
         {"$argon2id$v=19$m=65536$salt$hash", M},
         {"\"$argon2i$v=19\"", "\"" M "\""},
@@ -3820,6 +3841,30 @@ static void test_profiler_units(void) {
     forgot = lyn_secrets_forget(secrets, "abc stays in text");
     CHECK(strcmp(forgot, "abc stays in text") == 0, "a value under 4 bytes isn't taken out of text");
     free(forgot);
+    static const char *const URLS[][2] = {
+        {"/reset/li%6Ek%2dabc%31234?x=1", "/reset/li%6Ek%2dabc%31234?x=1"}, {"/reset/%61bc%31234?x=1", "/reset/%61bc%31234?x=1"}, {"", ""}, {"/", "/"}, {"/a//b?=&", "/a//b?=&"},
+    };
+    for (size_t k = 0; k < sizeof(URLS) / sizeof(URLS[0]); k++) {
+        forgot = lyn_secrets_forget_url(secrets, URLS[k][0]);
+        CHECK(strcmp(forgot, URLS[k][1]) == 0, "%s: nothing secret in it (%s)", URLS[k][0], forgot);
+        free(forgot);
+    }
+    LynVal *link = lyn_arr();
+    lyn_arr_push(link, lyn_str("link one/2"));
+    static const char *const LINKS[][2] = {
+        {"/reset/link%20one%2F2?x=1", "/reset/" M "?x=1"}, {"/reset/li%6Ek+one%2f2/end", "/reset/" M "/end"}, {"http://h/r?t=li%6E%6B%20one%2f2#top", "http://h/r?t=" M "#top"}, {"/reset/link", "/reset/link"},
+    };
+    for (size_t k = 0; k < sizeof(LINKS) / sizeof(LINKS[0]); k++) {
+        forgot = lyn_secrets_forget_url(link, LINKS[k][0]);
+        CHECK(strcmp(forgot, LINKS[k][1]) == 0, "%s without its link: %s", LINKS[k][0], forgot);
+        free(forgot);
+    }
+    lyn_free(link);
+    LynVal *twice = lyn_profile_preview(NULL, "{\"token\":987654,\"note\":\"987654 it is\",\"n\":[987654,2026],\"id\":987654}", 68, "application/json");
+    char *twice_text = lyn_json_stringify(twice);
+    CHECK(!strstr(twice_text, "987654") && strstr(twice_text, "2026") && strstr(twice_text, " it is"), "a number that is a secret is hidden wherever the answer says it: %s", twice_text);
+    free(twice_text);
+    lyn_free(twice);
     forgot = lyn_secrets_forget(secrets, NULL);
     CHECK(strcmp(forgot, "") == 0, "no text");
     free(forgot);
@@ -3866,6 +3911,34 @@ static void test_profiler_units(void) {
         CHECK(strcmp(got, Q[i][2]) == 0, "SQL %zu: %s %s gives %s", i, Q[i][0], Q[i][1], got);
         free(got);
     }
+    /* a query of all columns names none of them: what the table has decides */
+    LynDb *mem = lyn_db_open(":memory:");
+    lyn_db_exec(mem, "CREATE TABLE people (id INTEGER, api_token TEXT)", NULL);
+    lyn_db_exec(mem, "CREATE TABLE \"my people\" (api_token TEXT)", NULL);
+    lyn_db_exec(mem, "CREATE TABLE notes (id INTEGER, text TEXT)", NULL);
+    static const struct { const char *sql; bool hides; } ALL[] = {
+        {"SELECT 1 WHERE (SELECT * FROM people LIMIT 1) = (?, ?)", true},
+        {"SELECT 1 WHERE ? IN (SELECT DISTINCT * FROM \"my people\")", true},
+        {"SELECT 1 WHERE (?, 1) IN (SELECT p.* FROM people AS p)", true},
+        {"SELECT 1 WHERE (?, 1) IN (SELECT ALL /* ) */ * FROM [people])", true},
+        {"SELECT 1 WHERE (?, 1, 2) IN (SELECT id, * FROM people)", true},
+        {"SELECT 1 WHERE (SELECT * FROM notes LIMIT 1) = (?, ?)", false},
+        {"SELECT * FROM people WHERE id = ?", false},
+        {"SELECT COUNT(*) FROM people WHERE id = (2 * ?)", false},
+        {"SELECT (id * 2) FROM people WHERE note = '(SELECT * FROM x)' AND id = ? -- (SELECT *", false},
+        {"SELECT 1 FROM people WHERE id = ? /* (SELECT *", false},
+        {"INSERT INTO people VALUES (?, ?)", true},
+        {"INSERT INTO notes VALUES (?, ?)", false},
+    };
+    for (size_t i = 0; i < sizeof(ALL) / sizeof(ALL[0]); i++) CHECK(lyn_db_fills_a_secret(mem, ALL[i].sql) == ALL[i].hides, "%s: its values are %s", ALL[i].sql, ALL[i].hides ? "hidden" : "shown");
+    LynBuf many;
+    lynbuf_init(&many);
+    lynbuf_puts(&many, "SELECT 1 WHERE ? IN (SELECT * FROM notes) AND 1 IN (0");
+    for (int i = 0; i < 300; i++) lynbuf_puts(&many, ", id");
+    lynbuf_puts(&many, ")");
+    CHECK(lyn_db_fills_a_secret(mem, many.data), "a statement of hundreds of names isn't read any further: hidden");
+    lynbuf_free(&many);
+    lyn_db_close(mem);
     char longsql[400];
     snprintf(longsql, sizeof(longsql), "SELECT * FROM t WHERE token = %090d?", 0);
     char *got = bindings_of(secrets, longsql, "[\"a\"]");

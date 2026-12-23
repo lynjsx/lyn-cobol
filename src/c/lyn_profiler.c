@@ -138,6 +138,23 @@ char *lyn_secrets_forget(const LynVal *secrets, const char *text) {
     return out;
 }
 
+/* A URL or its path without the remembered values, however its characters are written: /reset/li%6Ek is /reset/link too */
+char *lyn_secrets_forget_url(const LynVal *secrets, const char *url) {
+    char *t = lyn_secrets_forget(secrets, url);
+    LynBuf b; lynbuf_init(&b);
+    for (const char *p = t; *p;) {
+        size_t n = strcspn(p, "/?&=;#");
+        char *raw = n ? lyn_url_decode(p, n) : NULL, *clean = raw ? lyn_secrets_forget(secrets, raw) : NULL;
+        if (clean && strcmp(raw, clean) != 0) lynbuf_puts(&b, MASK);
+        else lynbuf_append(&b, p, n);
+        free(raw); free(clean);
+        p += n;
+        if (*p) lynbuf_putc(&b, *p++);
+    }
+    free(t);
+    return b.data ? lynbuf_steal(&b) : lyn_strdup("");
+}
+
 /* ---------------- text ---------------- */
 
 /* The first bytes of a text, without half a character at the end */
@@ -366,9 +383,30 @@ static char *mask_hashes(const char *s, size_t n) {
     return lynbuf_steal(&b);
 }
 
+/* <password>...</password> of an XML body, up to the next tag */
+static char *mask_elements(const char *s, size_t n) {
+    LynBuf b; lynbuf_init(&b);
+    for (size_t i = 0; i < n;) {
+        size_t ks = i + 1, ke = ks, v, e;
+        if (s[i] == '<') while (ke < n && (token_char(s[ke]) || strchr(":.", s[ke]))) ke++;
+        for (v = ke; v < n && s[v] != '>' && s[v] != '<'; v++) {}
+        if (ke == ks || v >= n || s[v] != '>' || s[v - 1] == '/' || !key_hides(s + ks, ke - ks)) { lynbuf_putc(&b, s[i++]); continue; }
+        for (e = ++v; e < n; e++) {
+            if (s[e] != '<') continue;
+            if (strncmp(s + e, "<![CDATA[", 9) != 0) break;
+            const char *end = strstr(s + e, "]]>"); /* a < in it is text; cut before its end, all of it is */
+            e = end ? (size_t)(end - s) + 2 : n - 1;
+        }
+        lynbuf_append(&b, s + i, v - i);
+        if (e > v) lynbuf_puts(&b, MASK);
+        i = e;
+    }
+    return lynbuf_steal(&b);
+}
+
 char *lyn_redact_text(const LynVal *secrets, const char *text) {
     char *t = lyn_secrets_forget(secrets, text), *next;
-    char *(*const passes[])(const char *, size_t) = {mask_json_pairs, cut_after_list, mask_key_values, mask_parts, mask_fields, mask_hashes};
+    char *(*const passes[])(const char *, size_t) = {mask_json_pairs, cut_after_list, mask_key_values, mask_parts, mask_fields, mask_elements, mask_hashes};
     for (size_t i = 0; i < sizeof(passes) / sizeof(passes[0]); i++) { next = passes[i](t, strlen(t)); free(t); t = next; }
     return t;
 }
@@ -411,10 +449,23 @@ LynVal *lyn_sanitize(const LynVal *v, int depth) {
     return lyn_clone(v);
 }
 
-/* v with the remembered values taken out of its texts: {"password": "x", "confirm": "x"} hides both */
+/* A number that is a remembered value */
+static bool secret_number(const LynVal *secrets, const LynVal *v) {
+    return (v->type == LYN_INT || v->type == LYN_DOUBLE) && is_secret(secrets, v);
+}
+
+/* v with the remembered values taken out of its texts and numbers: {"password": "x", "confirm": "x"} hides both */
 static void forget_values(const LynVal *secrets, LynVal *v) {
-    if (v->type == LYN_OBJ) for (size_t i = 0; i < v->u.o.len; i++) forget_values(secrets, v->u.o.entries[i].val);
-    if (v->type == LYN_ARR) for (size_t i = 0; i < v->u.a.len; i++) forget_values(secrets, v->u.a.items[i]);
+    if (v->type == LYN_OBJ)
+        for (size_t i = 0; i < v->u.o.len; i++) {
+            if (secret_number(secrets, v->u.o.entries[i].val)) lyn_obj_set_str(v, v->u.o.entries[i].key, MASK);
+            else forget_values(secrets, v->u.o.entries[i].val);
+        }
+    if (v->type == LYN_ARR)
+        for (size_t i = 0; i < v->u.a.len; i++) {
+            if (secret_number(secrets, v->u.a.items[i])) lyn_arr_set(v, i, lyn_str(MASK));
+            else forget_values(secrets, v->u.a.items[i]);
+        }
     if (v->type != LYN_STR) return;
     char *t = lyn_secrets_forget(secrets, v->u.s.ptr);
     free(v->u.s.ptr);
@@ -490,9 +541,11 @@ LynVal *lyn_profile_preview(const LynVal *secrets, const char *body, size_t len,
     if ((ctype && strstr(ctype, "json")) || (at < len && (body[at] == '{' || body[at] == '['))) {
         LynVal *parsed = lyn_json_parse_ex(body, len, LYN_JSON_MAX_SIZE, LYN_JSON_MAX_DEPTH, NULL, 0);
         if (parsed && (parsed->type == LYN_OBJ || parsed->type == LYN_ARR)) {
-            LynVal *clean = lyn_sanitize(parsed, 0);
+            LynVal *clean = lyn_sanitize(parsed, 0), *all = secrets ? lyn_clone(secrets) : lyn_arr();
+            lyn_secrets_collect(all, parsed, NULL, 0); /* what the answer itself says twice: {"token": 5512, "note": "5512"} */
             lyn_free(parsed);
-            forget_values(secrets, clean);
+            forget_values(all, clean);
+            lyn_free(all);
             return clean;
         }
         lyn_free(parsed);
@@ -517,9 +570,10 @@ LynVal *lyn_profile_headers(const LynVal *secrets, const LynVal *headers) {
         bool hide = lyn_sensitive_key(kv->key);
         for (int k = 0; H[k] && !hide; k++) hide = lyn_strcasecmp(kv->key, H[k]) == 0;
         if (hide) { lyn_obj_set_str(out, kv->key, MASK); continue; }
-        char *s = lyn_to_cstr_alloc(kv->val), *t = lyn_redact_text(secrets, s); /* Referer and Location are URLs */
+        char *s = lyn_to_cstr_alloc(kv->val), *known = strchr(s, '/') ? lyn_secrets_forget_url(secrets, s) : lyn_strdup(s);
+        char *t = lyn_redact_text(secrets, known); /* Referer and Location are URLs */
         lyn_obj_set_str(out, kv->key, t);
-        free(s); free(t);
+        free(s); free(known); free(t);
     }
     return out;
 }

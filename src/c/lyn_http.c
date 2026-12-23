@@ -779,6 +779,23 @@ static bool profiled(const LynApp *app, const char *path) {
 
 enum { MASKED_BYTES = 64 * 1024 };
 
+/* The secrets in a URL of this app, by the names that its routes give them: the token in /reset/{token}, asked for with a wrong
+ * method, as the page somebody comes from (Referer) or as the one an answer sends to (Location) */
+static void collect_url_secrets(const LynApp *app, LynVal *secrets, const char *url) {
+    if (!url) return;
+    const char *host = strstr(url, "://"), *path = host ? strchr(host + 3, '/') : url;
+    if (!path || *path != '/') return;
+    char *own = lyn_strndup(path, strcspn(path, "?#"));
+    const LynVal *lists[] = {app->routes, app->endpoints};
+    for (size_t k = 0; k < 2; k++)
+        for (size_t i = 0; i < lyn_arr_len(lists[k]); i++) {
+            LynVal *params = lyn_obj();
+            if (lyn_route_match(lyn_obj_get_str(lyn_arr_get(lists[k], i), "path", ""), own, params)) lyn_secrets_collect(secrets, params, NULL, 0);
+            lyn_free(params);
+        }
+    free(own);
+}
+
 /* What Studio shows of a request, made while its context is still there (durationMs and the response come later).
  * secrets: the values hidden from it, to hide them again in the response */
 static LynVal *profile_entry(LynApp *app, LynReqCtx *rc, LynVal *req, size_t queries_before, LynVal *secrets) {
@@ -800,6 +817,8 @@ static LynVal *profile_entry(LynApp *app, LynReqCtx *rc, LynVal *req, size_t que
     /* first what is secret in the request: the route's /reset/{token}, ?token=, a body's password, an argument */
     lyn_secrets_collect(secrets, lyn_obj_get(req, "query"), NULL, 0);
     lyn_secrets_collect(secrets, lyn_obj_get(req, "params"), NULL, 0);
+    collect_url_secrets(app, secrets, lyn_obj_get_str(req, "path", ""));
+    collect_url_secrets(app, secrets, lyn_http_header(lyn_obj_get(req, "headers"), "Referer"));
     LynVal *params = lyn_obj();
     lyn_obj_set(params, "query", lyn_sanitize(lyn_obj_get(req, "query"), 0));
     lyn_obj_set(params, "route", lyn_sanitize(lyn_obj_get(req, "params"), 0));
@@ -815,11 +834,12 @@ static LynVal *profile_entry(LynApp *app, LynReqCtx *rc, LynVal *req, size_t que
     lynbuf_puts(&uri, path);
     const char *qs = lyn_obj_get_str(req, "query_string", "");
     if (*qs) { lynbuf_putc(&uri, '?'); lynbuf_puts(&uri, qs); }
-    char *shown = lyn_redact_text(secrets, uri.data ? uri.data : path);
+    char *known = lyn_secrets_forget_url(secrets, uri.data ? uri.data : path), *shown = lyn_redact_text(secrets, known);
+    free(known);
     lyn_obj_set_str(e, "uri", shown);
     free(shown);
     lynbuf_free(&uri);
-    shown = lyn_secrets_forget(secrets, path);
+    shown = lyn_secrets_forget_url(secrets, path);
     lyn_obj_set_str(e, "path", shown);
     free(shown);
     lyn_obj_set_str(e, "ip", lyn_obj_get_str(req, "ip", ""));
@@ -862,7 +882,7 @@ static LynVal *profile_entry(LynApp *app, LynReqCtx *rc, LynVal *req, size_t que
     return e;
 }
 
-static void profile_finish(LynApp *app, LynVal *e, const LynVal *secrets, const LynHttpResponse *resp, double ms) {
+static void profile_finish(LynApp *app, LynVal *e, LynVal *secrets, const LynHttpResponse *resp, double ms) {
     lyn_obj_set_int(e, "status", resp->status);
     lyn_obj_set_double(e, "durationMs", (double)(int64_t)(ms * 100 + 0.5) / 100);
     struct rusage ru;
@@ -881,6 +901,7 @@ static void profile_finish(LynApp *app, LynVal *e, const LynVal *secrets, const 
     for (size_t i = 0; resp->headers && i < resp->headers->u.o.len; i++)
         lyn_obj_set(rh, resp->headers->u.o.entries[i].key, lyn_clone(resp->headers->u.o.entries[i].val));
     if (lyn_arr_len(resp->set_cookies)) lyn_obj_set_str(rh, "Set-Cookie", "");
+    collect_url_secrets(app, secrets, lyn_http_header(rh, "Location"));
     LynVal *given = lyn_profile_headers(secrets, rh); /* Location may have a token */
     size_t most = MASKED_BYTES;
     lyn_profile_mask(app, given, &most);

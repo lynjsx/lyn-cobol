@@ -21,6 +21,7 @@ const mode = f => (fs.statSync(f).mode & 0o777).toString(8);
 const all = d => fs.existsSync(d) ? fs.readdirSync(d, { recursive: true }).map(f => path.join(d, f)) : [];
 const DATABASE = { database: 'database/app.sqlite' };
 
+const rcpt = []; // who the relay was told to send to
 const relay = net.createServer(c => {
   let data = false;
   c.on('error', () => {});
@@ -28,6 +29,7 @@ const relay = net.createServer(c => {
   c.on('data', d => {
     if (data) { if (d.toString().endsWith('\r\n.\r\n')) { data = false; c.write('250 taken\r\n'); } return; }
     for (const line of d.toString().split('\r\n').filter(Boolean)) {
+      if (/^RCPT/.test(line)) rcpt.push(line);
       if (/^RCPT TO:<refused/.test(line)) c.write('550 S3cr/et@1 no such user\r\n');
       else if (line === 'QUIT') c.end('421 S3cr/et@1 going away\r\n'); // the mail was taken by then
       else if (line === 'DATA') { data = true; c.write('354 go on\r\n'); } else c.write('250 ok\r\n');
@@ -69,6 +71,7 @@ const TASKS = [
   task('SLOW', '0 0 1 1 *', `${note('slow')}\n           CONTINUE AFTER 1.2 SECONDS`),
   task('LONGER', '0 0 1 1 *', `           CONTINUE AFTER 7 SECONDS\n${note('longer')}`),
   task('OPEN-ONE', '0 0 1 1 *', `           CALL "LYN-DB-EXEC" USING "BEGIN" "[]"\n${note('left open')}`),
+  task('GOES-ON', '0 0 1 1 *', '           CALL "SYSTEM" USING "sleep 12 &"'),
   task('NO-WORDS', '0 0 1 1 *', '           CALL "LYN-RPC-THROW" USING " "'),
   task('WRITES', '0 0 1 1 *', '           CALL "LYN-MAIL-SEND" USING "ann@example.com" "From a task" "x" WS-OK', '       01 WS-OK              BINARY-LONG VALUE 0.'),
   task('MINUTE', '* * * * *', note('minute')),
@@ -248,6 +251,8 @@ try {
   check(!all(studio(dir)).filter(f => fs.statSync(f).isFile()).some(f => /S3cr|hunter2|tok-1234/.test(fs.readFileSync(f, 'utf8'))), 'and in what is kept');
   r = await go('NO-WORDS');
   same([r.status, r.error], ['failed', 'The task failed'], 'one that fails without a word');
+  const asked = Date.now();
+  same([(await go('GOES-ON')).status, (await go('GOES-ON')).status, Date.now() - asked < 5000], ['ran', 'ran', true], 'a task is over when its process is, whatever it started goes on');
   // What ends a COBOL program ends the process of the task, not the server
   const before = s.log.length;
   for (const name of ['CRASHES', 'NO-FILE']) {
@@ -255,6 +260,7 @@ try {
     same([r.ok, r.status, r.durationMs, r.error], [false, 'failed', null, 'The task ended its process (exit code 1)'], `${name} ends its process`);
     same((await one(name)).lastRun, { startedAt: (await one(name)).lastRun.startedAt, status: 'failed', durationMs: null, error: 'The task\'s process ended before it finished' }, `${name} in the list`);
   }
+  same([(await go('CRASHES')).status, (await go('CRASHES')).status], ['failed', 'failed'], 'right after it ended it can run again');
   check(!s.log.slice(before).includes('the worker ended') && /error: subscript of/.test(s.log.slice(before)), 'the server went on, and its log says what went wrong', s.log.slice(before));
   same([(await go('OPEN-ONE')).status, await effects('left open')], ['ran', '0'], 'a transaction that it left open is undone');
   same((await go('NIGHTLY')).status, 'ran', 'and the next task writes again');
@@ -306,6 +312,9 @@ try {
   same((await call('/api/mail', { to: '"Ann \\"A\\" <x>, Lee" <ann@example.com>', subject: 'Quotes', text: 'x' })).json, { sent: 1 }, 'a name with quotes, a comma and an angle bracket');
   [m] = await mails();
   same([m.to, m.recipients], [['"Ann \\"A\\" <x>, Lee" <ann@example.com>'], 1], 'is one recipient');
+  rcpt.length = 0;
+  await call('/api/mail', { to: '"Jo <other@example.com>" <me@example.com>', subject: 'Quotes', text: 'x' });
+  same(rcpt, ['RCPT TO:<me@example.com>'], 'an address in the name gets no mail');
   same((await call('/api/mail', { to: 'refused@example.com', subject: '', text: '' })).json, { sent: 0 }, 'one that the relay refuses');
   [m] = await mails();
   same([m.to, m.subject, m.status, m.error], [['refused@example.com'], '', 'failed', 'The mail wasn\'t sent'], 'is kept as failed');
@@ -314,7 +323,7 @@ try {
   check(!(await ask(s, S + `mail/message?id=${full.id}`, { headers: X })).headers['content-type'].includes('html'), 'and an answer is never a page');
   for (const to of ['no-address', '', 'a@b\r\nBcc: c@d']) await call('/api/mail', { to, subject: 'x', text: 'x' });
   await call('/api/mail', { to: 'a@example.com', subject: 'x\nBcc: b@example.com', text: 'x' });
-  same((await mails()).length, 3, 'one that was never handed over isn\'t kept');
+  same((await mails()).length, 4, 'one that was never handed over isn\'t kept');
   await call('/api/odd-mail');
   full = await mail((await mails())[0].id);
   same([full.subject, full.cut, Buffer.byteLength(full.text) <= 256 * 1024 + 3, full.text.length > 80000, full.text.slice(0, 3), full.text.at(-1)], ['Grü', true, true, true, '���', '…'], 'a text longer than is kept, that isn\'t UTF-8, and a subject cut inside a character by its field');
@@ -330,7 +339,7 @@ try {
   same([mode(studio(dir, 'mail')), fs.readdirSync(studio(dir, 'mail')).filter(f => mode(studio(dir, 'mail', f)) !== '600')], ['700', []], 'mails are private');
   // What another version or a full disk left there
   for (const [name, text] of [['9999999999999999-00000000.json', '{"half'], ['9999999999999998-00000000.json', '[]'], ['9999999999999997-00000000.json', '{"sentAt":"x"}'], ['9999999999999996-00000000.json', '']]) fs.writeFileSync(studio(dir, 'mail', name), text, { mode: 0o600 });
-  same((await mails()).length, 5, 'files that can\'t be read are passed over');
+  same((await mails()).length, 6, 'files that can\'t be read are passed over');
   same((await get('mail/message?id=9999999999999999-00000000')).status, 404, 'also by their id');
   same([(await post('mail/clear')).json, await mails(), fs.readdirSync(studio(dir, 'mail'))], [{ ok: true }, [], []], 'Clear takes them all away');
   for (let i = 0; i < 60; i++) await call('/api/mail', { to: 'ann@example.com', subject: `Mail ${i}`, text: 'x' });
@@ -470,6 +479,7 @@ try {
   for (const a of ['db/rows?table=users', 'migrations', 'queue', 'impersonation']) { const r = await get(a); same([r.status, r.json.error], [500, why], `nor for ${a}`); }
   for (const [a, body] of [['queue/work', {}], ['queue/retry', { all: true }], ['queue/forget', { id: 1 }], ['impersonation/start', { id: 1 }], ['migrations/run', {}]]) { const r = await post(a, body); same([r.status, r.json.error], [500, why], `nor for ${a}`); }
   for (const a of ['rbac', 'rbac/inspect?userId=1']) { const r = await ask(s, `/_lyn/admin/api/${a}`, { headers: { 'X-Lyn-Admin': '1' } }); same([r.status, r.json.error], [500, `The database can't be read: ${why}`], `nor for ${a} of the console`); }
+  for (const [a, body] of [['login', { email: 'ann@example.com', password: 'long-enough' }], ['dev-login', { id: 1 }], ['export.csv?table=users']]) { const r = await ask(s, `/_lyn/admin/api/${a}`, { method: body ? 'POST' : 'GET', headers: { 'X-Lyn-Admin': '1', 'Content-Type': 'application/json' }, body: body && JSON.stringify(body) }); same([r.status, r.json?.error], [500, `The database can't be read: ${why}`], `nor for ${a} of the console`); }
   await damage("DELETE FROM sqlite_master WHERE name = 'half'; PRAGMA schema_version = 4243;");
   same([(await get('overview')).json.dbConnected, (await get('queue')).status, (await ask(s, '/_lyn/admin/api/rbac', { headers: { 'X-Lyn-Admin': '1' } })).status], [true, 200, 200], 'when it is well again, so is all of that, without a restart');
 } finally { await s.stop(); }
