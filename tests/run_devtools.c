@@ -5500,6 +5500,12 @@ static void test_failed_task_again(void) {
 }
 
 /* The file with the last runs is held by another process: the task isn't held up for it, and only the line about it is missing */
+static void *let_go(void *lock) {
+    usleep(200000);
+    close(*(int *)lock);
+    return NULL;
+}
+
 static void test_held_runs(void) {
     printf("[33] Schedules: another process holds the file with the last runs\n");
     rm_rf(TMP "/held");
@@ -5531,6 +5537,17 @@ static void test_held_runs(void) {
         done(&r);
         if (lock >= 0) close(lock);
     }
+    /* Somebody has it for a moment, as on a busy computer */
+    LynRunMark *mark = lyn_activity_run_start(a, 0);
+    int lock = open(TMP "/held/.lyn-cache/studio/schedule.lock", O_RDWR | O_CREAT, 0600);
+    pthread_t other;
+    bool held = mark && lock >= 0 && flock(lock, LOCK_EX) == 0 && pthread_create(&other, NULL, let_go, &lock) == 0;
+    CHECK(held, "a run begins while the file is held for a moment");
+    lyn_activity_run_end(a, mark, 5, "It waited");
+    if (held) pthread_join(other, NULL);
+    R r = go(a, "GET", "/_lyn/studio/api/schedules", NULL, NULL, STUDIO);
+    CHECK(strstr(r.body, "It waited"), "its end is in the list all the same: %s", r.body);
+    done(&r);
     lyn_app_free(a);
 }
 

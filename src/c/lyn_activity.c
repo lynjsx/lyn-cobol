@@ -638,8 +638,11 @@ void lyn_activity_run_end(LynApp *app, LynRunMark *m, double ms, const char *err
     if (!m) return;
     int lock = folder_name(app, "schedule.lock", p, sizeof(p)) ? open(p, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600) : -1;
     bool got = false;
-    for (int i = 0; lock >= 0 && !(got = flock(lock, LOCK_EX | LOCK_NB) == 0) && i < 20; i++) { /* the task isn't held up for this */
-        struct timespec t = {0, 5000000L};
+    struct timespec begun, now, t = {0, 5000000L};
+    clock_gettime(CLOCK_MONOTONIC, &begun);
+    while (lock >= 0 && !(got = flock(lock, LOCK_EX | LOCK_NB) == 0)) { /* half a second, enough on a busy computer: the task isn't held up for longer */
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        if ((now.tv_sec - begun.tv_sec) * 1000 + (now.tv_nsec - begun.tv_nsec) / 1000000 >= 500) break;
         nanosleep(&t, NULL);
     }
     if (got) {
