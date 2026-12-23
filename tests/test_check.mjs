@@ -24,6 +24,28 @@ for (const [what, [text, message]] of Object.entries(wrong)) {
 }
 const right = app('check', { 'src/pages/Index.lyncb': page('<p onClick={ADD 1 TO WS-N}>{WS-N}</p>') });
 check((await run(['check', right])).out.startsWith('OK'), 'and nothing about a right page');
+// The text of a page isn't COBOL: an apostrophe begins no string, and a line may start with a word of COBOL
+const words = app('check-words', { 'src/pages/Index.lyncb': program('Index', field, `           RETURN (
+               <div>
+                   {/* it's a note, "really */}
+                   <p>
+                       COPY what you don't have.
+                       MOVE it "here
+                       COPY notes.
+                   </p>
+                   <input pattern="\\d+\\.\\w" title="a \\"b\\"" />
+                   {WS-N = 1 ? <input pattern='\\d\\s' /> : null}
+                   <button onClick={ADD 1 TO WS-N}>it's {WS-N}</button>
+               </div>
+           ).`) });
+const wordy = await run(['check', words]);
+check(wordy.code === 0 && wordy.out.startsWith('OK'), 'the words of a page are no COBOL', wordy.out);
+const said = (await run(['studio:demo', words])).out;
+check(/COPY what you don't have\.\s+MOVE it "here\s+COPY notes\./.test(said.replace(/&#39;/g, "'").replace(/&quot;/g, '"')), 'and stay as they are', said.slice(0, 600));
+check(said.includes('pattern="\\d+\\.\\w"') && said.includes('pattern="\\d\\s"') && said.includes('title="a &quot;b&quot;"'), 'a backslash in quoted text stays', said.slice(0, 900));
+check(!said.includes('a note'), 'a comment is left out');
+const lost = await run(['check', app('check-copy', { 'src/pages/Index.lyncb': program('Index', `${field}\n       COPY "nowhere.cpy".`, '           RETURN ( <p>x</p> ).') + '       COPY some thing\n' })]);
+check(lost.code === 1 && /no file nowhere\.cpy/.test(lost.out) && /Write COPY on one line/.test(lost.out), 'a COPY outside the markup is still read', lost.out);
 const later = program('FIRST-ONE', field.replace(' IS STATE', ''), '           GOBACK.') + program('SECOND-ONE', '       01 WS-T               PIC X(9)    VALUE "abc".\n       01 WS-L               BINARY-LONG VALUE 0.', '           COMPUTE WS-L = FUNCTION LENGTH(FUNCTION TRIM(WS-T)) * 2\n           GOBACK.');
 const sums = await run(['check', app('check-later', { 'src/pages/Index.lyncb': page('<p>x</p>'), 'src/Later.lyncb': later })]);
 check(sums.code === 0, 'only the second program of a file calculates', sums.out);

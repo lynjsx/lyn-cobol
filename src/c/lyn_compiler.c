@@ -1877,6 +1877,14 @@ static bool taint(TA *t, LynVal *list, bool live) {
     return any;
 }
 
+/* Where to read on after a token: behind the markup, when it begins some. Markup isn't COBOL: the apostrophe of
+ * "don't" begins no string */
+static size_t after(const LynVal *views, LynTok t) {
+    for (size_t i = 0; i < LEN(views); i++)
+        if (t.start == (size_t)INT(AT(views, i), "pos") && lyn_obj_has(AT(views, i), "end")) return (size_t)INT(AT(views, i), "end");
+    return t.end;
+}
+
 /* Which fields does a helper program change? */
 static void helper_writes(LynModule *m, LynVal *p) {
     if (lyn_obj_has(p, "writes")) return;
@@ -1885,7 +1893,7 @@ static void helper_writes(LynModule *m, LynVal *p) {
     for (size_t s = (size_t)INT(p, "body"), e = (size_t)INT(p, "body_end"); s < e;) {
         LynTok k = lyn_next_token(&m->src, s, e, false);
         if (k.type == LYN_T_EOF) break;
-        s = k.end;
+        s = after(lyn_obj_get(p, "views"), k);
         if (k.type != LYN_T_WORD) continue;
         char *x = lyn_tok_text(&m->src, k);
         for (size_t i = 0; i < LEN(lyn_obj_get(p, "using")); i++) {
@@ -2294,7 +2302,12 @@ static void edit_program(LynModule *m, LynVal *p) {
         for (size_t i = 0; i < lyn_obj_get(p, "paras")->u.o.len; i++) every_end(m, p, lyn_obj_get(lyn_obj_get(p, "paras")->u.o.entries[i].val, "body"), b.data);
         size_t e = (size_t)INT(p, "body_end"), q = (size_t)INT(p, "body");
         bool dot = true;
-        for (;;) { LynTok t = lyn_next_token(&m->src, q, e, false); if (t.type == LYN_T_EOF) break; dot = t.type == LYN_T_DOT; q = t.end; }
+        for (;;) {
+            LynTok t = lyn_next_token(&m->src, q, e, false);
+            if (t.type == LYN_T_EOF) break;
+            dot = t.type == LYN_T_DOT;
+            q = after(views, t);
+        }
         lynbuf_clear(&b);
         lynbuf_appendf(&b, "%s\nLYN-NOTHING-DRAWN.%s\nGOBACK.\n", dot ? "" : ".", code);
         edit(m, e, e, b.data);
