@@ -210,7 +210,7 @@ const world = {
   [RAW('Demo.lyncb')]: [200, program('Demo', none, '           RETURN ( <div><Tag label="x" /></div> ).', '*> @Use("Whatever.Components")\n')],
   [RAW('Endless.lyncb')]: [200, page('       01 WS-G               PIC 9       VALUE 1.', '           PERFORM UNTIL WS-G = 0\n               CONTINUE\n           END-PERFORM')],
   // Over the memory limit at once, and then there until it is stopped
-  [RAW('Hungry.lyncb')]: [200, page('       01 WS-ALL.\n          05 WS-PART         PIC X(100000000) OCCURS 8.\n       01 WS-I               BINARY-LONG VALUE 0.', '           PERFORM VARYING WS-I FROM 1 BY 1 UNTIL WS-I > 8\n               MOVE ALL "xy" TO WS-PART(WS-I)\n           END-PERFORM\n           CONTINUE AFTER 60 SECONDS')],
+  [RAW('Hungry.lyncb')]: [200, page(Array.from({ length: 12 }, (_, i) => `       01 WS-PART-${i}          PIC X(60000000).`).join('\n'), `${Array.from({ length: 12 }, (_, i) => `           MOVE ALL "xy" TO WS-PART-${i}`).join('\n')}\n           CONTINUE AFTER 60 SECONDS`)],
   // A directive of cobc puts a line #include into the C it makes
   [RAW('Includes.lyncb')]: [200, `>>IMP INCLUDE "${site}/.env"\n${page(none, '           CONTINUE')}`],
   [RAW('Socket.lyncb')]: [200, page('       01 WS-R               BINARY-LONG VALUE 0.', '           CALL "socket" USING BY VALUE 2 BY VALUE 1 BY VALUE 0 RETURNING WS-R\n           IF WS-R >= 0\n               DISPLAY "connected"\n           END-IF')],
@@ -233,7 +233,7 @@ try {
   same([slow.status, slow.text.split('\n')[0]], [500, 'The demo took too long: it was stopped.'], 'one without an end is stopped');
   check(Date.now() - t0 < 60000, 'in time', `${Date.now() - t0} ms`);
   const hungry = await demo('Hungry');
-  same([hungry.status, hungry.text.split('\n')[0]], [500, 'The demo used more than 512 MB of memory: it was stopped.'], 'and one that fills the memory');
+  check(hungry.status === 500 && hungry.text.startsWith('The demo used more than 512 MB of memory: it was stopped.'), 'and one that fills the memory', `${hungry.status} ${hungry.text.slice(0, 800)}`);
   const thrown = await demo('Throws');
   same([thrown.status, thrown.text.includes('no X'), (await get('overview')).status], [500, true, 200], 'an error in a demo stays in the demo, and says which');
   const keptDemos = path.join(site, '.lyn-cache/studio-demos'), large = fs.readdirSync(keptDemos, { recursive: true }).filter(f => fs.statSync(path.join(keptDemos, String(f))).size > 10e6);

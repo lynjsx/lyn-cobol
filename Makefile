@@ -12,7 +12,7 @@ CFLAGS    += $(shell echo 'int x;' | $(CC) -Werror -Wno-format-truncation -xc -c
 
 # make COVERAGE=1: every C file counts its lines (gcov); see make coverage
 ifeq ($(COVERAGE),1)
-CFLAGS    := $(filter-out -O2,$(CFLAGS)) -O0 --coverage
+CFLAGS    := $(filter-out -O2,$(CFLAGS)) -O0 --coverage -DLYN_COVERAGE
 COV_LD    := --coverage
 endif
 

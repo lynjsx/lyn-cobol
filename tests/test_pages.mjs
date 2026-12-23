@@ -162,14 +162,15 @@ else console.log('  no jsdom here (npm ci --ignore-scripts in tests/pages): the 
 if (fs.existsSync(path.join(ROOT, 'tests/pages/node_modules/jsdom'))) {
   const { JSDOM } = createRequire(path.join(ROOT, 'tests/pages/package.json'))('jsdom');
   const texts = { break: 'X"0A" "after a break"', two: 'X"0A" X"0A" "after two"', plain: '"plain </textarea><b>text</b>"' }, want = { break: '\nafter a break', two: '\n\nafter two', plain: 'plain </textarea><b>text</b>' };
-  const fields = Object.keys(texts).map(n => `       01 WS-${n.toUpperCase().padEnd(16)} PIC X(60)   VALUE SPACES IS STATE.`).join('\n') + '\n       01 WS-ON              PIC 9       VALUE 1 IS STATE.\n       01 WS-ROWS            PIC X(200)  VALUE \'[{"t":"one"},{"t":"two\\nlines"}]\' IS JSON IS STATE.';
+  const fields = Object.keys(texts).map(n => `       01 WS-${n.toUpperCase().padEnd(16)} PIC X(60)   VALUE SPACES IS STATE.`).join('\n') + '\n       01 WS-ON              PIC 9       VALUE 1 IS STATE.\n       01 WS-ROWS            PIC X(200)  VALUE \'[{"t":"one"},{"t":"two\\nlines"}]\' IS JSON IS STATE.\n       01 WS-ODD             PIC X(200)  VALUE \'[{"t":true},{"t":false},{"t":null},{"t":7},{"t":"\\nx"},{"t":"\\r\\ny"}]\' IS JSON.';
   const area = n => `<textarea id="${n}" value={WS-${n.toUpperCase()}}></textarea>{WS-ON = 1 ? <textarea id="if-${n}" value={WS-${n.toUpperCase()}}></textarea> : null}`;
   const dir = app('pages-textarea', { 'ui/pages/Index.lyncb': program('Index', fields, `${Object.entries(texts).map(([n, v]) => `           STRING ${v} DELIMITED BY SIZE INTO WS-${n.toUpperCase()}`).join('\n')}
-           RETURN ( <main>${Object.keys(texts).map(area).join('')}{WS-ROWS.map((r) => (<textarea class="row" value={r.t}></textarea>))}<button onClick={COMPUTE WS-ON = 1 - WS-ON}>{WS-ON}</button></main> ).`) });
+           RETURN ( <main>${Object.keys(texts).map(area).join('')}{WS-ROWS.map((r) => (<textarea class="row" value={r.t}></textarea>))}{WS-ODD.map((o) => (<textarea class="odd" value={o.t}></textarea>))}<button onClick={COMPUTE WS-ON = 1 - WS-ON}>{WS-ON}</button></main> ).`) });
   s = await serve(dir, PORT, { env: { LYN_JOBS: 'off' } });
   try {
     const html = (await ask(s, '/')).text;
     check(html.includes('>\n\nafter a break') && html.includes('>\n\n\nafter two') && html.includes('>plain &lt;/textarea'), 'the server writes one line break more', html.slice(html.indexOf('<main'), html.indexOf('<main') + 900));
+    same([...html.matchAll(/<textarea class="odd"[^>]*>([^<]*)</g)].map(m => m[1].replace(/\r/g, '')), ['1', '', '', '7', '\n\nx', '\n\ny'], 'also of a value that is true, a number or begins with either line break');
     const errors = [], dom = await JSDOM.fromURL(`${s.base}/`, { runScripts: 'dangerously', resources: 'usable', beforeParse: w => { w.addEventListener('error', e => errors.push(String(e.message))); w.fetch = () => new Promise(() => {}); w.scrollTo = () => {}; } });
     const d = dom.window.document;
     await new Promise(r => { if (d.readyState === 'complete') r(); else dom.window.addEventListener('load', r); });

@@ -193,6 +193,7 @@ int lyn_serve(const char *root_dir, const char *host, int port) {
             if (!first) lyn_paths_quiet(); /* the first worker has said which names are old */
             int code = worker(dir, fd, ready[1], alive[0], dev && !first);
             fflush(NULL);
+            LYN_COUNTED();
             _exit(code); /* libcob's own ending belongs to the parent */
         }
         close(ready[1]);

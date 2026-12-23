@@ -3,12 +3,17 @@
 #define _DARWIN_C_SOURCE
 #define _DEFAULT_SOURCE
 #define _POSIX_C_SOURCE 200809L
+#include "lyn_activity.h"
 #include "lyn_auth.h"
 #include "lyn_batteries.h"
+#include "lyn_cron.h"
 #include "lyn_crypto.h"
+#include "lyn_sandbox.h"
 
 #include <arpa/inet.h>
 #include <libcob.h>
+#include <limits.h>
+#include <math.h>
 #include <netinet/in.h>
 #include <signal.h>
 #include <stdatomic.h>
@@ -17,6 +22,8 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 static int g_pass, g_fail;
@@ -397,6 +404,272 @@ static void test_rules(void) {
     free(h);
 }
 
+/* ---- what the languages with the same C code share: the tables of lyn-cpp's tests/run_core_tests.c */
+/* Which of these files a process reads that is confined to dir, as the compiler cobc or (NULL) as a demo that runs; one bit each, -1: it wasn't confined */
+static int reads_when_confined(const char *dir, const char *cobc, const char *const *files, int n) {
+    fflush(NULL);
+    pid_t pid = fork();
+    if (pid == 0) {
+        char why[200] = "";
+        int got = 0;
+        if (!(cobc ? lyn_sandbox_compiler(dir, cobc, why, sizeof(why)) : lyn_sandbox(dir, why, sizeof(why)))) _exit(*why ? 255 : 254);
+        for (int i = 0; i < n; i++) if (access(files[i], F_OK) == 0) { FILE *f = fopen(files[i], "r"); if (f && fgetc(f) == 'x') got |= 1 << i; if (f) fclose(f); }
+        _exit(got);
+    }
+    int st = 0;
+    if (pid < 0 || waitpid(pid, &st, 0) != pid || !WIFEXITED(st)) return -2;
+    return WEXITSTATUS(st) == 255 ? -1 : WEXITSTATUS(st);
+}
+
+static void note_table(const char *table, bool is_write, void *ud) { if (is_write) lyn_arr_push(ud, lyn_str(table)); }
+
+static bool masks(const LynEnv *env, const char *text, const char *want) {
+    char *got = lyn_mask_message(env, text);
+    bool same = strcmp(got, want) == 0;
+    if (!same) fprintf(stderr, "  \"%s\"\n  is \"%s\"\n", text, got);
+    free(got);
+    return same;
+}
+
+/* The first minute that matches, looked for one by one */
+static int64_t next_by_minute(const char *expr, int64_t now, int days) {
+    for (int64_t m = (now / 60 + 1) * 60; m < now + days * (int64_t)86400; m += 60) {
+        time_t tt = (time_t)m;
+        struct tm t;
+        localtime_r(&tt, &t);
+        if (lyn_cron_matches(expr, &t)) return m;
+    }
+    return 0;
+}
+
+
+static void test_shared(void) {
+    printf("[5] Roles that aren't there, confined programs, masking, the next run\n");
+    LynDb *db = lyn_db_open(":memory:");
+    LynPermissions *perms = lyn_perms_create(db);
+    CHECK(lyn_perms_ensure_schema(perms), "the tables of the roles");
+    lyn_perms_define_role(perms, "editor", "Content editor");
+    lyn_perms_grant_role(perms, "editor", "posts.*");
+    lyn_perms_deny_role(perms, "editor", "posts.delete");
+    /* Rows of a role or a group that isn't there (written by hand, or by an earlier version) give nobody a permission */
+    static const char *const LOOSE[] = {
+        "INSERT INTO lyn_role_permissions (role_name, permission_name) VALUES ('ghost', '*')", "INSERT INTO lyn_user_roles VALUES ('11', 'ghost')",
+        "INSERT INTO lyn_user_group_roles VALUES (77, 'editor')", "INSERT INTO lyn_user_group_members VALUES (77, '12')",
+        "INSERT INTO lyn_user_groups (id, name, slug) VALUES (5, 'Desk', 'desk')", "INSERT INTO lyn_user_group_roles VALUES (5, 'editor')",
+        "INSERT INTO lyn_user_group_members VALUES (5, '13')", NULL};
+    for (int i = 0; LOOSE[i]; i++) CHECK(lyn_db_exec(db, LOOSE[i], NULL) >= 0, LOOSE[i]);
+    CHECK(!lyn_perms_can(perms, "11", "posts.edit"), "A role that isn't there gives nothing");
+    CHECK(!lyn_perms_can(perms, "12", "posts.edit"), "Nor does a group that isn't");
+    CHECK(lyn_perms_can(perms, "13", "posts.edit") && !lyn_perms_can(perms, "13", "posts.delete"), "One that is does");
+    LynVal *none = lyn_perms_effective_set(perms, "12"), *ghosts = lyn_perms_effective_set(perms, "11");
+    CHECK(lyn_arr_len(none) == 0 && lyn_arr_len(ghosts) == 0, "The lists say so too");
+    lyn_free(none); lyn_free(ghosts);
+    lyn_perms_free(perms);
+    LynVal *num = lyn_double(1e300);
+    bool all = lyn_to_int(num) == INT64_MAX; lyn_free(num);
+    num = lyn_double(-1e300); all = all && lyn_to_int(num) == INT64_MIN; lyn_free(num);
+    num = lyn_double(NAN); all = all && lyn_to_int(num) == 0; lyn_free(num);
+    CHECK(all, "A number no int64_t holds");
+
+    /* A job's payload is JSON in a table: every character of a text comes back, also one of a zero byte; what isn't UTF-8 (a field cut in
+     * the middle of one) becomes U+FFFD, so that it stays JSON */
+    char bytes[131];
+    for (int i = 0; i < 128; i++) bytes[i] = (char)i;
+    memcpy(bytes + 128, "\xC3\xB1\xC3", 3);
+    LynVal *sent = lyn_obj();
+    lyn_obj_set(sent, "file", lyn_strn(bytes, 131));
+    char *stored = lyn_json_stringify(sent);
+    LynVal *row_in = lyn_arr();
+    lyn_arr_push(row_in, lyn_str(stored));
+    LynVal *kept = lyn_db_query_one(db, "SELECT ? AS payload", row_in), *parsed = lyn_json_parse(lyn_obj_get_str(kept, "payload", ""), NULL, 0);
+    const LynVal *file = lyn_obj_get(parsed, "file");
+    CHECK(file && file->type == LYN_STR && file->u.s.len == 133 && memcmp(file->u.s.ptr, bytes, 130) == 0 && memcmp(file->u.s.ptr + 130, "\xEF\xBF\xBD", 3) == 0, "Bytes in a payload");
+    lyn_free(sent); lyn_free(row_in); lyn_free(kept); lyn_free(parsed); free(stored);
+
+    lyn_db_close(db);
+    /* What a demo and the compiler that builds it can read: app/.env, app/demo/own, tools/bin/cobc, tools/lib/x, bin/cobc beside the app */
+    char why[200] = "", base[] = "build/sandbox-XXXXXX", root[PATH_MAX], paths[6][PATH_MAX + 32], demo_dir[PATH_MAX + 32], beside[PATH_MAX + 32], tools[PATH_MAX + 32];
+    if (lyn_sandbox_works(why, sizeof(why))) {
+        CHECK(mkdtemp(base) && realpath(base, root), "a folder");
+        static const char *const DIRS[] = {"app", "app/demo", "tools", "tools/bin", "tools/lib", "bin"}, *const FILES[] = {"app/demo/own", "app/.env", "tools/bin/cobc", "tools/lib/x", "bin/cobc", "note"};
+        const char *all[6];
+        for (int i = 0; i < 6; i++) { char p[PATH_MAX + 32]; snprintf(p, sizeof(p), "%s/%s", root, DIRS[i]); CHECK(mkdir(p, 0755) == 0, "a folder in it"); }
+        for (int i = 0; i < 6; i++) {
+            snprintf(paths[i], sizeof(paths[i]), "%s/%s", root, FILES[i]);
+            all[i] = paths[i];
+            FILE *f = fopen(paths[i], "w");
+            CHECK(f && fputs("x", f) >= 0 && fclose(f) == 0 && chmod(paths[i], 0755) == 0, "a file in it");
+        }
+        snprintf(demo_dir, sizeof(demo_dir), "%s/app/demo", root);
+        snprintf(beside, sizeof(beside), "%s/bin", root);
+        snprintf(tools, sizeof(tools), "/nowhere:%s/tools/bin", root);
+        char *path_was = lyn_strdup(getenv("PATH") ? getenv("PATH") : "");
+        CHECK(reads_when_confined(demo_dir, NULL, all, 6) == 1, "A demo reads its own folder");
+        CHECK(reads_when_confined(demo_dir, all[2], all, 6) == (1 | 4 | 8), "The compiler reads the demo and what belongs to it");
+        CHECK(reads_when_confined(demo_dir, all[4], all, 6) == (1 | 16), "One in ~/bin gets no access to all of ~, where the app is too");
+        setenv("PATH", tools, 1);
+        CHECK(reads_when_confined(demo_dir, "cobc", all, 6) == (1 | 4 | 8), "One that is found in PATH");
+        CHECK(reads_when_confined(demo_dir, "no-such-cobc", all, 6) == 1, "One that isn't there");
+        setenv("PATH", path_was, 1);
+        setenv("SDKROOT", root, 1);
+        CHECK(reads_when_confined(demo_dir, "no-such-cobc", all, 6) == 1, "SDKROOT around the app opens nothing");
+        setenv("SDKROOT", beside, 1);
+        CHECK(reads_when_confined(demo_dir, "no-such-cobc", all, 6) == (1 | 16), "SDKROOT elsewhere is read");
+        unsetenv("SDKROOT");
+        CHECK(reads_when_confined("build/no-such-folder", NULL, all, 6) == -1 && reads_when_confined("build/no-such-folder", "cobc", all, 6) == -1, "Without its folder nothing is confined, and it says so");
+        for (int i = 0; i < 6; i++) unlink(paths[i]);
+        for (int i = 5; i >= 0; i--) { char p[PATH_MAX + 32]; snprintf(p, sizeof(p), "%s/%s", root, DIRS[i]); rmdir(p); }
+        CHECK(rmdir(root) == 0, "nothing is left");
+        free(path_was);
+    } else CHECK(*why, "Where nothing can be confined, it says so");
+
+    /* What Studio shows of an error: without secrets, and 1,000 characters at most */
+    {
+#define M "\xE2\x80\xA2\xE2\x80\xA2\xE2\x80\xA2\xE2\x80\xA2\xE2\x80\xA2\xE2\x80\xA2\xE2\x80\xA2\xE2\x80\xA2"
+        LynEnv env;
+        memset(&env, 0, sizeof(env));
+        env.vars = lyn_obj();
+        lyn_obj_set_str(env.vars, "API_TOKEN", "a+b/c d");
+        lyn_obj_set_str(env.vars, "LONG_TOKEN", "a+b/c d and more");
+        lyn_obj_set_str(env.vars, "PIN_KEY", "123");
+        lyn_obj_set_str(env.vars, "KEYS_FOLDER", "/usr/lib");
+        lyn_obj_set_str(env.vars, "PATH_TOKEN", "/no/such/folder");
+        lyn_obj_set_str(env.vars, "APP_NAME", "Little Shop");
+        static const char *const T[][2] = {
+            {"", ""}, {"nothing here", "nothing here"},
+            {"redis://ada:S3cr/et@1@10.0.0.9:6379/0 is down", "redis://" M "@10.0.0.9:6379/0 is down"},
+            {"redis://:S3cr/et@1@h, pg://u:p@h2", "redis://" M "@h, pg://" M "@h2"},
+            {"see https://example.com/a and mail ann@example.com", "see https://example.com/a and mail ann@example.com"},
+            {"host=h password=x;user=y", "host=h password=" M ";user=y"},
+            {"DB_PASSWORD = \"a b\" PassWd='c d', pwd=e&f=1 (pwd=z)", "DB_PASSWORD = " M " PassWd=" M ", pwd=" M "&f=1 (pwd=" M ")"},
+            {"password: is not one, password= ", "password: is not one, password= "},
+            {"password='never closed", "password=" M},
+            {"a+b/c d", M}, {"[a+b/c d and more]", "[" M "]"}, {"q=a%2Bb%2Fc%20d.", "q=" M "."},
+            {"123 of Little Shop", "123 of Little Shop"},
+            {"/usr/lib/x.pem, /no/such/folder", "/usr/lib/x.pem, " M},
+            /* without a scheme, as many clients are given it */
+            {"dial app:S3cr/et@1@cache.internal: refused", "dial " M "@cache.internal: refused"},
+            {"(app:S3cr/et@1@cache.internal:6379/0)", "(" M "@cache.internal:6379/0)"},
+            {"dsn=app:S3cr@db/shop,next", "dsn=" M "@db/shop,next"},
+            {"for ':S3cr@cache'\tand `u:p@h`", "for '" M "@cache'\tand `" M "@h`"},
+            {"jdbc:mysql://u:p@h", "jdbc:mysql://" M "@h"},
+            {"{\"dsn\":\"app:S3cr@db\",\"to\":\"x\"}", "{\"dsn\":\"" M "@db\",\"to\":\"x\"}"},
+            {"{\"to\":\"ann@x.example\"}", "{\"to\":\"ann@x.example\"}"},
+            {"{\"id\":7,\"to\":\"ann@x.example\",\"cc\":[\"bob@x.example\"]}", "{\"id\":7,\"to\":\"ann@x.example\",\"cc\":[\"bob@x.example\"]}"},
+            {"{\"id\":7,\"to\":\"app:pw@host\"}", "{\"id\":7,\"to\":\"" M "@host\"}"},
+            {"to: ann@x.example, npm:@scope/x, @1:2, 12:30 @ home, a:b", "to: ann@x.example, npm:@scope/x, @1:2, 12:30 @ home, a:b"},
+            {"\xC3( \xFF caf\xC3\xA9", "\xEF\xBF\xBD( \xEF\xBF\xBD caf\xC3\xA9"},
+        };
+        for (size_t i = 0; i < sizeof(T) / sizeof(*T); i++) CHECK(masks(&env, T[i][0], T[i][1]), "What is masked");
+        /* Every shell sets these, or its programs do: a folder isn't a secret because its name ends in PWD or begins with AUTH */
+        lyn_obj_set_str(env.vars, "OLDPWD", "/srv/elsewhere"); lyn_obj_set_str(env.vars, "PWD", "/srv/shop"); lyn_obj_set_str(env.vars, "SSH_AUTH_SOCK", "/run/agent.sock");
+        CHECK(masks(&env, "/srv/shop/a.lyncb, /srv/elsewhere, /run/agent.sock", "/srv/shop/a.lyncb, /srv/elsewhere, /run/agent.sock"), "The folders of the shell");
+        CHECK(masks(NULL, "a+b/c d", "a+b/c d") && masks(&env, NULL, ""), "Without an app, and without a text");
+        /* Long words take no time */
+        static const char *const ODD[][2] = {{"a:", ""}, {"a-", "@"}, {"\":\"", "@"}, {"@", ""}, {"://", "@"}};
+        clock_t t0 = clock();
+        for (size_t i = 0; i < sizeof(ODD) / sizeof(*ODD); i++) {
+            LynBuf w;
+            lynbuf_init(&w);
+            while (w.len < 60000) lynbuf_puts(&w, ODD[i][0]);
+            lynbuf_puts(&w, ODD[i][1]);
+            free(lyn_mask_message(&env, w.data));
+            lynbuf_free(&w);
+        }
+        CHECK(clock() - t0 < 2 * CLOCKS_PER_SEC, "Long words are masked in no time");
+        LynBuf b;
+        lynbuf_init(&b);
+        for (int i = 0; i < 1000; i++) lynbuf_puts(&b, "\xC3\xA9");
+        CHECK(masks(&env, b.data, b.data), "1,000 characters stay");
+        lynbuf_puts(&b, " redis://u:hidden@h");
+        char *cut = lyn_mask_message(&env, b.data), *whole = lyn_mask_secrets(&env, b.data);
+        CHECK(strlen(cut) == 2003 && strcmp(cut + 2000, "\xE2\x80\xA6") == 0, "One more is cut");
+        CHECK(strlen(whole) > 2020 && !strstr(whole, "hidden"), "A job's error is masked and whole");
+        free(cut); free(whole);
+        lynbuf_free(&b);
+        lyn_free(env.vars);
+    }
+
+    /* The next time of a task */
+    {
+        static const char *const ZONES[] = {"UTC", "Europe/Amsterdam", "America/Sao_Paulo", "Australia/Lord_Howe", "Asia/Tokyo"};
+        static const char *const WHEN[] = {"* * * * *", "30 2 * * *", "0 0 * * *", "15 0 * * 1", "59 23 31 * *", "*/7 3-4 * * 0", "0 12 1 * 5", "0 1 5 11 *"};
+        char *was = getenv("TZ") ? lyn_strdup(getenv("TZ")) : NULL;
+        for (int z = 0; z < 5; z++) {
+            setenv("TZ", ZONES[z], 1);
+            tzset();
+            /* around the days on which these zones changed their clocks: March and October 2026, November 2017 (at midnight, in Sao Paulo) */
+            static const int64_t FROM[] = {1774656000, 1792800000, 1508025600 - 86400, 1711800000, 1798761540};
+            for (int f = 0; f < 5; f++) for (int w = 0; w < 8; w++) {
+                int64_t from = FROM[f] + w * 5411, want = next_by_minute(WHEN[w], from, 62);
+                int64_t got = lyn_cron_next(WHEN[w], from);
+                CHECK(want ? got == want : got > from + 61 * 86400, "The next time is the first minute that matches");
+            }
+        }
+        setenv("TZ", "UTC", 1);
+        tzset();
+        CHECK(lyn_cron_next("0 0 29 2 *", 1767225600) == 1835395200, "29 February 2028");
+        clock_t c = clock();
+        CHECK(lyn_cron_next("0 0 31 2 *", 1767225600) == 0 && lyn_cron_next("0 0 30 2 *", 1767225600) == 0, "A day that never comes");
+        CHECK((double)(clock() - c) / CLOCKS_PER_SEC < 1, "is known at once");
+        CHECK(lyn_cron_next("not a cron", 1767225600) == 0 && lyn_cron_next("", 1767225600) == 0 && lyn_cron_next("60 * * * *", 1767225600) == 0, "What can't be read has no next time");
+        if (was) setenv("TZ", was, 1); else unsetenv("TZ");
+        tzset();
+        free(was);
+    }
+
+    /* Run now takes the lock against overlapping, and not the scheduler's turn in this minute */
+    {
+        LynSchedule sch;
+        lyn_schedule_init(&sch);
+        lyn_schedule_add(&sch, "a", "* * * * *");
+        lyn_schedule_add(&sch, "a", "* * * * *");
+        size_t at = 9;
+        CHECK(lyn_schedule_take(&sch, 0) && !lyn_schedule_take(&sch, 0) && !lyn_schedule_take(&sch, 2), "One at a time");
+        char *n = lyn_schedule_due(&sch, 1767225600, &at);
+        CHECK(n && at == 1, "The scheduler leaves the one that runs, and takes the other one of the same name");
+        free(n);
+        CHECK(!lyn_schedule_due(&sch, 1767225601, &at), "Nothing else is due");
+        lyn_schedule_release(&sch, 0);
+        lyn_schedule_release(&sch, 2);
+        n = lyn_schedule_due(&sch, 1767225602, &at);
+        CHECK(n && at == 0, "After Run now the task still has its turn in this minute");
+        free(n);
+        lyn_schedule_release(&sch, 0);
+        lyn_schedule_release(&sch, 1);
+        CHECK(!lyn_schedule_due(&sch, 1767225603, &at) && lyn_schedule_take(&sch, 0), "Then not again, and Run now isn't refused for that");
+        lyn_schedule_free(&sch);
+    }
+
+    /* The address of a visitor, behind a proxy or not; one that isn't known is nobody's, and no proxy's */
+    {
+        static const char *const T[][4] = {
+            {"203.0.113.5", "10.0.0.1", "", "203.0.113.5"}, {"127.0.0.1", "203.0.113.5, 10.0.0.2", "127.0.0.1, 10.0.0.2", "203.0.113.5"},
+            {"127.0.0.1", NULL, "127.0.0.1", "127.0.0.1"}, {"", "127.0.0.1", "127.0.0.1", ""}, {NULL, NULL, "", ""}, {"", "203.0.113.5", "*", ""}};
+        for (size_t i = 0; i < sizeof(T) / sizeof(*T); i++) {
+            char *ip = lyn_resolve_client_ip(T[i][0], T[i][1], T[i][2]);
+            CHECK(strcmp(ip, T[i][3]) == 0, ip);
+            free(ip);
+        }
+    }
+
+    /* A page that follows a table hears of what is written in it */
+    {
+        LynVal *seen = lyn_arr();
+        LynDb *d = lyn_db_open(":memory:");
+        lyn_free(lyn_db_query(d, "CREATE TABLE prices (id INTEGER PRIMARY KEY, n INTEGER)", NULL));
+        lyn_db_set_hook(d, note_table, seen);
+        lyn_free(lyn_db_query(d, "INSERT INTO prices VALUES (1, 2) ON CONFLICT(id) DO UPDATE SET n = excluded.n", NULL));
+        lyn_free(lyn_db_query(d, "UPDATE prices SET n = 3", NULL));
+        char *all = lyn_json_stringify(seen);
+        CHECK(strcmp(all, "[\"prices\",\"prices\"]") == 0, all);
+        free(all);
+        lyn_db_close(d);
+        lyn_free(seen);
+    }
+
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
     cob_init(0, NULL);
@@ -405,6 +678,7 @@ int main(void) {
     test_mail();
     test_cache();
     test_rules();
+    test_shared();
     printf("Batteries: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }
