@@ -3,6 +3,7 @@
 // activity.js once more in jsdom (`npm ci --ignore-scripts` in tests/pages), which reads and writes HTML as browsers do.
 //   node tests/test_pages.mjs
 import fs from 'node:fs';
+import http from 'node:http';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { ROOT, app, ask, check, done, hub, program, rpc, run, same, serve, sleep } from './lib.mjs';
@@ -303,5 +304,57 @@ if (fs.existsSync(path.join(ROOT, 'tests/pages/node_modules/jsdom'))) {
     same([['both', 'pair', 'gap', 'none'].map(id => p.$(id).innerHTML.replace(/<!--.*?-->/g, '')), p.$('rows').querySelectorAll('u').length, stay(), p.errors], [['<b>Ana 0</b>', '<b>00</b>', '<b>[]0</b>', '<b><i>i</i></b>'], 0, true, []],
       'with nothing left of the old one, and the rest of it stays');
   } finally { await s.stop(); }
+}
+// ---------------------------------------------------------------------------------------------------------------------
+// The server starts again while a page is open (a new version, or an error ended its process): the page goes on asking for what
+// came after the last number it saw, so the events after the start have higher ones.
+// ---------------------------------------------------------------------------------------------------------------------
+{
+  const dir = app('pages-live', {
+    'ui/pages/Index.lyncb': program('Index', '       01 WS-SCORE           PIC 9(6)    VALUE 0 IS LIVE "score".', '           RETURN ( <main><p>{WS-SCORE}</p></main> ).'),
+    'ui/Api.lyncb': [
+      program('RULES', none, `           CALL "LYN-LIVE-ALLOW" USING "score" "public"${back}`, '*> @Init\n'),
+      program('API-SCORE', '       01 WS-POINTS          PIC X(6)    VALUE SPACES.', `           CALL "LYN-BODY-GET" USING "points" WS-POINTS\n           CALL "LYN-LIVE-EMIT" USING "score" WS-POINTS\n           CALL "LYN-RES-JSON" USING "{}"${back}`, '*> @Endpoint(POST, "/api/score")\n'),
+    ].join('\n') });
+  const env = { env: { LYN_JOBS: 'off' } }, url = '/_lyn/live?channels=score';
+  const say = points => ask(s, '/api/score', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ points }) });
+  const since = async n => JSON.parse((await ask(s, `${url}&since=${n}`)).text);
+  /** What the first event of a stream says */
+  const next = (more, headers = {}) => new Promise(r => {
+    let text = '';
+    const q = http.get(`${s.base}${url}&stream=1${more}`, { agent: false, headers }, res => res.setEncoding('utf8').on('data', d => { text += d; const event = /"payload":"([^"]*)"/.exec(text); if (event) { r(event[1]); q.destroy(); } }).on('error', () => {}));
+    q.on('error', () => r(null));
+    q.setTimeout(8000, () => q.destroy(new Error('nothing came')));
+  });
+  let dom;
+  s = await serve(dir, PORT, env);
+  try {
+    if (fs.existsSync(path.join(ROOT, 'tests/pages/node_modules/jsdom'))) {
+      const { JSDOM } = createRequire(path.join(ROOT, 'tests/pages/package.json'))('jsdom');
+      dom = await JSDOM.fromURL(`${s.base}/`, { runScripts: 'dangerously', resources: 'usable', pretendToBeVisual: true /* a hidden page doesn't ask */, beforeParse: w => { w.fetch = (to, o) => fetch(new URL(to, s.base), o); w.scrollTo = () => {}; } });
+    }
+    /** What the open page shows, when that is wanted or after eight seconds: it asks by itself, and more often here */
+    const shown = async want => {
+      const text = () => dom.window.document.querySelector('p').textContent;
+      dom.window.lyn?.live?.setIntervalMs(200);
+      for (let i = 0; i < 80 && text() !== want; i++) await sleep(100);
+      return text();
+    };
+    for (const n of ['1', '2', '3', '4', '5']) await say(n);
+    if (dom) same(await shown('5'), '5', 'an open page shows what was sent');
+    const seen = await since(0);
+    same([seen.events.map(e => e.payload), seen.events.at(-1).cursor], [['1', '2', '3', '4', '5'], seen.cursor], 'five events, and the number of the last one');
+    await s.stop();
+    s = await serve(dir, PORT, env);
+    same((await since(seen.cursor)).events, [], 'after the start there is nothing yet');
+    const id = n => ({ 'Last-Event-ID': String(n) }), streams = [next(`&since=${seen.cursor}`), next('', id(seen.cursor))];
+    await say('6');
+    const now = await since(seen.cursor);
+    same([now.events.map(e => e.payload), now.cursor > seen.cursor], [['6'], true], 'the first event after it is newer than those before');
+    same(await Promise.all(streams), ['6', '6'], 'also in a stream that goes on where it was');
+    if (dom) same(await shown('6'), '6', 'and the page that is still open shows it');
+    await say('7');
+    same(await Promise.all([next(`&since=${now.cursor}`), next('', id(now.cursor)), next('&since=0', id(now.cursor))]), ['7', '7', '7'], 'a stream begins behind the event it names, and one that connects again behind the last it got');
+  } finally { dom?.window.close(); await s.stop(); }
 }
 done('The shared pages in use');

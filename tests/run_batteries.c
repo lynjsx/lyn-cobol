@@ -741,6 +741,38 @@ static void test_shared(void) {
 
 }
 
+/* An open page keeps the last number it saw while the server starts again: the numbers of the new hub are higher */
+static void test_live(void) {
+    printf("[6] Live events\n");
+    LynLive hub;
+    int64_t seen = 0, latest = 0;
+    lyn_live_init(&hub);
+    for (int i = 0; i < 5; i++) {
+        int64_t n = lyn_live_emit(&hub, "orders", NULL);
+        CHECK(n > seen, "each event has a higher number, also within a millisecond");
+        seen = n;
+    }
+    lyn_free(lyn_live_since(&hub, "orders", 0, &latest));
+    CHECK(latest == seen && hub.cursor == seen, "a page starts with the number of the last event");
+    lyn_live_free(&hub);
+
+    nanosleep(&(struct timespec){ .tv_nsec = 20000000 }, NULL);
+    lyn_live_init(&hub);
+    LynVal *before = lyn_live_since(&hub, "orders", seen, &latest);
+    CHECK(lyn_arr_len(before) == 0, "a new hub has nothing to tell yet");
+    lyn_free(before);
+    LynVal *payload = lyn_str("ready");
+    lyn_live_emit(&hub, "orders", payload);
+    LynVal *after = lyn_live_since(&hub, "orders", seen, &latest);
+    CHECK(lyn_arr_len(after) == 1 && strcmp(lyn_obj_get_str(lyn_arr_get(after, 0), "payload", ""), "ready") == 0, "its first event reaches a page that was open before");
+    CHECK(latest > seen, "and moves that page's number on");
+    lyn_free(after); lyn_free(payload);
+
+    hub.cursor = INT64_C(9000000000000000);
+    CHECK(lyn_live_emit(&hub, "orders", NULL) == INT64_C(9000000000000001), "a clock that was set back gives no number twice");
+    lyn_live_free(&hub);
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
     cob_init(0, NULL);
@@ -750,6 +782,7 @@ int main(void) {
     test_cache();
     test_rules();
     test_shared();
+    test_live();
     printf("Batteries: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

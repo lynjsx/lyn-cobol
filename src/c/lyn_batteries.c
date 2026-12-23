@@ -21,6 +21,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 
 /* ---------------- CSV ---------------- */
@@ -1193,10 +1194,15 @@ bool lyn_live_authorize(LynLive *l, const char *channel, const char *user_id, co
     return allowed;
 }
 
+/* An open page asks for what came after the last number it saw, also when the server started again since then: numbers from 1
+ * would be older than that, and the page would stand still. So a number is never below the clock's milliseconds. */
 int64_t lyn_live_emit(LynLive *l, const char *channel, const LynVal *payload) {
     if (!l || !channel) return 0;
+    struct timespec t;
+    clock_gettime(CLOCK_REALTIME, &t);
+    int64_t now = (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
     pthread_mutex_lock(&l->mu);
-    l->cursor++;
+    l->cursor = l->cursor < now ? now : l->cursor + 1;
     LynVal *ev = lyn_obj();
     lyn_obj_set_int(ev, "cursor", l->cursor);
     lyn_obj_set_str(ev, "channel", channel);
