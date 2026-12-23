@@ -1,5 +1,5 @@
 /* What a demo of the Online Explorer may do: read its own folder while it is compiled, and draw its page after that. It is
- * somebody's C++ from GitHub, so what it may use is a list, and everything else fails (EPERM): no network (Studio's own
+ * somebody's COBOL from GitHub, which cobc makes C of, so what it may use is a list, and everything else fails (EPERM): no network (Studio's own
  * API is one connection away), no other programs, no file written, none of the app's or of your account read. It is a
  * layer, not a container: Studio still asks before it runs one. */
 #define _DARWIN_C_SOURCE
@@ -50,7 +50,7 @@ static void may_read_compiler(Folders *f, const char *cxx, const char *dir) {
 #include <mach-o/dyld.h>
 #include <sandbox.h>
 
-/* A demo is linked with this program (its names are looked up in it), and Xcode's c++ notes where its tools are */
+/* A demo is linked with this program (its names are looked up in it), and Xcode's cc notes where its tools are */
 static void may_read_too(Folders *f, const char *dir) {
     char p[PATH_MAX];
     uint32_t room = sizeof(p);
