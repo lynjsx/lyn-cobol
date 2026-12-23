@@ -593,6 +593,20 @@ static void test_compiler_and_lsp(void) {
           "TICKETS transpiled .cob passes real GnuCOBOL cobc -fsyntax-only -free");
     lyn_compile_free(rt);
 
+    /* what a CALL gives back is no input of it: the server's value stays the server's, though other code changes it in the browser */
+    LynCompileResult *rp = lyn_compile_source(
+        "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. PICKED.\n       DATA DIVISION.\n       WORKING-STORAGE SECTION.\n"
+        "       01 WS-ROW         PIC X(40) VALUE \"{\"\"n\"\":\"\"none\"\"}\" IS JSON.\n"
+        "       01 WS-PICK        PIC 9(4) VALUE 0 IS STATE.\n"
+        "       01 WS-OUT         PIC X(20) VALUE SPACES.\n"
+        "       PROCEDURE DIVISION.\n       RENDER-COMPONENT.\n"
+        "           CALL \"LYN-JSON-FIELD\" USING WS-ROW \"n\" WS-OUT\n"
+        "           IF WS-PICK > 0\n               MOVE WS-PICK TO WS-OUT\n           END-IF\n"
+        "           RETURN (<button onClick={ADD 1 TO WS-PICK}>{WS-OUT}</button>).\n"
+        "       END PROGRAM PICKED.\n", "Picked.lyncb");
+    CHECK(rp->ok && strstr(rp->js_src, "WS_OUT:$p[\"@WS_OUT\"]") && !strstr(rp->js_src, "WS_ROW"), "The browser starts from the value that the server read out of WS-ROW");
+    lyn_compile_free(rp);
+
     /* Static COBOL component = 0 bytes JS! */
     LynCompileResult *rs = lyn_compile_source(
         "       IDENTIFICATION DIVISION.\n"
@@ -606,7 +620,7 @@ static void test_compiler_and_lsp(void) {
     lyn_compile_free(rs);
 
     /* H-14 Minimal state projection (sendOnly) */
-    LynCompileResult *rp = lyn_compile_source(
+    LynCompileResult *rk = lyn_compile_source(
         "       IDENTIFICATION DIVISION.\n"
         "       PROGRAM-ID. PROJ.\n"
         "       DATA DIVISION.\n"
@@ -618,8 +632,8 @@ static void test_compiler_and_lsp(void) {
         "       PROCEDURE DIVISION.\n"
         "           RETURN (<button onClick={ADD 1 TO WS-COUNT}>{WS-COUNT} {WS-PUB-PROP}</button>).\n"
         "       END PROGRAM PROJ.\n", "Proj.lyncb");
-    CHECK(rp->ok, "Reactive COBOL component compiles");
-    LynVal *comp = lyn_arr_get(lyn_obj_get(rp->ast, "components"), 0);
+    CHECK(rk->ok, "Reactive COBOL component compiles");
+    LynVal *comp = lyn_arr_get(lyn_obj_get(rk->ast, "components"), 0);
     LynVal *ss = lyn_obj_get(comp, "send_state");
     LynVal *sp = lyn_obj_get(comp, "send_props");
     CHECK(lyn_arr_len(ss) == 1 && strcmp(lyn_as_str(lyn_arr_get(ss, 0), ""), "WS-COUNT") == 0, "H-14 projects ONLY used state WS-COUNT");
