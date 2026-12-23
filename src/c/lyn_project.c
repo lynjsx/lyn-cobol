@@ -538,6 +538,7 @@ static void register_components(LynApp *app, const LynVal *ast, const char *file
         LynVal *c = lyn_arr_get(comps, j), *mine = lyn_clone(c), *anns = lyn_obj_get(c, "annotations"), *calls = lyn_obj_get(c, "calls");
         const char *name = lyn_obj_get_str(c, "name", "");
         lyn_obj_set_int(mine, "file_index", (int64_t)index);
+        lyn_obj_set_str(mine, "file", file);
         lyn_obj_set(app->components, name, mine);
         /* What browser code calls answers at /_lyn/rpc, and nothing else does */
         for (size_t i = 0; calls && i < calls->u.o.len; i++) lyn_obj_set(app->rpc, calls->u.o.entries[i].key, lyn_clone(calls->u.o.entries[i].val));

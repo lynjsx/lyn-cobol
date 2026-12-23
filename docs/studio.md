@@ -73,6 +73,9 @@ DROP TABLE suppliers;
   (`role`, `roles`, `admin`, `is_admin`, `is_staff`, `is_superuser`, `permissions`) are left out: the page doesn't ask
   the database for them, and doesn't save them. A comment at its top names those that can't be NULL: such a row needs
   your own code. A column that you name in the fields is taken as named.
+  The list shows the first 200 characters of a text; a field of the form takes 250. A field left empty is NULL, or an
+  empty text in a column that can't be NULL. A row that the database refused, or that a trigger left out, isn't
+  reported as added or deleted.
 - **Export** turns a source file (`.lyncb` or `.lcob`) of the project into a `lyn-ui/v1` bundle, JSON that **Install** takes in another
   app.
 

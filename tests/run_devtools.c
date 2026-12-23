@@ -4916,7 +4916,7 @@ static void test_crud_layout(void) {
     row = lyn_db_query_one(a->db, "SELECT group_concat(id) AS ids FROM (SELECT id FROM counters ORDER BY id)", NULL);
     CHECK(strcmp(lyn_obj_get_str(row, "ids", ""), "1,2") == 0, "ids 1 and 2: %s", lyn_obj_get_str(row, "ids", ""));
     lyn_free(row);
-    r = call_fn(a, "COUNTERS-DELETE", "[1]");
+    r = call_fn(a, "COUNTERS-DELETE", "[\"1\"]");
     CHECK(r.status == 200, "Counters: delete 1");
     done(&r);
     r = call_fn(a, "PLAIN-INTS-CREATE", "[\"7\"]");
@@ -4953,6 +4953,10 @@ static void test_crud_names(void) {
     if (!a) return;
     lyn_db_exec_script(a->db,
         "CREATE TABLE sums (id INTEGER PRIMARY KEY, total REAL, page INTEGER, last TEXT, [order] TEXT, [group] TEXT, rows TEXT, error TEXT, args TEXT, \"offset\" TEXT, total_field TEXT, tail_ TEXT, value TEXT, id_ TEXT);"
+        "CREATE TABLE goods (id INTEGER PRIMARY KEY, name TEXT NOT NULL, code TEXT, qty INTEGER, big BIGINT, price DECIMAL(10,2), sql TEXT, note TEXT NOT NULL DEFAULT '-');"
+        "INSERT INTO goods (id, name, big) VALUES (9007199254740992, 'even', 1), (9007199254740993, 'odd', 9007199254740993), (5, 'kept', NULL);"
+        "CREATE TRIGGER left_out BEFORE INSERT ON goods WHEN NEW.name = 'skip' BEGIN SELECT RAISE(IGNORE); END;"
+        "CREATE TRIGGER stays BEFORE DELETE ON goods WHEN OLD.name = 'kept' BEGIN SELECT RAISE(IGNORE); END;"
         "CREATE TABLE members (id INTEGER PRIMARY KEY, name TEXT, api_token TEXT, password_hash TEXT, pin_hash TEXT);"
         "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, password_hash TEXT NOT NULL, session_token TEXT NOT NULL DEFAULT 'none', remember_token TEXT, Role TEXT NOT NULL DEFAULT 'r0le-of-all', is_admin INTEGER, admin_note TEXT);"
         "INSERT INTO users (name, password_hash, session_token, remember_token) VALUES ('Eve', '$2y$10$Kept0nTheServer', 's3ssion', 'r3memb3r');"
@@ -4962,8 +4966,18 @@ static void test_crud_names(void) {
         "CREATE TABLE devices (id INTEGER PRIMARY KEY, name TEXT, api_token TEXT NOT NULL);"
         "INSERT INTO members VALUES (5000000001, 'Ann', 'tok-S3cr/et@1', 'h', 'p'), (705032705, 'Bo', 't2', 'h', 'p');"
         "CREATE TABLE lyn_mine (id INTEGER PRIMARY KEY, a TEXT); CREATE TABLE [select] (id INTEGER PRIMARY KEY, a TEXT); CREATE TABLE _under (id INTEGER PRIMARY KEY, a TEXT);");
+    LynBuf wide; /* the most columns that a page takes, with long names and long texts, and more rows than it shows */
+    lynbuf_init(&wide);
+    lynbuf_puts(&wide, "CREATE TABLE wides (id INTEGER PRIMARY KEY");
+    for (int i = 0; i < 32; i++) lynbuf_appendf(&wide, ", a_rather_long_name_of_a_column_number_%d %s", i, i % 2 ? "TEXT" : "INTEGER");
+    lynbuf_puts(&wide, "); INSERT INTO wides (id, a_rather_long_name_of_a_column_number_0, a_rather_long_name_of_a_column_number_1, a_rather_long_name_of_a_column_number_31) "
+                       "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1200) SELECT i, 9007199254740993, printf('%.5000c', 'x'), 'last ' || i FROM n;");
+    lyn_db_exec_script(a->db, wide.data);
+    lynbuf_free(&wide);
     static const struct { const char *body; int status; const char *said; } T[] = {
         {"{\"model\":\"sums\"}", 200, "Sums"},
+        {"{\"model\":\"goods\"}", 200, "Goods"},
+        {"{\"model\":\"wides\"}", 200, "Wides"},
         {"{\"model\":\"MEMBERS\"}", 200, "\"table\":\"members\""},
         {"{\"model\":\"User\"}", 200, "\"table\":\"users\""},
         {"{\"model\":\"people\",\"virtual\":true}", 200, "Scrolling list"},
@@ -4988,16 +5002,16 @@ static void test_crud_names(void) {
         done(&r);
     }
     char *page = slurp(TMP "/crudapp/ui/pages/Members.lyncb");
-    CHECK(page && strstr(page, "SELECT id, name FROM members") && !strstr(page, "token") && !strstr(page, "pin_hash"), "the page neither shows nor reads the secret columns: %.900s", page ? page : "");
+    CHECK(page && strstr(page, "AS name FROM members ORDER BY members.id") && !strstr(page, "token") && !strstr(page, "pin_hash"), "the page neither shows nor reads the secret columns: %.900s", page ? page : "");
     free(page);
     page = slurp(TMP "/crudapp/ui/pages/Users.lyncb");
-    CHECK(page && strstr(page, "SELECT id, name, admin_note FROM users") && strstr(page, "INSERT INTO users (name, admin_note) VALUES") && !strstr(page, "is_admin") && !strstr(page, "remember_token"), "a table of accounts: neither the list nor the form has a secret: %.1500s", page ? page : "");
+    CHECK(page && strstr(page, "ELSE name END AS name") && strstr(page, "admin_note") && strstr(page, "INSERT INTO users (name, admin_note) VALUES") && !strstr(page, "is_admin") && !strstr(page, "remember_token"), "a table of accounts: neither the list nor the form has a secret: %.1500s", page ? page : "");
     CHECK(page && strstr(page, "*> Not on this page: password_hash, a secret. Every row must have it (NOT NULL): adding one fails until") && strstr(page, "*> Not on this page: session_token, a secret (NOT NULL): a new row gets the default") &&
           strstr(page, "*> Not on this page: Role, which says who may do what (NOT NULL): a new row gets the default"),
           "and a comment names those that can't be empty: %.900s", page ? page : "");
     free(page);
     page = slurp(TMP "/crudapp/ui/pages/Devices.lyncb");
-    CHECK(page && strstr(page, "SELECT id, name, api_token FROM devices") && strstr(page, "INSERT INTO devices (name, api_token)") && !strstr(page, "Not on this page"), "a column that the developer names is taken: %.900s", page ? page : "");
+    CHECK(page && strstr(page, "AS api_token") && strstr(page, "FROM devices") && strstr(page, "INSERT INTO devices (name, api_token)") && !strstr(page, "Not on this page"), "a column that the developer names is taken: %.900s", page ? page : "");
     free(page);
     lyn_app_free(a);
     errs = NULL;
@@ -5026,7 +5040,7 @@ static void test_crud_names(void) {
     static const struct { const char *fn, *args; int status; const char *has; } ASKED[] = {
         {NULL, "/users", 200, "Eve"}, {NULL, "/people", 200, "Flo"}, {"PEOPLE-CREATE", "[\"Gus\"]", 200, "Added"}, {NULL, "/people", 200, "Gus"},
         {"USERS-CREATE", "[\"Hal\",\"n\"]", 400, "The row wasn't added"}, {"PEOPLE-CREATE", "[\"\"]", 400, "name is required"}, {"PEOPLE-CREATE", "[\"Ida\",\"admin\",\"*\"]", 0, ""},
-        {"PEOPLE-DELETE", "[1]", 200, "Deleted"}, {"USERS-DELETE", "[1]", 400, "The row wasn't deleted"},
+        {"PEOPLE-DELETE", "[\"1\"]", 200, "Deleted"}, {"USERS-DELETE", "[\"1\"]", 400, "The row wasn't deleted"},
     };
     for (size_t i = 0; i < sizeof(ASKED) / sizeof(ASKED[0]); i++) {
         r = ASKED[i].fn ? call_fn(a, ASKED[i].fn, ASKED[i].args) : go(a, "GET", ASKED[i].args, NULL, NULL, NULL);
@@ -5037,8 +5051,53 @@ static void test_crud_names(void) {
     row = lyn_db_query_one(a->db, "SELECT COUNT(*) AS n FROM people WHERE role <> 'r0le-of-all' OR permissions IS NOT NULL", NULL);
     CHECK(lyn_obj_get_int(row, "n", -1) == 0, "nobody gets a role by asking for one");
     lyn_free(row);
+    /* what the database did, not what was asked of it; and what was typed, unchanged */
+    static const struct { const char *fn, *args; int status; const char *has; } GOODS[] = {
+        {"GOODS-CREATE", "[\"skip\",\"\",\"\",\"\",\"\",\"\",\"\"]", 400, "The row wasn't added: a trigger"}, {"GOODS-CREATE", "[\"tea\",\"007\",\"\",\"9007199254740995\",\"1.50\",\"\",\"\"]", 200, "Added"},
+        {"GOODS-DELETE", "[\"404\"]", 400, "No row was deleted"}, {"GOODS-DELETE", "[\"5\"]", 400, "No row was deleted"}, {"GOODS-DELETE", "[\"9007199254740993\"]", 200, "Deleted"},
+    };
+    for (size_t i = 0; i < sizeof(GOODS) / sizeof(GOODS[0]); i++) {
+        r = call_fn(a, GOODS[i].fn, GOODS[i].args);
+        CHECK(r.status == GOODS[i].status && strstr(r.body, GOODS[i].has), "%s %s: %d, %s: %d %s", GOODS[i].fn, GOODS[i].args, GOODS[i].status, GOODS[i].has, r.status, r.body);
+        done(&r);
+    }
+    row = lyn_db_query_one(a->db, "SELECT (SELECT group_concat(name) FROM (SELECT name FROM goods ORDER BY id)) AS names, code, typeof(qty) AS qty, big, typeof(sql) AS sql, note FROM goods WHERE name = 'tea'", NULL);
+    CHECK(strcmp(lyn_obj_get_str(row, "names", ""), "kept,even,tea") == 0, "9007199254740993 is deleted, not the row beside it: %s", lyn_obj_get_str(row, "names", ""));
+    CHECK(strcmp(lyn_obj_get_str(row, "code", ""), "007") == 0 && lyn_obj_get_int(row, "big", 0) == 9007199254740995LL, "values are stored as they were typed");
+    CHECK(strcmp(lyn_obj_get_str(row, "qty", ""), "null") == 0 && strcmp(lyn_obj_get_str(row, "sql", ""), "null") == 0 && strcmp(lyn_obj_get_str(row, "note", "x"), "") == 0, "an empty field is NULL, or an empty text where the column can't be NULL");
+    lyn_free(row);
+    r = go(a, "GET", "/goods", NULL, NULL, NULL);
+    CHECK(r.status == 200 && strstr(r.body, "\"id\":\"9007199254740992\"") && strstr(r.body, "\"big\":\"9007199254740995\""), "the browser gets large numbers as text: %s", strstr(r.body, "WS_ROWS") ? strstr(r.body, "WS_ROWS") : r.body);
+    done(&r);
+    r = go(a, "GET", "/wides", NULL, NULL, NULL);
+    CHECK(r.status == 200 && strstr(r.body, "last 1200") && strstr(r.body, "last 1176") && !strstr(r.body, "last 1175") && strstr(r.body, "xxx...") && !strstr(r.body, "be shown. The server"), "32 columns with long names and long texts: 25 rows, texts cut: %d %.300s", r.status, r.body);
+    done(&r);
+    r = go(a, "POST", "/_lyn/studio/api/ui/crud", "{\"model\":\"wides\",\"virtual\":true,\"force\":true}", NULL, STUDIO);
+    CHECK(r.status == 200, "the same table as a scrolling list: %s", r.body);
+    done(&r);
+    r = go(a, "POST", "/_lyn/studio/api/ui/crud", "{\"model\":\"goods\",\"fields\":\"qty, name:string\",\"virtual\":true,\"force\":true}", NULL, STUDIO);
+    CHECK(r.status == 200, "and one with fewer columns: %s", r.body);
+    done(&r);
+    page = slurp(TMP "/crudapp/ui/pages/Goods.lyncb");
+    CHECK(page && strstr(page, "CAST(qty AS TEXT) AS qty") && !strstr(page, "AS big"), "a named column has the type that the table says: %.1500s", page ? page : "");
+    free(page);
+    lyn_db_exec_script(a->db, "INSERT INTO goods (name, qty) WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1200) SELECT 'a name of some length, number ' || i, i FROM n;");
+    lyn_app_free(a);
+    errs = NULL;
+    a = lyn_app_load(TMP "/crudapp", &errs);
+    CHECK(a != NULL, "the app builds with the scrolling lists: %.900s", errs ? lyn_json_stringify(errs) : "");
+    lyn_free(errs);
+    if (!a) return;
+    r = go(a, "GET", "/goods", NULL, NULL, NULL);
+    size_t shown = 0;
+    for (const char *p = r.body; (p = strstr(p, "<tr><td>")) != NULL; p++) shown++;
+    CHECK(r.status == 200 && shown == 1000, "a scrolling list has 1000 rows: %zu", shown);
+    done(&r);
+    r = go(a, "GET", "/wides", NULL, NULL, NULL);
+    CHECK(r.status == 200 && strstr(r.body, "be shown. The server"), "one whose rows don't fit says so, and isn't an empty table: %s", strstr(r.body, "crud-new") ? strstr(r.body, "crud-new") : r.body);
+    done(&r);
     /* an id of more than 32 bits is that row, not the one its lower half names */
-    r = call_fn(a, "MEMBERS-DELETE", "[5000000001]");
+    r = call_fn(a, "MEMBERS-DELETE", "[\"5000000001\"]");
     row = lyn_db_query_one(a->db, "SELECT group_concat(name) AS names FROM members", NULL);
     CHECK(r.status == 200 && strcmp(lyn_obj_get_str(row, "names", ""), "Bo") == 0, "deleting 5000000001 leaves 705032705: %s", lyn_obj_get_str(row, "names", ""));
     lyn_free(row);
