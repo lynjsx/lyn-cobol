@@ -5518,6 +5518,38 @@ static void test_held_runs(void) {
     lyn_app_free(a);
 }
 
+/* Very many customers stand in front of the administrators: they are found all the same, by their role, number or address */
+static void test_many_accounts(void) {
+    printf("[35] An administrator behind very many customers\n");
+    rm_rf(TMP "/many");
+    put(TMP "/many/lyn.json", "{\"name\": \"Many\", \"database\": \"many.sqlite\"}");
+    put(TMP "/many/.env", "APP_KEY=0123456789abcdef0123456789abcdef0123456789abcdef\n");
+    put(TMP "/many/ui/pages/Index.lyncb", HELLO_SRC);
+    LynVal *errs = NULL;
+    LynApp *a = lyn_app_load(TMP "/many", &errs);
+    CHECK(a != NULL, "the app loads");
+    lyn_free(errs);
+    if (!a) return;
+    lyn_db_exec_script(a->db, "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, email TEXT, role TEXT);"
+        "INSERT INTO users WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100100) SELECT i, 'Customer', 'c' || i || '@example.com', 'customer' FROM n;"
+        "INSERT INTO users VALUES (200001, 'Zoe', 'zoe@example.com', ' Admin '), (200002, 'Yan', 'yan@example.com', 'administrative');");
+    R r = go(a, "GET", "/_lyn/admin/login", NULL, NULL, HDR("Host", "localhost:8080"));
+    CHECK(strstr(r.body, "\"Zoe\"") && !strstr(r.body, "Customer") && !strstr(r.body, "\"Yan\""), "the quick sign-in offers the administrator, and nobody else: %s", strstr(r.body, "devAccounts") ? strstr(r.body, "devAccounts") : r.body);
+    done(&r);
+    static const char *const WHO[] = {"{\"email\":\"ZOE@example.com\"}", "{\"id\":\"200001\"}", "{\"id\":200001}"};
+    for (int i = 0; i < 3; i++) {
+        r = go(a, "POST", "/_lyn/studio/api/impersonation/start", WHO[i], NULL, STUDIO);
+        CHECK(r.status == 200 && strstr(r.body, "\"Zoe\""), "act as %s: %d %s", WHO[i], r.status, r.body);
+        done(&r);
+    }
+    CHECK(status_of(a, "POST", "/_lyn/studio/api/impersonation/start", "{\"id\":\"200001.0\"}", NULL, STUDIO) == 404, "200001.0 is no account's number");
+    LynVal *found = lyn_rbac_inspect(a, "200001", "");
+    CHECK(found && strcmp(lyn_obj_get_str(lyn_obj_get(found, "user"), "name", ""), "Zoe") == 0, "Access Control inspects them");
+    lyn_free(found);
+    lyn_app_free(a);
+    rm_rf(TMP "/many");
+}
+
 int main(int argc, char **argv) {
     cob_init(0, NULL);
     if (argc == 3 && strcmp(argv[1], "studio:demo") == 0) return lyn_studio_print_demo(argv[2]); /* Studio runs a demo apart */
@@ -5550,6 +5582,7 @@ int main(int argc, char **argv) {
     test_project_odds();
     test_held_runs();
     test_failed_task_again();
+    test_many_accounts();
     LynApp *app = load_fixture(TMP "/app");
     test_shared_pages(app);
     test_studio_guards(app);

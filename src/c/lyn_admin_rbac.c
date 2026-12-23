@@ -889,14 +889,8 @@ LynVal *lyn_rbac_users(const LynApp *app) {
 
 LynVal *lyn_rbac_inspect(LynApp *app, const char *uid, const char *check) {
     LynDb *db = app->db;
-    LynVal *user = NULL;
-    LynVal *accounts = lyn_accounts_list(app, 100000);
-    for (size_t i = 0; i < lyn_arr_len(accounts) && !user; i++) {
-        char *id = lyn_to_cstr_alloc(lyn_obj_get(lyn_arr_get(accounts, i), "id"));
-        if (strcmp(id, uid) == 0) user = user_summary(lyn_arr_get(accounts, i));
-        free(id);
-    }
-    lyn_free(accounts);
+    LynVal *found = *uid ? lyn_accounts_one(app, uid, "") : NULL, *user = found ? user_summary(found) : NULL;
+    lyn_free(found);
     char table[97];
     bool account = user != NULL;
     if (!account && lyn_accounts_table(app, table)) return NULL; /* the users table doesn't have it */

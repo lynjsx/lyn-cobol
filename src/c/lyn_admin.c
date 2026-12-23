@@ -397,7 +397,10 @@ static bool not_local(LynReqCtx *rc, LynHttpResponse *resp) {
 static LynVal *dev_accounts(const LynApp *app, LynReqCtx *rc) {
     LynVal *out = lyn_arr();
     if (!dev_login_allowed(app, rc)) return out;
-    LynVal *rows = lyn_accounts_list(app, 50);
+    char condition[200] = "";
+    for (int i = 0; ADMIN_ROLES[i]; i++) snprintf(condition + strlen(condition), sizeof(condition) - strlen(condition), "%s'%s'", i ? ", " : "lower(trim(\"role\")) IN (", ADMIN_ROLES[i]);
+    snprintf(condition + strlen(condition), sizeof(condition) - strlen(condition), ")");
+    LynVal *rows = lyn_accounts_where(app, condition, NULL, 50);
     for (size_t i = 0; i < lyn_arr_len(rows); i++) {
         const LynVal *r = lyn_arr_get(rows, i);
         if (is_admin_role(lyn_obj_get_str(r, "role", ""))) lyn_arr_push(out, lyn_clone(r));

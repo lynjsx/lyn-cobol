@@ -509,13 +509,33 @@ const char *lyn_accounts_id(const LynApp *app) {
     return *col ? col : "id";
 }
 
-LynVal *lyn_accounts_list(const LynApp *app, int limit) {
+LynVal *lyn_accounts_list(const LynApp *app, int limit) { return lyn_accounts_where(app, "1", NULL, limit); }
+
+LynVal *lyn_accounts_one(const LynApp *app, const char *id, const char *email) {
+    char condition[300];
+    if (*id) snprintf(condition, sizeof(condition), "\"%s\" = ?1 OR CAST(\"%s\" AS TEXT) = ?1", lyn_accounts_id(app), lyn_accounts_id(app));
+    else snprintf(condition, sizeof(condition), "lower(\"email\") = lower(?1)");
+    LynVal *p = lyn_arr(), *found = NULL;
+    lyn_arr_push(p, lyn_str(*id ? id : email));
+    LynVal *some = lyn_accounts_where(app, condition, p, 50);
+    for (size_t i = 0; i < lyn_arr_len(some) && !found; i++) { /* ("7.0" is 7 to SQLite) */
+        const LynVal *a = lyn_arr_get(some, i);
+        char *has = *id ? lyn_to_cstr_alloc(lyn_obj_get(a, "id")) : lyn_strdup(lyn_obj_get_str(a, "email", ""));
+        if (*id ? strcmp(has, id) == 0 : lyn_strcasecmp(has, email) == 0) found = lyn_clone(a);
+        free(has);
+    }
+    lyn_free(some);
+    lyn_free(p);
+    return found;
+}
+
+LynVal *lyn_accounts_where(const LynApp *app, const char *condition, const LynVal *values, int limit) {
     char tbl[97];
     if (!lyn_accounts_table(app, tbl)) return lyn_arr();
     const char *idc = lyn_accounts_id(app);
-    char sql[320];
-    snprintf(sql, sizeof(sql), "SELECT * FROM \"%s\" ORDER BY \"%s\" ASC LIMIT %d", tbl, idc, limit > 0 ? limit : 50);
-    LynVal *rows = lyn_db_query(app->db, sql, NULL);
+    char sql[800];
+    snprintf(sql, sizeof(sql), "SELECT * FROM \"%s\" WHERE %s ORDER BY \"%s\" ASC LIMIT %d", tbl, condition, idc, limit > 0 ? limit : 50);
+    LynVal *rows = lyn_db_query(app->db, sql, values);
     lyn_db_drop_secrets(rows);
     LynVal *out = lyn_arr();
     for (size_t i = 0; i < lyn_arr_len(rows); i++) {

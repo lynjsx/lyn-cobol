@@ -440,13 +440,6 @@ static void api_impersonation(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp)
     reply(resp, 200, o);
 }
 
-static bool is_text(const LynVal *v, const char *text) {
-    char *x = v ? lyn_to_cstr_alloc(v) : NULL;
-    bool same = x && strcmp(x, text) == 0;
-    free(x);
-    return same;
-}
-
 /* Signing in as somebody else doesn't change how the session was made: one of the quick sign-in works only at this
  * computer (lyn_eval.c) */
 static bool switch_to(LynReqCtx *rc, const LynVal *account) {
@@ -466,20 +459,15 @@ static void api_impersonate_start(LynApp *app, LynReqCtx *rc, LynHttpResponse *r
         return;
     }
     if (unreadable(app, resp)) { free(id); free(email); return; }
-    LynVal *accounts = lyn_accounts_list(app, 100000);
-    const LynVal *target = NULL;
-    for (size_t i = 0; i < lyn_arr_len(accounts) && !target; i++) {
-        const LynVal *a = lyn_arr_get(accounts, i);
-        if (*id ? is_text(lyn_obj_get(a, "id"), id) : lyn_strcasecmp(lyn_obj_get_str(a, "email", ""), email) == 0) target = a;
-    }
+    LynVal *target = lyn_accounts_one(app, id, email);
     free(id);
     free(email);
-    if (!target) { lyn_free(accounts); fail(app, resp, 404, "There is no such account in the accounts table"); return; }
+    if (!target) { fail(app, resp, 404, "There is no such account in the accounts table"); return; }
     /* The account that started it, kept until stop (also across several switches); "studio" when nobody was signed in */
     LynVal *was = rc->user ? lyn_clone(rc->user) : NULL;
     bool first = !lyn_session_get(&rc->session, "_lyn_impersonator_id");
     bool in = switch_to(rc, target);
-    lyn_free(accounts);
+    lyn_free(target);
     if (!in) { lyn_free(was); fail(app, resp, 404, "This account can't be signed in"); return; }
     if (first) {
         const LynVal *wid = was ? lyn_obj_get(was, "id") : NULL;

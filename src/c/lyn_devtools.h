@@ -101,6 +101,10 @@ bool lyn_accounts_table(const LynApp *app, char out[97]);           /* true when
 const char *lyn_accounts_id(const LynApp *app);                     /* the column with an account's id: auth.id, else "id" */
 /* Up to limit accounts, without secrets; [] without a table */
 LynVal *lyn_accounts_list(const LynApp *app, int limit);
+/* Those that condition holds for ("role" = ?). Who somebody is, is asked this way: a list of the first so many doesn't have them all */
+LynVal *lyn_accounts_where(const LynApp *app, const char *condition, const LynVal *values, int limit);
+/* The one with this id (as text), or with this address when id is empty; NULL when there is none */
+LynVal *lyn_accounts_one(const LynApp *app, const char *id, const char *email);
 
 /* The Admin Console's Access Control (lyn_admin_rbac.c) */
 LynVal *lyn_rbac_permissions(LynApp *app);                      /* [{key, label, category, description, sources, isCustom}] */
