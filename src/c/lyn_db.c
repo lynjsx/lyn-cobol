@@ -690,7 +690,7 @@ static bool all_columns_inside(LynDb *db, const char *sql) {
     lynbuf_init(&name);
     int depth = 0, words = 0;
     bool all = false, secret = false;
-    char before = '\0'; /* the sign before, or a for a word after which a * is all columns, or x for any other */
+    char before = '\0'; /* the sign before, or a for a word after which a * is all columns, i for IN, or x for any other */
     for (const char *p = sql; *p && !(secret && all);) {
         char end = *p == '"' || *p == '`' || *p == '\'' ? *p : *p == '[' ? ']' : '\0';
         if (isspace((unsigned char)*p)) { p++; continue; }
@@ -702,7 +702,8 @@ static bool all_columns_inside(LynDb *db, const char *sql) {
             if (end) for (p++; *p && (*p != end || (end != ']' && p[1] == end)); p++) { if (*p == end) p++; lynbuf_putc(&name, *p); }
             else while (is_ident_char(*p) || (unsigned char)*p >= 0x80) lynbuf_putc(&name, *p++);
             if (end && *p) p++;
-            before = !end && name.data && (!lyn_strcasecmp(name.data, "SELECT") || !lyn_strcasecmp(name.data, "DISTINCT") || !lyn_strcasecmp(name.data, "ALL")) ? 'a' : 'x';
+            if (before == 'i') all = true; /* IN accounts: the whole table */
+            before = !end && name.data && !lyn_strcasecmp(name.data, "IN") ? 'i' : !end && name.data && (!lyn_strcasecmp(name.data, "SELECT") || !lyn_strcasecmp(name.data, "DISTINCT") || !lyn_strcasecmp(name.data, "ALL")) ? 'a' : 'x';
             if (before == 'x' && !text && !secret && name.len) secret = ++words > 200 || has_secret_column(db, name.data); /* (so many: not read any further) */
             continue;
         }
@@ -715,9 +716,67 @@ static bool all_columns_inside(LynDb *db, const char *sql) {
     return all && secret;
 }
 
+/* Is name a word of the statement? In quotes or not, in any case */
+static bool says_name(const char *sql, const char *name) {
+    size_t n = strlen(name);
+    for (const char *p = sql; n && *p; p++)
+        if (lyn_strncasecmp(p, name, n) == 0 && (p == sql || !is_ident_char(p[-1]) || !is_ident_char(*name)) && (!is_ident_char(p[n]) || !is_ident_char(name[n - 1]))) return true;
+    return false;
+}
+
+/* The views, or the tables, as [{name, sql}]; not in the query log */
+static LynVal *made_of(LynDb *db, const char *type) {
+    LynVal *all = lyn_arr();
+    sqlite3_stmt *st = NULL;
+    pthread_mutex_lock(&db->mu);
+    if (db->sqlite_handle && sqlite3_prepare_v2((sqlite3 *)db->sqlite_handle, "SELECT name, sql FROM sqlite_master WHERE type = ?", -1, &st, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(st, 1, type, -1, SQLITE_TRANSIENT);
+        while (sqlite3_step(st) == SQLITE_ROW) {
+            LynVal *o = lyn_obj();
+            for (int i = 0; i < 2; i++) lyn_obj_set_str(o, i ? "sql" : "name", sqlite3_column_text(st, i) ? (const char *)sqlite3_column_text(st, i) : "");
+            lyn_arr_push(all, o);
+        }
+        sqlite3_finalize(st);
+    }
+    pthread_mutex_unlock(&db->mu);
+    return all;
+}
+
+/* CREATE VIEW codes AS SELECT id, api_token AS code FROM accounts: under another name it is still a secret. True when the
+ * statement asks a view that has one, or a view of such a view */
+static bool view_of_a_secret(LynDb *db, const char *sql) {
+    LynVal *views = made_of(db, "view"), *tables = NULL;
+    size_t n = lyn_arr_len(views), told = 0;
+    bool yes = false;
+    for (size_t i = 0; i < n; i++) if (says_name(sql, lyn_obj_get_str(lyn_arr_get(views, i), "name", ""))) told++;
+    if (told) {
+        bool *has = calloc(n, sizeof(bool));
+        tables = made_of(db, "table");
+        for (size_t i = 0; i < n; i++) {
+            const char *own = lyn_obj_get_str(lyn_arr_get(views, i), "sql", "");
+            has[i] = lyn_db_names_a_secret(own);
+            for (size_t k = 0; !has[i] && strchr(own, '*') && k < lyn_arr_len(tables); k++) { /* CREATE VIEW codes (a, b) AS SELECT * FROM accounts */
+                const LynVal *t = lyn_arr_get(tables, k);
+                has[i] = lyn_db_names_a_secret(lyn_obj_get_str(t, "sql", "")) && says_name(own, lyn_obj_get_str(t, "name", ""));
+            }
+        }
+        for (bool more = true; more;) {
+            more = false;
+            for (size_t i = 0; i < n; i++)
+                for (size_t k = 0; k < n && !has[i]; k++)
+                    if (has[k] && k != i && says_name(lyn_obj_get_str(lyn_arr_get(views, i), "sql", ""), lyn_obj_get_str(lyn_arr_get(views, k), "name", ""))) has[i] = more = true;
+        }
+        for (size_t i = 0; i < n && !yes; i++) yes = has[i] && says_name(sql, lyn_obj_get_str(lyn_arr_get(views, i), "name", ""));
+        free(has);
+    }
+    lyn_free(tables);
+    lyn_free(views);
+    return yes;
+}
+
 bool lyn_db_fills_a_secret(LynDb *db, const char *sql) {
     if (!db) return false;
-    if (all_columns_inside(db, sql)) return true;
+    if (all_columns_inside(db, sql) || view_of_a_secret(db, sql)) return true;
     int into = 0;
     for (const char *p = sql; *p; p++) {
         if (lyn_strncasecmp(p, "INTO", 4) != 0 || is_ident_char(p[4]) || (p > sql && is_ident_char(p[-1]))) continue;

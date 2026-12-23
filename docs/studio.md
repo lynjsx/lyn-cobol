@@ -68,6 +68,9 @@ DROP TABLE suppliers;
   default); else the page makes one: the next number, or 32 random hexadecimal digits. For a table that isn't there
   yet, give its fields (`name:string, price:float`): a migration that makes it is written to lyn.json's `migrations`,
   for **Run**. The name is made plural as in English (`Category`: `categories`, `Box`: `boxes`).
+  Columns with secrets (`password_hash`, `remember_token`, `api_key` and the like) are in neither the list nor the form.
+  A comment at the top of the page names those that can't be NULL: such a row needs your own code. A column that you
+  name in the fields is taken as named.
 - **Export** turns a source file (`.lyncb` or `.lcob`) of the project into a `lyn-ui/v1` bundle, JSON that **Install** takes in another
   app.
 

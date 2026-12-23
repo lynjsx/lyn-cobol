@@ -39,6 +39,18 @@
 
 #define TMP "build/tmp/devtools"
 
+/* The clock and the account of this program, which the library asks too: a test moves them */
+static time_t g_later;
+static uid_t g_other;
+time_t time(time_t *out) {
+    struct timespec now;
+    clock_gettime(CLOCK_REALTIME, &now);
+    time_t t = now.tv_sec + g_later;
+    if (out) *out = t;
+    return t;
+}
+uid_t geteuid(void) { return getuid() + g_other; }
+
 /* lyn_server.c */
 int lyn_server_listen(const char *host, int port, int *actual_port_out, char *err, size_t err_cap);
 
@@ -72,6 +84,7 @@ static void put(const char *path, const char *text) {
 }
 
 static char *slurp(const char *path) { return lyn_read_file_alloc(path, NULL); }
+static size_t rows_in(LynDb *db, const char *sql);
 static bool exists(const char *path) { return access(path, F_OK) == 0; }
 static void rm_rf(const char *path) {
     char cmd[PATH_MAX + 32];
@@ -1415,7 +1428,7 @@ static void test_studio_queue(LynApp *app) {
     CHECK(r.status == 404 && strstr(err_of(&r), "There is no failed job 999"), "retry a job that isn't there: 404: %s", r.body);
     done(&r);
     static const char *const NOID[] = {"{}", "{\"id\":null}", "{\"all\":false}", "{\"all\":0}", "", NULL};
-    static const char *const ODDID[] = {"{\"id\":0}", "{\"id\":-1}", "{\"id\":\"x\"}", "{\"id\":1.5}", "{\"all\":\"0\"}", NULL};
+    static const char *const ODDID[] = {"{\"id\":-1}", "{\"id\":\"x\"}", "{\"id\":1.5}", "{\"all\":\"0\"}", NULL};
     for (int i = 0; ODDID[i]; i++)
         CHECK(status_of(app, "POST", "/_lyn/studio/api/queue/retry", ODDID[i], NULL, STUDIO) == 422 &&
               status_of(app, "POST", "/_lyn/studio/api/queue/forget", ODDID[i], NULL, STUDIO) == 422, "retry and forget with %s: 422", ODDID[i]);
@@ -1425,6 +1438,12 @@ static void test_studio_queue(LynApp *app) {
         CHECK(status_of(app, "POST", "/_lyn/studio/api/queue/retry", NOID[i], NULL, STUDIO) == 400, "retry with %s: 400", NOID[i]);
         CHECK(status_of(app, "POST", "/_lyn/studio/api/queue/forget", NOID[i], NULL, STUDIO) == 400, "forget with %s: 400", NOID[i]);
     }
+    static const char *const NOTHING[] = {"{\"id\":0}", "{\"id\":\"0\"}", NULL};
+    size_t of_dead = rows_in(app->db, "SELECT 1 FROM lyn_jobs WHERE status = 'dead'"), waiting = rows_in(app->db, "SELECT 1 FROM lyn_jobs WHERE status = 'pending'");
+    for (int i = 0; NOTHING[i]; i++)
+        CHECK(status_of(app, "POST", "/_lyn/studio/api/queue/retry", NOTHING[i], NULL, STUDIO) == 404 && status_of(app, "POST", "/_lyn/studio/api/queue/forget", NOTHING[i], NULL, STUDIO) == 404 &&
+              rows_in(app->db, "SELECT 1 FROM lyn_jobs WHERE status = 'dead'") == of_dead && rows_in(app->db, "SELECT 1 FROM lyn_jobs WHERE status = 'pending'") == waiting,
+              "%s is a number that no job has: 404, and it isn't taken for all of them", NOTHING[i]);
     r = go(app, "POST", "/_lyn/studio/api/queue/forget", "{\"id\":\"999\"}", NULL, STUDIO);
     CHECK(r.status == 404 && strstr(err_of(&r), "failed job 999"), "an id as a string");
     done(&r);
@@ -1780,7 +1799,10 @@ static const char *DEMO_FILES =
 static const char *DEMO_COPY = DEMO_PAGE("       COPY \"@HERE@/" TMP "/app/private.cpy\".\n", "           RETURN ( <p>{WS-PRIVATE}</p> ).\n");
 static const char *DEMO_COPY_UP = DEMO_PAGE("       COPY \"../../../../../private.cpy\".\n", "           RETURN ( <p>{WS-PRIVATE}</p> ).\n");
 
+static int g_asked; /* how often for the newest commit of t/reg */
+
 static int fake_fetch(const char *url, LynBuf *out) {
+    if (strcmp(url, "https://api.github.com/repos/t/reg/commits/main") == 0) __atomic_add_fetch(&g_asked, 1, __ATOMIC_SEQ_CST);
     __atomic_add_fetch(&g_fetches, 1, __ATOMIC_SEQ_CST);
     if (strstr(url, "/repos/t/slow/")) { /* GitHub taking its time */
         struct timespec slow = {1, 500000000L};
@@ -2208,6 +2230,20 @@ static void test_studio_remote(LynApp *app) {
     unlink(TMP "/app/ui/components/Badge2.lyncb");
     unlink(TMP "/app/ui/components/Chip.lyncb");
     unlink(TMP "/app/lyn-ui.lock.json");
+
+    /* the newest commit of a branch is remembered for a minute, and then asked for again */
+    static const char PREVIEW[] = "/_lyn/studio/api/ui/remote/preview?repo=t/reg&file=Badge2.lyncb";
+    r = go(app, "GET", PREVIEW, NULL, NULL, STUDIO);
+    done(&r);
+    int asked[3];
+    for (int i = 0; i < 3; i++) {
+        if (i == 1) g_later = 61;
+        r = go(app, "GET", PREVIEW, NULL, NULL, STUDIO);
+        asked[i] = g_asked;
+        done(&r);
+    }
+    g_later = 0;
+    CHECK(asked[0] > 0 && asked[1] == asked[0] + 1 && asked[2] == asked[1], "a minute later the branch's commit is asked for again, once: %d, %d, %d", asked[0], asked[1], asked[2]);
     lyn_remote_set_fetcher(NULL);
 }
 
@@ -2844,7 +2880,27 @@ static void test_admin_rbac_two(LynApp *app, const char *cookie, int64_t gid) {
     done(&r);
     lyn_db_exec_script(db, "DROP TRIGGER late_in; DROP TABLE late; DROP TABLE nobody;");
     CHECK(status_of(app, "POST", "/_lyn/admin/api/rbac/roles", NEW, cookie, ADMIN) == 200 && rows_in(db, "SELECT 1 FROM lyn_roles WHERE name = 'too_late'") == 1, "and the next change goes through");
-    lyn_db_exec_script(db, "DELETE FROM lyn_role_permissions WHERE role_name = 'too_late'; DELETE FROM lyn_roles WHERE name = 'too_late';");
+    /* a role's new name goes to its groups, and with it what their members may do */
+    r = go(app, "POST", "/_lyn/admin/api/rbac/roles", "{\"name\":\"Night lead\",\"permissions\":[\"tasks.delete\"]}", cookie, ADMIN);
+    int64_t lead = lyn_obj_get_int(lyn_obj_get(r.json, "role"), "id", 0);
+    done(&r);
+    snprintf(body, sizeof(body), "{\"name\":\"Leads\",\"roleIds\":[%lld],\"memberIds\":[\"4711\"]}", (long long)lead);
+    r = go(app, "POST", "/_lyn/admin/api/rbac/groups", body, cookie, ADMIN);
+    int64_t leads = lyn_obj_get_int(lyn_obj_get(r.json, "group"), "id", 0);
+    CHECK(r.status == 200 && leads > 0 && lyn_perms_can(app->perms, "4711", "tasks.delete"), "a member of a group may do what its role may: %s", r.body);
+    done(&r);
+    snprintf(body, sizeof(body), "{\"id\":%lld,\"name\":\"Night lead\",\"slug\":\"first_lead\"}", (long long)lead);
+    CHECK(status_of(app, "POST", "/_lyn/admin/api/rbac/roles", body, cookie, ADMIN) == 200 && rows_in(db, "SELECT 1 FROM lyn_user_group_roles WHERE role_name = 'first_lead'") == 1 &&
+          rows_in(db, "SELECT 1 FROM lyn_user_group_roles WHERE role_name = 'night_lead'") == 0 && lyn_perms_can(app->perms, "4711", "tasks.delete"), "and still may when the role has another name");
+    /* a console that is still open has the id of a role that is gone: no other role gets it */
+    snprintf(body, sizeof(body), "/_lyn/admin/api/rbac/groups?id=%lld", (long long)leads);
+    CHECK(status_of(app, "DELETE", body, NULL, cookie, ADMIN) == 200, "the group is deleted");
+    snprintf(body, sizeof(body), "/_lyn/admin/api/rbac/roles?id=%lld", (long long)lead);
+    CHECK(status_of(app, "DELETE", body, NULL, cookie, ADMIN) == 200, "the newest role is deleted");
+    r = go(app, "POST", "/_lyn/admin/api/rbac/roles", "{\"name\":\"Next\"}", cookie, ADMIN);
+    CHECK(lyn_obj_get_int(lyn_obj_get(r.json, "role"), "id", 0) > lead, "the next one has an id of its own, more than %lld: %s", (long long)lead, r.body);
+    done(&r);
+    lyn_db_exec_script(db, "DELETE FROM lyn_role_permissions WHERE role_name = 'too_late'; DELETE FROM lyn_roles WHERE name IN ('too_late', 'next');");
 }
 
 static void test_admin_rbac_changes(LynApp *app, const char *cookie, int64_t rid, int64_t gid) {
@@ -3575,6 +3631,36 @@ static void test_project_odds(void) {
     if (a) lyn_app_free(a);
     lyn_free(errs);
     rm_rf(TMP "/dup");
+    /* two files whose names between the brackets differ take the same addresses; a file with a @Route page may keep components beside it */
+    static const char PAGE[] = "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. %s.\n       PROCEDURE DIVISION.\n           RETURN ( <p>%s</p> ).\n       END PROGRAM %s.\n";
+    char one[600];
+    put(TMP "/dup/.env", KEY);
+    put(TMP "/dup/ui/pages/Index.lyncb", HELLO_SRC);
+    snprintf(one, sizeof(one), PAGE, "ById", "1", "ById");
+    put(TMP "/dup/ui/pages/x/[id]/edit.lyncb", one);
+    snprintf(one, sizeof(one), PAGE, "BySlug", "2", "BySlug");
+    put(TMP "/dup/ui/pages/x/[slug]/Edit.lyncb", one);
+    errs = NULL;
+    a = lyn_app_load(TMP "/dup", &errs);
+    char *told = errs ? lyn_json_stringify(errs) : lyn_strdup("");
+    CHECK(!a && strstr(told, "\"ROUTE\"") && strstr(told, "/x/[id]/edit") && strstr(told, "/x/[slug]/edit") && strstr(told, "[id]/edit.lyncb already has"), "x/[id]/edit beside x/[slug]/edit: an error that names both: %s", told);
+    free(told);
+    if (a) lyn_app_free(a);
+    lyn_free(errs);
+    static const char *const APART[] = {"/x/new/edit", "/x/{slug}", "/y/:slug/edit", "/x/[slug]/edit/more", "/x/:id/view", NULL};
+    for (int i = 0; APART[i]; i++) {
+        snprintf(one, sizeof(one), "*> @Route(\"%s\")\n       IDENTIFICATION DIVISION.\n       PROGRAM-ID. BySlug.\n       PROCEDURE DIVISION.\n           RETURN ( <p>2</p> ).\n       END PROGRAM BySlug.\n\n"
+                                   "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. Beside.\n       PROCEDURE DIVISION.\n           RETURN ( <p>3</p> ).\n       END PROGRAM Beside.\n", APART[i]);
+        put(TMP "/dup/ui/pages/x/[slug]/Edit.lyncb", one);
+        errs = NULL;
+        a = lyn_app_load(TMP "/dup", &errs);
+        told = errs ? lyn_json_stringify(errs) : lyn_strdup("");
+        CHECK(a && lyn_arr_len(a->routes) == 3, "x/[id]/edit beside @Route(\"%s\"): two pages, and none more for the component beside it: %s %s", APART[i], told, a ? lyn_json_stringify(a->routes) : "");
+        free(told);
+        if (a) lyn_app_free(a);
+        lyn_free(errs);
+    }
+    rm_rf(TMP "/dup");
     /* the database is a folder: the app starts, and says so */
     rm_rf(TMP "/nodb");
     put(TMP "/nodb/.env", KEY);
@@ -4259,6 +4345,9 @@ static void test_profiler_units(void) {
     lyn_db_exec(mem, "CREATE TABLE people (id INTEGER, api_token TEXT)", NULL);
     lyn_db_exec(mem, "CREATE TABLE \"my people\" (api_token TEXT)", NULL);
     lyn_db_exec(mem, "CREATE TABLE notes (id INTEGER, text TEXT)", NULL);
+    static const char *const VIEWS[] = {"CREATE VIEW codes AS SELECT id, api_token AS code FROM people", "CREATE VIEW both (a, b) AS SELECT * FROM people", "CREATE VIEW \"of codes\" AS SELECT code AS c FROM Codes",
+                                        "CREATE VIEW ids AS SELECT id FROM people", "CREATE VIEW texts AS SELECT * FROM notes", NULL};
+    for (int i = 0; VIEWS[i]; i++) CHECK(lyn_db_exec(mem, VIEWS[i], NULL) >= 0, "%s", VIEWS[i]);
     static const struct { const char *sql; bool hides; } ALL[] = {
         {"SELECT 1 WHERE (SELECT * FROM people LIMIT 1) = (?, ?)", true},
         {"SELECT 1 WHERE ? IN (SELECT DISTINCT * FROM \"my people\")", true},
@@ -4279,6 +4368,18 @@ static void test_profiler_units(void) {
         {"INSERT INTO main.notes VALUES (?, ?)", false},
         {"INSERT INTO people (id) VALUES (?)", false},
         {"INSERT INTO not_there VALUES (?)", false},
+        /* a whole table behind IN, and a secret that a view gives another name */
+        {"SELECT 1 WHERE ? IN \"my people\"", true},
+        {"SELECT 1 WHERE (?, 1) NOT IN main.people", true},
+        {"SELECT 1 WHERE (?, 1) IN notes", false},
+        {"SELECT 1 FROM people WHERE id IN (?)", false},
+        {"SELECT 1 FROM codes WHERE code = ?", true},
+        {"SELECT 1 FROM \"CODES\" WHERE code = ?", true},
+        {"SELECT 1 FROM both WHERE b = ?", true},
+        {"SELECT 1 FROM [of codes] WHERE c = ?", true},
+        {"SELECT 1 FROM ids WHERE id = ?", false},
+        {"SELECT 1 FROM texts WHERE id = ?", false},
+        {"SELECT 1 FROM notes WHERE id = ? AND barcodes = 1", false},
     };
     for (size_t i = 0; i < sizeof(ALL) / sizeof(ALL[0]); i++) CHECK(lyn_db_fills_a_secret(mem, ALL[i].sql) == ALL[i].hides, "%s: its values are %s", ALL[i].sql, ALL[i].hides ? "hidden" : "shown");
     LynBuf many;
@@ -4851,12 +4952,16 @@ static void test_crud_names(void) {
     lyn_db_exec_script(a->db,
         "CREATE TABLE sums (id INTEGER PRIMARY KEY, total REAL, page INTEGER, last TEXT, [order] TEXT, [group] TEXT, rows TEXT, error TEXT, args TEXT, \"offset\" TEXT, total_field TEXT, tail_ TEXT, value TEXT, id_ TEXT);"
         "CREATE TABLE members (id INTEGER PRIMARY KEY, name TEXT, api_token TEXT, password_hash TEXT, pin_hash TEXT);"
+        "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, password_hash TEXT NOT NULL, session_token TEXT NOT NULL DEFAULT 'none', remember_token TEXT);"
+        "INSERT INTO users (name, password_hash, remember_token) VALUES ('Eve', '$2y$10$Kept0nTheServer', 'r3memb3r');"
+        "CREATE TABLE devices (id INTEGER PRIMARY KEY, name TEXT, api_token TEXT NOT NULL);"
         "INSERT INTO members VALUES (5000000001, 'Ann', 'tok-S3cr/et@1', 'h', 'p'), (705032705, 'Bo', 't2', 'h', 'p');"
         "CREATE TABLE lyn_mine (id INTEGER PRIMARY KEY, a TEXT); CREATE TABLE [select] (id INTEGER PRIMARY KEY, a TEXT); CREATE TABLE _under (id INTEGER PRIMARY KEY, a TEXT);");
     static const struct { const char *body; int status; const char *said; } T[] = {
         {"{\"model\":\"sums\"}", 200, "Sums"},
         {"{\"model\":\"MEMBERS\"}", 200, "\"table\":\"members\""},
-        {"{\"model\":\"members\",\"fields\":\"name, api_token\",\"force\":true}", 422, "has no column api_token to edit"},
+        {"{\"model\":\"User\"}", 200, "\"table\":\"users\""},
+        {"{\"model\":\"devices\",\"fields\":\"name, API_TOKEN\"}", 200, "Devices"}, /* the developer names it */
         {"{\"model\":\"members\",\"fields\":\"nope\",\"force\":true}", 422, "has no column nope to edit"},
         {"{\"model\":\"lyn_mine\"}", 422, "belong to Lyn"},
         {"{\"model\":\"lyn_roles\"}", 422, "belong to Lyn"},
@@ -4876,6 +4981,14 @@ static void test_crud_names(void) {
     }
     char *page = slurp(TMP "/crudapp/ui/pages/Members.lyncb");
     CHECK(page && strstr(page, "SELECT id, name FROM members") && !strstr(page, "token") && !strstr(page, "pin_hash"), "the page neither shows nor reads the secret columns: %.900s", page ? page : "");
+    free(page);
+    page = slurp(TMP "/crudapp/ui/pages/Users.lyncb");
+    CHECK(page && strstr(page, "SELECT id, name FROM users") && strstr(page, "INSERT INTO users (name) VALUES") && !strstr(page, "remember_token"), "a table of accounts: neither the list nor the form has a secret: %.1500s", page ? page : "");
+    CHECK(page && strstr(page, "*> Not on this page: password_hash, a secret that every row must have (NOT NULL): adding a row fails until") && strstr(page, "*> Not on this page: session_token, a secret (NOT NULL): a new row gets the default"),
+          "and a comment names those that can't be empty: %.900s", page ? page : "");
+    free(page);
+    page = slurp(TMP "/crudapp/ui/pages/Devices.lyncb");
+    CHECK(page && strstr(page, "SELECT id, name, api_token FROM devices") && strstr(page, "INSERT INTO devices (name, api_token)") && !strstr(page, "Not on this page"), "a column that the developer names is taken: %.900s", page ? page : "");
     free(page);
     lyn_app_free(a);
     errs = NULL;
@@ -4899,6 +5012,9 @@ static void test_crud_names(void) {
     r = go(a, "GET", "/members", NULL, NULL, NULL);
     CHECK(r.status == 200 && strstr(r.body, "Ann") && !strstr(r.body, "S3cr"), "nor does the page's source have them");
     done(&r);
+    r = go(a, "GET", "/users", NULL, NULL, NULL);
+    CHECK(r.status == 200 && strstr(r.body, "Eve") && !strstr(r.body, "Kept0n") && !strstr(r.body, "r3memb3r") && !strstr(r.body, "password"), "the page of the accounts: the name, and no hash: %s", strstr(r.body, "<section") ? strstr(r.body, "<section") : r.body);
+    done(&r);
     /* an id of more than 32 bits is that row, not the one its lower half names */
     r = call_fn(a, "MEMBERS-DELETE", "[5000000001]");
     row = lyn_db_query_one(a->db, "SELECT group_concat(name) AS names FROM members", NULL);
@@ -4907,6 +5023,12 @@ static void test_crud_names(void) {
     done(&r);
     r = call_fn(a, "CUPS-CREATE", "[\"o\",\"2026-01-02\",\"long\"]");
     CHECK(r.status == 200, "a table with created_at of its own: %s", r.body);
+    done(&r);
+    /* a database that can't be read: whether there is such a table isn't known, and nothing is written */
+    unlink(TMP "/crudapp/crud.sqlite");
+    put(TMP "/crudapp/crud.sqlite", "This is no database at all, but a text that somebody has put in its place.\n");
+    r = go(a, "POST", "/_lyn/studio/api/ui/crud", "{\"model\":\"Lamp\",\"fields\":\"name\"}", NULL, STUDIO);
+    CHECK(r.status >= 500 && *err_of(&r) && !exists(TMP "/crudapp/ui/pages/Lamps.lyncb") && system("ls " TMP "/crudapp/database/migrations | grep -q lamps") != 0, "no page from a database that can't be read: %d %s", r.status, r.body);
     done(&r);
     lyn_app_free(a);
     rm_rf(TMP "/crudapp");
@@ -4974,6 +5096,17 @@ static void test_fixed_length(void) {
     free(mid);
     R m = go(a, "GET", url, NULL, NULL, STUDIO);
     CHECK(m.status == 200 && strcmp(lyn_obj_get_str(m.json, "text", ""), "You owe  -1234.50") == 0, "a number with sign and decimals as COBOL shows it: %s", m.body);
+    done(&m);
+    g_other = 1; /* the folder is another account's: no mail is read from it, and none is put there */
+    m = go(a, "GET", "/_lyn/studio/api/mail", NULL, NULL, STUDIO);
+    CHECK(m.status == 200 && lyn_arr_len(lyn_obj_get(m.json, "messages")) == 0, "somebody else's folder of mails isn't used: %s", m.body);
+    done(&m);
+    m = call_fn(a, "SEND-ALL", "[]");
+    done(&m);
+    g_other = 0;
+    lyn_db_exec_script(a->db, "DELETE FROM lyn_jobs WHERE id IN (SELECT id FROM lyn_jobs ORDER BY id DESC LIMIT 3)"); /* those of the second call */
+    m = go(a, "GET", "/_lyn/studio/api/mail", NULL, NULL, STUDIO);
+    CHECK(lyn_arr_len(lyn_obj_get(m.json, "messages")) == 2, "nor are mails put there: %s", m.body);
     done(&m);
     done(&r);
     r = go(a, "GET", "/_lyn/studio/api/live", NULL, NULL, STUDIO);

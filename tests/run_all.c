@@ -941,6 +941,7 @@ static void test_local_visitor(void) {
         {"127.0.0.1", {"Forwarded", "for=127.0.0.1;;, ,proto=http"}, true}, {"127.0.0.1", {"Forwarded", "for=127.0.0.1;host=abc.example-tunnel.dev"}, false},
         {"127.0.0.1", {"Forwarded", "for=127.0.0.1;host=\"localhost:8080\""}, true}, {"127.0.0.1", {"Host", "dev.test", "Forwarded", "for=127.0.0.1;Host=DEV.test:443"}, true},
         {"127.0.0.1", {"X-Forwarded-For", "127.0.0.010"}, false}, {"127.0.0.1", {"X-Forwarded-For", "::ffff:127.0.0.01"}, false},
+        {"127.0.0.1", {"X-Forwarded-For", "::ffff:192.0.2.7"}, false}, {"::ffff:192.0.2.7", {NULL}, false}, {"::ffff:126.0.0.1", {NULL}, false}, {"::ffff:128.0.0.1", {NULL}, false}, {"::ffff:127.0.0.1", {NULL}, true},
         /* two lines that a server made one of */
         {"127.0.0.1", {"note X-Note", "x"}, false}, {"127.0.0.1", {"note X-Forwarded-For", "127.0.0.1"}, false}, {"127.0.0.1", {"note X-Note", " "}, true},
         /* the name the visitor used */
@@ -958,8 +959,8 @@ static void test_local_visitor(void) {
         CHECK(lyn_local_visitor(q) == V[i].local, what);
         lyn_free(q);
     }
-    static const char *const HERE[] = {"localhost", "LOCALHOST:8080", "app.localhost", "127.0.0.1", "127.8.9.10:80", "[::1]", "[::1]:80", "::1", NULL};
-    static const char *const NOT[] = {"", ":80", "[]", "[::1", "evil.example", "localhost.evil.example", "evillocalhost", ".localhost", "127.evil.example", "127.0.0.1.evil.example", "192.168.1.5", "0.0.0.0", "localhost:80x", "localhost:80@evil.example", "[::1].evil.example", "[localhost]", "evil@x.localhost", "a b.localhost", "127.0.0.010", NULL};
+    static const char *const HERE[] = {"localhost", "LOCALHOST:8080", "app.localhost", "127.0.0.1", "127.8.9.10:80", "[::1]", "[::1]:80", "localhost:65535", "::1", NULL};
+    static const char *const NOT[] = {"", ":80", "[]", "[::1", "evil.example", "localhost.evil.example", "evillocalhost", ".localhost", "127.evil.example", "127.0.0.1.evil.example", "192.168.1.5", "0.0.0.0", "localhost:80x", "localhost:123456", "localhost:", "localhost:80@evil.example", "[::1].evil.example", "[localhost]", "evil@x.localhost", "a b.localhost", "127.0.0.010", NULL};
     for (int i = 0; HERE[i]; i++) CHECK(lyn_is_local_host(HERE[i]), HERE[i]);
     for (int i = 0; NOT[i]; i++) CHECK(!lyn_is_local_host(NOT[i]), NOT[i]);
     /* The name that LYN_STUDIO_HOSTS and LYN_ADMIN_HOSTS are compared with */

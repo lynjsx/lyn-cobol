@@ -36,7 +36,8 @@
 - **`LYN-DB-EXEC` with more than one statement** runs none of them: `RETURN-CODE` is -1, and the log says why. It used
   to run the first and leave out the others without a word. `LYN-DB-EXEC-SCRIPT` runs several.
 - **Numbers** that a `BINARY-LONG` can't hold: `LYN-RPC-ARG-INT` makes the call fail with 422 and "The number ... is too
-  large". It used to give the program another number. Read larger ones with `LYN-RPC-ARG-STR`.
+  large". It used to give the program another number. Read larger ones with `LYN-RPC-ARG-STR`. `LYN-QUERY-INT` and
+  `LYN-PARAM-INT` give 0 for such a number: `LYN-QUERY-GET` and `LYN-PARAM-GET` give its text.
 - **Prefilled fields:** a `<textarea value={...}>` in a condition or a row was empty as soon as the page had loaded; it
   keeps its text now. What a visitor typed before the page's JavaScript ran [stays](forms.md), in an `<input>` too.
 - **Rows with a `key`** keep the focus when they move. A component whose code fails doesn't stop the others.
@@ -74,5 +75,7 @@
 - **Schedules:** a program that ended the server's process isn't started again in the same minute.
 - **CRUD pages** that Studio writes leave out columns with passwords, tokens and other secrets. Pages it wrote before
   are your files: look whether one shows such a column.
+- **Two pages for the same addresses** (`ui/pages/x/[id].lyncb` and `ui/pages/x/[slug].lyncb`) are an error that names
+  both. Only one of them ever answered: delete the other.
 - **Studio's demos** of other repositories run only where the system can confine them: [what they may
   do](studio.md#demos-of-others).

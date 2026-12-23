@@ -428,13 +428,30 @@ static const char *file_of(const LynApp *app, const char *component) {
     return lyn_paths_rel(app->paths, lyn_obj_get_str(lyn_arr_get(r->line_map, 0), "file", ""));
 }
 
+/* Do both take the same addresses: is one the other with other names between the brackets? /x/[id], /x/{slug} and /x/:nr do */
+static bool same_addresses(const char *a, const char *b) {
+    for (;;) {
+        size_t n = strcspn(a, "/"), m = strcspn(b, "/");
+        #define ANY(p, len) (((len) > 1 && (p)[0] == ':') || ((len) > 2 && (((p)[0] == '[' && (p)[(len) - 1] == ']') || ((p)[0] == '{' && (p)[(len) - 1] == '}'))))
+        if (!(ANY(a, n) && ANY(b, m)) && (n != m || strncmp(a, b, n) != 0)) return false;
+        #undef ANY
+        a += n;
+        b += m;
+        if (!*a || !*b) return *a == *b;
+        a++;
+        b++;
+    }
+}
+
 static void add_route(LynApp *app, LynVal *errors, const char *path, const LynVal *comp, const char *file) {
     const char *name = lyn_obj_get_str(comp, "name", "");
     for (size_t i = 0; i < lyn_arr_len(app->routes); i++) {
         LynVal *r = lyn_arr_get(app->routes, i);
-        if (strcmp(lyn_obj_get_str(r, "path", ""), path) != 0) continue;
-        char msg[PATH_MAX + 512];
-        snprintf(msg, sizeof(msg), "%s in %s already has the address %s", lyn_obj_get_str(r, "component", ""), file_of(app, lyn_obj_get_str(r, "component", "")), path);
+        const char *had = lyn_obj_get_str(r, "path", "");
+        if (!same_addresses(had, path)) continue;
+        char msg[PATH_MAX + 1600];
+        snprintf(msg, sizeof(msg), "%s in %s already has the address %.500s", lyn_obj_get_str(r, "component", ""), file_of(app, lyn_obj_get_str(r, "component", "")), had);
+        if (strcmp(had, path) != 0) snprintf(msg + strlen(msg), sizeof(msg) - strlen(msg), ", which takes everything that %.500s takes: only one of the two would ever answer", path);
         add_error(errors, "ROUTE", file, 1, msg);
         return;
     }

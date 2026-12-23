@@ -887,12 +887,13 @@ static void api_queue_change(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp, 
     if (!app->db) { fail(app, resp, 400, "Database is not connected"); return; }
     char wrong[160] = "";
     bool all = lyn_body_flag(lyn_body(rc->req), "all", wrong, sizeof(wrong));
-    int64_t id = lyn_body_int(lyn_body(rc->req), "id", 0, 1, wrong, sizeof(wrong));
+    int64_t id = lyn_body_int(lyn_body(rc->req), "id", -1, 0, wrong, sizeof(wrong));
     if (*wrong) { fail(app, resp, 422, wrong); return; }
-    if (!all && id <= 0) { fail(app, resp, 400, "Specify a failed job id or all=true"); return; }
+    if (!all && id < 0) { fail(app, resp, 400, "Specify a failed job id or all=true"); return; }
     if (unreadable(app, resp)) return;
-    int64_t n = !has_table(app, "lyn_jobs") ? 0 : retry ? lyn_queue_retry(&app->queue, all ? 0 : id) : lyn_queue_forget(&app->queue, all ? 0 : id);
-    if (n == 0 && app->db->last_err[0]) { fail(app, resp, 500, app->db->last_err); return; }
+    int64_t n = (!all && id == 0) || !has_table(app, "lyn_jobs") ? 0 : /* (to the queue 0 means all; a job has no such number) */
+                retry ? lyn_queue_retry(&app->queue, all ? 0 : id) : lyn_queue_forget(&app->queue, all ? 0 : id);
+    if (n == 0 && (all || id > 0) && app->db->last_err[0]) { fail(app, resp, 500, app->db->last_err); return; }
     if (!all && n == 0) {
         snprintf(wrong, sizeof(wrong), "There is no failed job %lld: it was retried or removed already", (long long)id);
         fail(app, resp, 404, wrong);

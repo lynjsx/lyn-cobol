@@ -554,7 +554,8 @@ static void data_names(const CrudField *f, int nf, char var[][90]) {
     }
 }
 
-static char *crud_source(const char *comp, const char *table, const CrudField *f, int nf, bool virt, bool auth, const CrudId *id) {
+/* left_out: the columns that every row must have and this page doesn't, in words ("" for none) */
+static char *crud_source(const char *comp, const char *table, const CrudField *f, int nf, bool virt, bool auth, const CrudId *id, const char *left_out) {
     char up[80], title[96], var[32][90], col[72];
     upper_dash(table, up, sizeof(up));
     studly(table, title, sizeof(title));
@@ -568,6 +569,7 @@ static char *crud_source(const char *comp, const char *table, const CrudField *f
         "*> @Namespace(\"App.Pages\")\n"
         "*> /%s: the rows of the table %s, a form that adds one and Delete on each row.\n"
         "*> Made by Lyn Studio's CRUD generator: it is the app's own file now, change it as you like.\n", table, table);
+    lynbuf_puts(&b, left_out);
     if (auth) lynbuf_puts(&b, "*> @Auth\n");
     lynbuf_appendf(&b,
         "       IDENTIFICATION DIVISION.\n"
@@ -682,14 +684,15 @@ static char *crud_source(const char *comp, const char *table, const CrudField *f
     return lynbuf_steal(&b);
 }
 
-/* The columns a page of the table edits: not its id, passwords, tokens and other secrets, nor when a row was made */
-static int table_fields(LynDb *db, const char *table, CrudField *out, int max) {
+/* The columns a page of the table edits: not its id, nor when a row was made; passwords, tokens and other secrets only when
+ * the developer names the fields (all) */
+static int table_fields(LynDb *db, const char *table, CrudField *out, int max, bool all) {
     LynVal *cols = lyn_db_table_info(db, table);
     int n = 0;
     for (size_t i = 0; i < lyn_arr_len(cols) && n < max; i++) {
         const LynVal *c = lyn_arr_get(cols, i);
         const char *name = lyn_obj_get_str(c, "name", ""), *t = lyn_obj_get_str(c, "type", "");
-        if (strcmp(name, "id") == 0 || !ident(name) || lyn_obj_get_int(c, "pk", 0) || lyn_db_is_secret_column(name) ||
+        if (strcmp(name, "id") == 0 || !ident(name) || lyn_obj_get_int(c, "pk", 0) || (!all && lyn_db_is_secret_column(name)) ||
             strcmp(name, "created_at") == 0 || strcmp(name, "updated_at") == 0) continue;
         snprintf(out[n].name, sizeof(out[n].name), "%s", name);
         snprintf(out[n].type, sizeof(out[n].type), "%s", lyn_strncasecmp(t, "INT", 3) == 0 ? "int"
@@ -698,6 +701,23 @@ static int table_fields(LynDb *db, const char *table, CrudField *out, int max) {
     }
     lyn_free(cols);
     return n;
+}
+
+/* A comment that names the secret columns which can't be NULL and aren't among the page's fields */
+static void secrets_left_out(LynDb *db, const char *table, const CrudField *f, int nf, LynBuf *out) {
+    LynVal *cols = lyn_db_table_info(db, table);
+    for (size_t i = 0; i < lyn_arr_len(cols); i++) {
+        const LynVal *c = lyn_arr_get(cols, i), *preset = lyn_obj_get(c, "dflt_value");
+        const char *name = lyn_obj_get_str(c, "name", "");
+        bool here = !lyn_db_is_secret_column(name) || !lyn_obj_get_int(c, "notnull", 0);
+        for (int k = 0; k < nf && !here; k++) here = lyn_strcasecmp(f[k].name, name) == 0;
+        if (here) continue;
+        lynbuf_puts(out, "*> Not on this page: ");
+        for (const char *p = name; *p; p++) lynbuf_putc(out, (unsigned char)*p < ' ' || *p == 127 ? '?' : *p); /* (a name may have a line break) */
+        lynbuf_puts(out, !preset || preset->type == LYN_NULL ? ", a secret that every row must have (NOT NULL): adding a row fails until the program below makes its value.\n"
+                                                             : ", a secret (NOT NULL): a new row gets the default of its column.\n");
+    }
+    lyn_free(cols);
 }
 
 /* The table that a model or table name means: the name itself, else what the model's table would be called, else the singular
@@ -780,6 +800,7 @@ static void crud(LynApp *app, const LynVal *b, const char *model, const char *sp
     if (!app->paths->pages[0]) { fail(app, resp, 422, "This project has no pages folder (lyn.json \"pages\": false)"); return; }
     /* The table: the name as it is when there is one, else made from the model's name */
     char table[80];
+    if (app->db && lyn_db_unreadable(app->db)) { fail(app, resp, 500, app->db->last_err); return; } /* it isn't known which tables there are */
     bool exists = find_table(app, model, table, sizeof(table));
     if (lyn_strncasecmp(table, "lyn_", 4) == 0 || lyn_strncasecmp(table, "_lyn_", 5) == 0) { fail(app, resp, 422, "The tables whose names start with lyn_ belong to Lyn"); return; }
     if (table[0] == '_' || table[strlen(table) - 1] == '_' || lyn_db_is_keyword(table)) { /* its name is part of a program's and of the SQL */
@@ -790,7 +811,7 @@ static void crud(LynApp *app, const LynVal *b, const char *model, const char *sp
     CrudId id = {0};
     if (exists && !crud_id_of(app->db, table, &id, err, sizeof(err))) { fail(app, resp, 422, err); return; }
     CrudField fields[32], given[32];
-    int nf = exists ? table_fields(app->db, table, fields, 32) : 0;
+    int nf = exists ? table_fields(app->db, table, fields, 32, *spec != '\0') : 0;
     if (*spec) {
         int ng = parse_fields(spec, given, 32, err, sizeof(err));
         if (ng < 0) { fail(app, resp, 422, err); return; }
@@ -832,7 +853,11 @@ static void crud(LynApp *app, const LynVal *b, const char *model, const char *sp
         fail(app, resp, 409, err);
         return;
     }
-    char *src = crud_source(comp, table, fields, nf, virt, auth, &id);
+    LynBuf left;
+    lynbuf_init(&left);
+    if (exists) secrets_left_out(app->db, table, fields, nf, &left);
+    char *src = crud_source(comp, table, fields, nf, virt, auth, &id, left.data ? left.data : "");
+    lynbuf_free(&left);
     LynVal *names = components_of(src, "crud" LYN_EXT, err, sizeof(err));
     int status = 500;
     bool ok = names != NULL && write_new(app, app->paths->pages, comp, src, force, path, sizeof(path), &status, err, sizeof(err));
@@ -900,7 +925,7 @@ static LynFetcher g_fetch = curl_fetch;
 void lyn_remote_set_fetcher(LynFetcher f) { g_fetch = f ? f : curl_fetch; }
 LynFetcher lyn_remote_fetcher(void) { return g_fetch; }
 
-/* GET url with curl (https only, no redirects: a file and its commit come from GitHub itself or not at all); the
+/* GET url with curl (without the user's own settings, https only, no redirects: a file and its commit come from GitHub itself or not at all); the
  * HTTP status, 0 when there was no answer */
 static int curl_fetch(const char *url, LynBuf *out) {
     int fd[2];
@@ -914,7 +939,7 @@ static int curl_fetch(const char *url, LynBuf *out) {
         if (null >= 0) dup2(null, 2);
         char maxsize[32];
         snprintf(maxsize, sizeof(maxsize), "%d", REMOTE_MAX_BYTES);
-        char *const argv[] = {"curl", "-sS", "--proto", "=https", "--max-time", "8", "--max-filesize", maxsize,
+        char *const argv[] = {"curl", "-q", "-sS", "--proto", "=https", "--max-time", "8", "--max-filesize", maxsize,
                               "-H", "User-Agent: lyn-studio", "-H", "Accept: application/vnd.github+json",
                               "-w", "\n%{http_code}", (char *)url, NULL};
         execvp("curl", argv);
