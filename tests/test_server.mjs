@@ -107,6 +107,18 @@ try {
     const told = await raw(s, Buffer.concat([Buffer.from(head), Buffer.alloc(mb * 1048576, 'a=1&')]));
     check(status(told) === want && told.endsWith('413 Payload Too Large\n') && Date.now() - t < 5000, `${what} of ${mb} MB to an address that isn't there: the answer arrives whole`, `${Date.now() - t} ms ${told.slice(0, 200)}`);
   }
+  // the same over a slow line, by somebody who reads the answer only when all is sent, as browsers do
+  {
+    const c = net.connect(s.port, '127.0.0.1');
+    let told = '', broke = '';
+    c.on('error', e => broke = e.code);
+    const over = new Promise(r => c.on('close', r));
+    c.write(`POST /nowhere HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 3000000\r\n\r\n`);
+    for (let i = 0; i < 30 && !broke; i++) { c.write(Buffer.alloc(100000, 'a')); await sleep(100); }
+    c.on('data', d => told += d);
+    await over;
+    same([broke, status(told)], ['', 413], 'a refused body that takes three seconds to send: the answer arrives');
+  }
   same(status(await raw(s, get('GET / HTTP/1.1', `X-A: ${'a'.repeat(2000000)}\r\n`))), 431, 'headers of 2 MB: the answer arrives too');
   // a form of the greatest size, each name a new one
   let names = '';

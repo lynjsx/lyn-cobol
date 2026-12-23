@@ -34,6 +34,7 @@
 #define HEAD_SECONDS      10
 #define BODY_SECONDS      60
 #define SEND_SECONDS      60
+#define LINGER_SECONDS    10                    /* for the rest of a request that is refused already */
 #define STREAM_SECONDS    300                   /* then the browser connects again */
 #define THREAD_STACK      (8 * 1024 * 1024)     /* macOS gives a thread 512 KB, too little for deep pages */
 
@@ -440,13 +441,14 @@ static void send_error(int fd, int status) {
 }
 
 /* Closing a socket with unread bytes in it makes the system drop the answer on its way out: say
- * "that was all", then read for a moment before closing. */
+ * "that was all", then read on for as long as the other side is still sending, within limits, before closing. */
 static void close_gently(int fd) {
     char sink[8192];
     shutdown(fd, SHUT_WR);
-    int64_t deadline = now_ms() + 1000;
-    for (size_t total = 0; total < 4 * 1024 * 1024;) {
-        ssize_t n = read_some(fd, sink, sizeof(sink), deadline);
+    int64_t end = now_ms() + LINGER_SECONDS * 1000;
+    for (size_t total = 0; total < MAX_UPLOAD + 16 * 1024 * 1024;) {
+        int64_t quiet = now_ms() + 1000; /* nothing for a second: it isn't sending any more */
+        ssize_t n = read_some(fd, sink, sizeof(sink), quiet < end ? quiet : end);
         if (n <= 0) break;
         total += (size_t)n;
     }
@@ -574,6 +576,9 @@ static void *accept_loop(void *arg) {
             static const char busy[] = "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nRetry-After: 2\r\nContent-Length: 0\r\n\r\n";
             ssize_t ignored = send(fd, busy, sizeof(busy) - 1, 0);
             (void)ignored;
+            shutdown(fd, SHUT_WR);
+            char sink[8192];
+            for (int i = 0; i < 8 && recv(fd, sink, sizeof(sink), 0) > 0; i++) { } /* what is there: closing with it unread would take the answer back */
             close(fd);
             atomic_fetch_sub(&srv->connections, 1);
             continue;

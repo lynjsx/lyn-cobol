@@ -5424,6 +5424,22 @@ static void test_lowercase_folders(void) {
     rm_rf(TMP "/lower");
 }
 
+/* A server that should refuse to start, for 60 seconds at most: one that does start would hold the tests up for ever */
+static int refuses(const char *args, const char *out) {
+    pid_t pid = fork();
+    if (pid == 0) {
+        char cmd[700];
+        snprintf(cmd, sizeof(cmd), "exec bin/lyncb serve %s > %s 2>&1", args, out);
+        alarm(60);
+        execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
+        _exit(127);
+    }
+    int st = 0;
+    if (pid < 0 || waitpid(pid, &st, 0) != pid) return 0;
+    if (WIFSIGNALED(st)) printf("  (lyncb serve %s runs: stopped)\n", args);
+    return WIFEXITED(st) && WEXITSTATUS(st) != 0 && WEXITSTATUS(st) != 127;
+}
+
 /* A port that is taken, and a "port" in lyn.json that isn't one: lyncb serve says so and stops */
 static void test_ports(void) {
     printf("[21] ports\n");
@@ -5439,8 +5455,8 @@ static void test_ports(void) {
     lyn_mkdir_p(TMP "/serve");
     put(TMP "/serve/.env", "APP_KEY=0123456789abcdef0123456789abcdef0123456789abcdef\n");
     char cmd[600];
-    snprintf(cmd, sizeof(cmd), "bin/lyncb serve " TMP "/serve --port %d > " TMP "/serve.out 2>&1", port);
-    CHECK(system(cmd) != 0, "lyncb serve on a port that is taken fails");
+    snprintf(cmd, sizeof(cmd), TMP "/serve --port %d", port);
+    CHECK(refuses(cmd, TMP "/serve.out"), "lyncb serve on a port that is taken fails");
     char *out = slurp(TMP "/serve.out");
     CHECK(out && strstr(out, "in use"), "and says why: %s", out ? out : "");
     free(out);
@@ -5448,12 +5464,12 @@ static void test_ports(void) {
     static const char *const BAD[] = {"{\"port\": \"x\"}", "{\"port\": 80.5}", "{\"port\": [8080]}", "{\"port\": 70000}", "{\"port\": -1}", NULL};
     for (int i = 0; BAD[i]; i++) {
         put(TMP "/serve/lyn.json", BAD[i]);
-        CHECK(system("bin/lyncb serve " TMP "/serve > " TMP "/serve.out 2>&1") != 0, "lyn.json %s: lyncb serve stops", BAD[i]);
+        CHECK(refuses(TMP "/serve", TMP "/serve.out"), "lyn.json %s: lyncb serve stops", BAD[i]);
         out = slurp(TMP "/serve.out");
         CHECK(out && strstr(out, "\"port\" in lyn.json is not a port"), "and says so: %s", out ? out : "");
         free(out);
     }
-    CHECK(system("bin/lyncb serve " TMP "/serve --port abc > " TMP "/serve.out 2>&1") != 0, "--port abc stops");
+    CHECK(refuses(TMP "/serve --port abc", TMP "/serve.out"), "--port abc stops");
     rm_rf(TMP "/serve");
 }
 
@@ -5587,7 +5603,7 @@ static void test_json_past_field(void) {
     r = call_fn(a, "ADD-ROW", "[\"a text of more than forty characters, so the list is full\"]");
     CHECK(strstr(r.body, "refused") != NULL, "values that don't: the statement doesn't run, and its result says so: %s", r.body);
     done(&r);
-    LynVal *row = lyn_db_query_one(a->db, "SELECT (SELECT group_concat(a || '/' || b) FROM two) AS two, (SELECT group_concat(payload) FROM lyn_jobs) AS jobs", NULL);
+    LynVal *row = lyn_db_query_one(a->db, "SELECT (SELECT group_concat(COALESCE(a, 'NULL') || '/' || COALESCE(b, 'NULL')) FROM two) AS two, (SELECT group_concat(payload) FROM lyn_jobs) AS jobs", NULL);
     CHECK(strcmp(lyn_obj_get_str(row, "two", ""), "a short one/role") == 0, "one row, whole: %s", lyn_obj_get_str(row, "two", ""));
     CHECK(strcmp(lyn_obj_get_str(row, "jobs", ""), "{\"text\":\"a short one\",\"b\":\"c\"}") == 0, "one job, whole: %s", lyn_obj_get_str(row, "jobs", ""));
     lyn_free(row);
