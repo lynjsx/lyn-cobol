@@ -70,6 +70,13 @@ const files = {
            CALL "LYN-CSV-FROM-QUERY" USING "SELECT 1" WS-ARGS WS-ROW
            CALL "LYN-JSON-SET-TEXT" USING WS-OUT "csv" WS-ROW
            CALL "LYN-RES-JSON" USING WS-OUT${back}`, '*> @Endpoint(GET, "/api/short")\n'),
+    program('WHOLE', '       01 WS-Q               BINARY-LONG VALUE 7.\n       01 WS-P               BINARY-LONG VALUE 7.\n       01 WS-L               BINARY-DOUBLE VALUE 0.\n       01 WS-OUT             PIC X(200)  VALUE "{}".', `           CALL "LYN-QUERY-INT" USING "q" WS-Q
+           CALL "LYN-PARAM-INT" USING "p" WS-P
+           MOVE WS-Q TO WS-L
+           CALL "LYN-JSON-SET-INT" USING WS-OUT "q" WS-L
+           MOVE WS-P TO WS-L
+           CALL "LYN-JSON-SET-INT" USING WS-OUT "p" WS-L
+           CALL "LYN-RES-JSON" USING WS-OUT${back}`, '*> @Endpoint(GET, "/api/whole/{p}")\n'),
     program('FILL', none, `           CALL "LYN-DB-EXEC" USING "BEGIN" "[]"
            CALL "LYN-DB-EXEC" USING "INSERT INTO odd VALUES (1, ?, 'x', ?, NULL)" '["fill-bytes-1","fill-token-2"]'
            CALL "LYN-DB-EXEC" USING "INSERT INTO odd (text) VALUES (?)" '["fill-shown-3"]'
@@ -139,6 +146,9 @@ try {
   /* ---------------- values that their field cut ---------------- */
   same([(await ask(s, '/api/short')).json, (await sql(dir, 'SELECT COUNT(*) FROM empty_one')).out.trim()], [{ changed: -1, row: '', n: 0, rows: '[]', csv: '' }, '0'], 'a list of values that isn\'t whole: the statement doesn\'t run, and doesn\'t write NULL');
   check(s.log.includes('The values of "INSERT INTO empty_one VALUES (?)" aren\'t whole JSON, so it didn\'t run'), 'and the log says why', s.log.slice(-600));
+
+  for (const [n, want] of [['2147483647', 2147483647], ['-2147483648', -2147483648], ['2147483648', 0], ['4294967297', 0], ['-4294967295', 0], ['99999999999999999999', 0]])
+    same((await ask(s, `/api/whole/${n}?q=${n}`)).json, { q: want, p: want }, `${n} in an address: a number that a BINARY-LONG can't hold isn't another row's`);
 
   /* ---------------- jobs ---------------- */
   await post('db/query', { sql: 'UPDATE lyn_jobs SET max_attempts = 1, available_at = 0; UPDATE lyn_jobs SET id = 9007199254740993 WHERE id = 2', allowWrite: true });

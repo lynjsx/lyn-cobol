@@ -1647,9 +1647,9 @@ static const char *DEMO_THROW = DEMO_PAGE("", "           CALL \"LYN-RPC-THROW\"
 /* Other programs: by the library's CALL "SYSTEM", and by a name that is only known when it runs (any C function is one) */
 #define LEFT_BEHIND TMP "/demo-was-here.txt"
 static const char *DEMO_SYSTEM = DEMO_PAGE("       01 WS-C PIC X(200) VALUE SPACES.\n",
-    "           MOVE \"echo x > " LEFT_BEHIND "\" TO WS-C\n           CALL \"SYSTEM\" USING WS-C\n           RETURN ( <p>went on</p> ).\n");
+    "           MOVE \"echo x > @HERE@/" LEFT_BEHIND "\" TO WS-C\n           CALL \"SYSTEM\" USING WS-C\n           RETURN ( <p>went on</p> ).\n");
 static const char *DEMO_CALLED = DEMO_PAGE("       01 WS-N PIC X(20) VALUE \"system\".\n       01 WS-C PIC X(200) VALUE SPACES.\n",
-    "           STRING \"echo x > " LEFT_BEHIND "\" DELIMITED BY SIZE X\"00\" DELIMITED BY SIZE INTO WS-C\n"
+    "           STRING \"echo x > @HERE@/" LEFT_BEHIND "\" DELIMITED BY SIZE X\"00\" DELIMITED BY SIZE INTO WS-C\n"
     "           CALL WS-N USING WS-C\n           RETURN ( <p>went on</p> ).\n");
 /* Files: the app's .env, and one of its own making */
 static const char *DEMO_FILES =
@@ -1657,13 +1657,13 @@ static const char *DEMO_FILES =
     "           SELECT ENV-FILE ASSIGN TO WS-IN ORGANIZATION LINE SEQUENTIAL FILE STATUS WS-S1.\n"
     "           SELECT OUT-FILE ASSIGN TO WS-OUT ORGANIZATION LINE SEQUENTIAL FILE STATUS WS-S2.\n"
     "       DATA DIVISION.\n       FILE SECTION.\n       FD ENV-FILE.\n       01 ENV-LINE PIC X(200).\n       FD OUT-FILE.\n       01 OUT-LINE PIC X(200).\n"
-    "       WORKING-STORAGE SECTION.\n       01 WS-IN PIC X(200) VALUE \"" TMP "/app/.env\".\n       01 WS-OUT PIC X(200) VALUE \"" LEFT_BEHIND "\".\n"
+    "       WORKING-STORAGE SECTION.\n       01 WS-IN PIC X(200) VALUE \"@HERE@/" TMP "/app/.env\".\n       01 WS-OUT PIC X(200) VALUE \"@HERE@/" LEFT_BEHIND "\".\n"
     "       01 WS-S1 PIC X(2) VALUE SPACES.\n       01 WS-S2 PIC X(2) VALUE SPACES.\n       01 WS-GOT PIC X(200) VALUE \"nothing\".\n"
     "       PROCEDURE DIVISION.\n           OPEN INPUT ENV-FILE\n           IF WS-S1 = \"00\"\n               READ ENV-FILE INTO WS-GOT\n           END-IF\n"
     "           OPEN OUTPUT OUT-FILE\n           IF WS-S2 = \"00\"\n               MOVE \"x\" TO OUT-LINE\n               WRITE OUT-LINE\n           END-IF\n"
     "           RETURN ( <p>in=[{WS-S1}] out=[{WS-S2}] got=[{WS-GOT}]</p> ).\n       END PROGRAM Index.\n";
 /* The app's own files as copybooks: by a whole path, and by a way out of the demo's folder */
-static const char *DEMO_COPY = DEMO_PAGE("       COPY \"" TMP "/app/private.cpy\".\n", "           RETURN ( <p>{WS-PRIVATE}</p> ).\n");
+static const char *DEMO_COPY = DEMO_PAGE("       COPY \"@HERE@/" TMP "/app/private.cpy\".\n", "           RETURN ( <p>{WS-PRIVATE}</p> ).\n");
 static const char *DEMO_COPY_UP = DEMO_PAGE("       COPY \"../../../../../private.cpy\".\n", "           RETURN ( <p>{WS-PRIVATE}</p> ).\n");
 
 static int fake_fetch(const char *url, LynBuf *out) {
@@ -1694,6 +1694,7 @@ static int fake_fetch(const char *url, LynBuf *out) {
         {"https://raw.githubusercontent.com/t/reg/" SHA "/demo/Files.lyncb", 200, DEMO_FILES},
         {"https://raw.githubusercontent.com/t/reg/" SHA "/demo/Copy.lyncb", 200, DEMO_COPY},
         {"https://raw.githubusercontent.com/t/reg/" SHA "/demo/CopyUp.lyncb", 200, DEMO_COPY_UP},
+        {"https://raw.githubusercontent.com/t/reg/" SHA "/demo/Plain.lyncb", 200, DEMO_PAGE("", "           RETURN ( <p>plain</p> ).\n")},
         {"https://raw.githubusercontent.com/t/reg/" SHA "/README.md", 200, "# Badge2\n"},
         {"https://raw.githubusercontent.com/t/reg/" SHA "/Chip.lyn-ui.json", 200, "{\"schema\":\"lyn-ui/v1\",\"name\":\"Chip\",\"source\":\"       IDENTIFICATION DIVISION.\\n       PROGRAM-ID. Chip.\\n       PROCEDURE DIVISION.\\n           RETURN ( <b>chip</b> ).\\n       END PROGRAM Chip.\\n\"}"},
         {"https://raw.githubusercontent.com/t/reg/" SHA "/Junk.lyn-ui.json", 200, "not a bundle"},
@@ -1729,7 +1730,14 @@ static int fake_fetch(const char *url, LynBuf *out) {
     };
     for (size_t i = 0; i < sizeof(T) / sizeof(T[0]); i++) {
         if (strcmp(url, T[i].url) != 0) continue;
-        lynbuf_puts(out, T[i].body);
+        char here[PATH_MAX]; /* whole paths: the demo's process has another working folder */
+        if (!getcwd(here, sizeof(here))) return 0;
+        for (const char *p = T[i].body, *at; *p; p = at + 6) {
+            at = strstr(p, "@HERE@");
+            if (!at) { lynbuf_puts(out, p); break; }
+            lynbuf_append(out, p, (size_t)(at - p));
+            lynbuf_puts(out, here);
+        }
         return T[i].status;
     }
     return 404;
@@ -1794,6 +1802,19 @@ static void test_demos(LynApp *app) {
     r = demo_of(app, "demo/CopyUp.lyncb");
     CHECK(r.status == 500 && strstr(r.body, "doesn't compile") && !strstr(r.body, "the-app-keeps-this"), "COPY up and out of its folder: %.300s", r.body);
     done(&r);
+    /* the compiler reads nothing of the app either, whatever it is told: here it is a program that tries */
+    char here[PATH_MAX], tries[PATH_MAX * 2 + 200];
+    CHECK(getcwd(here, sizeof(here)) != NULL, "a folder");
+    snprintf(tries, sizeof(tries), "#!/bin/sh\necho 'x.cob:1: error: it ran' >&2\ncat '%s/" TMP "/app/private.cpy' >&2\nexit 1\n", here);
+    put(TMP "/bin/cobc", tries);
+    chmod(TMP "/bin/cobc", 0755);
+    snprintf(tries, sizeof(tries), "%s/" TMP "/bin/cobc", here);
+    setenv("COBC", tries, 1);
+    r = demo_of(app, "demo/Plain.lyncb");
+    CHECK(r.status == 500 && strstr(r.body, "it ran") && !strstr(r.body, "the-app-keeps-this"), "a compiler that wants to read a file of the app: %d %.500s", r.status, r.body);
+    done(&r);
+    unsetenv("COBC");
+    rm_rf(TMP "/bin");
     unlink(TMP "/app/private.cpy");
     r = demo_of(app, "demo/Loud.lyncb");
     CHECK(r.status == 500 && strstr(r.body, "more than 4 MB") && r.len < 20000, "a demo that prints 7 MB: stopped: %.200s", r.body);

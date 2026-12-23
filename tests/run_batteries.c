@@ -284,6 +284,7 @@ static void test_mail(void) {
     size_t before = s.heard.len;
     CHECK(!lyn_mailer_send(&m, "shop@example.com", "ann@example.com\r\nRCPT TO:<bob@example.com>", "x", "y", false), "no line ends in an address");
     CHECK(!lyn_mailer_send(&m, "shop@example.com", "ann@example.com> <bob@example.com", "x", "y", false), "no second address");
+    CHECK(!lyn_mailer_send(&m, "shop@example.com", "Ann <ann@example.com> ben@example.com", "x", "y", false), "nothing behind the address");
     CHECK(!lyn_mailer_send(&m, "shop@example.com", "ann@example.com", "x\r\nBcc: bob@example.com", "y", false), "no line ends in the subject");
     CHECK(!lyn_mailer_send(&m, "shop@example.com", "nobody", "x", "y", false), "an address has an @");
     CHECK(s.heard.len == before, "and none of those reached the relay");
