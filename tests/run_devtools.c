@@ -1284,6 +1284,20 @@ static void test_studio_db(LynApp *app) {
     r = go(app, "POST", "/_lyn/studio/api/db/query", "{\"sql\":\"INSERT INTO nope VALUES (1)\",\"allowWrite\":1}", NULL, STUDIO);
     CHECK(r.status == 500 && *err_of(&r), "a write that fails: 500: %s", r.body);
     done(&r);
+    static const struct { const char *sql; int status; const char *says; } LEFT[] = {
+        {"BEGIN", 422, "rolled back"}, {"BEGIN IMMEDIATE; UPDATE teas SET price = 77", 422, "rolled back"},
+        {"SAVEPOINT s; UPDATE teas SET price = 77", 422, "rolled back"}, {"BEGIN; UPDATE teas SET price = 77; NONSENSE", 500, "syntax error"},
+        {"BEGIN; UPDATE teas SET price = 77; ROLLBACK", 200, "statement"}, {"BEGIN; UPDATE teas SET price = 3; COMMIT", 200, "statement"}, {NULL, 0, NULL}};
+    for (int i = 0; LEFT[i].sql; i++) {
+        char b[160];
+        snprintf(b, sizeof(b), "{\"sql\":\"%s\",\"allowWrite\":true}", LEFT[i].sql);
+        r = go(app, "POST", "/_lyn/studio/api/db/query", b, NULL, STUDIO);
+        CHECK(r.status == LEFT[i].status && strstr(r.body, LEFT[i].says), "a transaction that isn't ended, %s: %d (%d %s)", LEFT[i].sql, LEFT[i].status, r.status, r.body);
+        done(&r);
+        n = lyn_db_query_one(app->db, "SELECT COUNT(*) AS n FROM teas WHERE price = 77", NULL);
+        CHECK(lyn_obj_get_int(n, "n", -1) == 0, "nothing of it is kept: %s", LEFT[i].sql);
+        lyn_free(n);
+    }
 
     /* without a database (this port always has one, in memory without "database": the guard is still tested) */
     LynDb *db = app->db;

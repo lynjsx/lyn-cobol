@@ -688,9 +688,9 @@ static void api_db_query(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp) {
         return;
     }
     int64_t affected = 0;
-    bool ok = lyn_db_run_sql(app->db, sql, &affected, why, sizeof(why));
+    bool left_open = false, ok = lyn_db_run_sql(app->db, sql, &affected, &left_open, why, sizeof(why));
     free(sql);
-    if (!ok) { fail(app, resp, 500, why); return; }
+    if (!ok) { fail(app, resp, left_open ? 422 : 500, why); return; }
     LynVal *o = lyn_obj();
     lyn_obj_set_str(o, "type", "statement");
     lyn_obj_set_int(o, "affected", affected);

@@ -32,7 +32,7 @@ sites and to visitors who come [through a tunnel or proxy](security.md#in-develo
 - **Rows**: 25 a page, without the columns of passwords, tokens and other secrets. `lyn_sessions` isn't shown.
   For scripts, `/_lyn/studio/api/db?table=users` still gives the tables and the first 100 rows of one, the same way.
 - **SQL**: one statement that only reads runs read-only, for 10 seconds at most, and shows its first 200 rows.
-  Anything else runs only with **Allow write queries** ticked, and is stopped after 10 seconds too.
+  Anything else runs only with **Allow write queries** ticked, and is stopped after 10 seconds too. A transaction that it begins and doesn't end is rolled back.
 - **Profiler**: what is secret shows as `••••••••`: values under names such as `password`, `token`, `api_key`,
   `secret`, `ssn` or `pin`; the arguments of a function whose `@Params` name is one of those (the browser sends them
   by position), and every text argument of a function that isn't there; these values again wherever they come back
