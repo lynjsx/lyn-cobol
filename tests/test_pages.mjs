@@ -1,0 +1,156 @@
+// Studio's and the Admin Console's pages, used as a person does: the cases are in tests/pages, which run the pages with what
+// this port really answers about an app that has something in every section. All of them run in the small DOM of dom.js, those of
+// activity.js once more in jsdom (`npm ci --ignore-scripts` in tests/pages), which reads and writes HTML as browsers do.
+//   node tests/test_pages.mjs
+import fs from 'node:fs';
+import path from 'node:path';
+import { ROOT, app, ask, check, done, hub, program, rpc, run, same, serve } from './lib.mjs';
+
+const PORT = Number(process.env.LYN_TEST_PORT || 5230), TMP = path.join(ROOT, 'build/tmp');
+const COMMIT = 'a1b2c3d4'.repeat(5), LIBRARY = 'components/Feedback/StatusBadge/', REPO = 'lynjsx/cobol-components';
+const RAW = `https://raw.githubusercontent.com/${REPO}/${COMMIT}/`;
+const none = '       01 WS-N               PIC 9(6)    VALUE 0.', back = '\n           GOBACK.', USE = '*> @Use("Shop.Components.Card")\n';
+const label = '       01 WS-LABEL           PIC X(40)   VALUE SPACES.';
+const github = hub('pages');
+github.tell({
+  [`https://api.github.com/repos/${REPO}/commits/main`]: [200, JSON.stringify({ sha: COMMIT })],
+  [`${RAW}registry.json`]: [200, JSON.stringify({ components: [{ name: 'StatusBadge', version: '1.1.0', category: 'Feedback', author: 'Jane Dev', website: 'https://janedev.example', contributedAt: '2026-12-10', description: 'A small pill', tags: ['badge', 'status'],
+    file: `${LIBRARY}component/StatusBadge.lyncb`, demo: `${LIBRARY}demo/Demo.lyncb`, docs: `${LIBRARY}docs/README.md`, faq: `${LIBRARY}faq/FAQ.md`, image: `${LIBRARY}preview.png` }] })],
+  [`${RAW}${LIBRARY}component/StatusBadge.lyncb`]: [200, program('StatusBadge', label, '           CALL "LYN-PROP-GET" USING "label" WS-LABEL\n           RETURN ( <span>{WS-LABEL}</span> ).')],
+  [`${RAW}${LIBRARY}demo/Demo.lyncb`]: [200, program('Demo', none, '           RETURN ( <StatusBadge label="Online" /> ).')],
+  [`${RAW}${LIBRARY}docs/README.md`]: [200, '# StatusBadge\n\nA **pill**.\n'],
+  [`${RAW}${LIBRARY}faq/FAQ.md`]: [200, '## Why?\n\nBecause.\n'],
+});
+const dir = app('pages', {
+  '.env': 'APP_NAME=Shop\nAPP_KEY=0123456789abcdef0123456789abcdef\nCACHE_DRIVER=file\nMAIL_FROM=Shop <shop@example.com>\n',
+  'ui/pages/Layout.lyncb': program('Layout', '       01 WS-CART            PIC 9(4)    VALUE 0 IS CONTEXT "cart".', '           RETURN ( <main><span>{WS-CART}</span>{children}</main> ).'),
+  'ui/pages/Index.lyncb': USE + [
+    program('Index', '       01 WS-CART            PIC 9(4)    VALUE 0 IS CONTEXT "cart".\n       01 WS-LEFT            PIC 9(4)    VALUE 1 IS STATE.\n       01 WS-SAVED           PIC X(20)   VALUE SPACES IS STATE.', '           RETURN ( <section><Card title="Cart"><button onClick={ADD 1 TO WS-CART}>Add {WS-LEFT}</button><button onClick={CALL "save_card" USING "x" WS-LEFT GIVING WS-SAVED}>{WS-SAVED}</button></Card></section> ).'),
+    program('save_card', '       01 WS-TITLE           PIC X(40)   VALUE SPACES.', `           CALL "LYN-RPC-ARG-STR" USING 1 WS-TITLE\n           CALL "LYN-RPC-RETURN-TEXT" USING WS-TITLE${back}`, '*> @Public\n*> @Admin(title="Save a card", type="action", group="Cards", confirm="Sure?", danger="true")\n*> @Params(title: string, copies: int)\n'),
+  ].join('\n'),
+  'ui/components/Card.lyncb': program('Card', '       01 WS-TITLE           PIC X(40)   VALUE SPACES.', '           CALL "LYN-PROP-GET" USING "title" WS-TITLE\n           RETURN ( <div permission="cards.view"><h2>{WS-TITLE}</h2>{children}</div> ).', '*> @Namespace("Shop.Components")\n'),
+  'ui/api/Cards.lyncb': [
+    program('CARDS', none, `           CALL "LYN-RES-JSON" USING '{"items":[{"id":1,"title":"One","n":5},{"id":2,"title":"Two","n":7}]}'${back}`, '*> @Endpoint(GET, "/api/cards")\n*> @Auth\n*> @Params(status: string)\n*> @Admin(title="All cards", type="table", group="Cards", columns="title, n", autoLoad="true")\n'),
+    program('IMPORT-CARDS', none, `           CALL "LYN-RPC-RETURN-JSON" USING '{"imported":2}'${back}`, '*> @Admin(title="Import cards", type="import", group="Cards", columns="title, n")\n*> @Params(rows: array)\n'),
+    program('CARD-NUMBERS', none, `           CALL "LYN-RPC-RETURN-JSON" USING '{"cards":2,"open":true}'${back}`, '*> @Admin(title="Numbers", type="stats", group="Reports", icon="chart", groupOrder=3)\n'),
+    program('REBUILD', none, `           CALL "LYN-RPC-RETURN-JSON" USING '{"ok":true}'${back}`, '*> @Admin(title="Rebuild the index", type="action", group="Maintenance")\n'),
+    program('CHARGE', none, `           CALL "LYN-RPC-RETURN-JSON" USING "1"${back}`, '*> @Service\n'),
+  ].join('\n'),
+  'ui/Work.lyncb': [
+    program('CHANNELS', '       01 WS-N               BINARY-DOUBLE VALUE 0.', `           CALL "LYN-DB-EXEC-SCRIPT" USING "CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, name TEXT, email TEXT, role TEXT, password TEXT);"
+           CALL "LYN-DB-SCALAR-INT" USING "SELECT COUNT(*) FROM users" "[]" WS-N
+           IF WS-N = 0
+               CALL "LYN-DB-EXEC-SCRIPT" USING
+                   "INSERT INTO users VALUES (1,'Ada','ada@example.com','admin','x'), (2,'Bob','bob@example.com','editor','x'), (3,'Cy','cy@example.com','viewer','x');"
+               CALL "LYN-PERM-GRANT-ROLE" USING "editors" "cards.view"
+           END-IF
+           CALL "LYN-LIVE-ALLOW" USING "orders" "public"
+           CALL "LYN-LIVE-ALLOW" USING "orders:*" "public"${back}`, '*> @Init\n'),
+    program('CLEAN-UP', none, `           CONTINUE${back}`, '*> @Scheduled("0 3 * * *")\n'),
+    program('REPORT', none, `           CALL "LYN-RPC-THROW" USING "No space left"${back}`, '*> @Scheduled("0 0 31 2 *")\n'),
+    program('ODD', none, `           CONTINUE${back}`, '*> @Scheduled("1 1 1 1 1")\n'),
+    program('FAILS', none, `           CALL "LYN-RPC-THROW" USING "No paper"${back}`, '*> @Job("fails")\n'),
+    program('COUNTS', '       01 WS-P               BINARY-LONG VALUE 50.', `           CALL "LYN-JOB-PROGRESS" USING WS-P "Half"${back}`, '*> @Job("counts")\n'),
+    program('START', '       01 WS-ID              BINARY-DOUBLE VALUE 0.', `           CALL "LYN-QUEUE-PUSH" USING "fails" '{"n":1}' WS-ID
+           CALL "LYN-QUEUE-PUSH" USING "counts" '{"n":2}' WS-ID
+           CALL "LYN-QUEUE-PUSH" USING "waits" '{"n":3}' WS-ID
+           CALL "LYN-DB-EXEC" USING "UPDATE lyn_jobs SET max_attempts = 1, available_at = available_at + CASE type WHEN 'waits' THEN 3600 ELSE 0 END" "[]"
+           CALL "LYN-CACHE-SET" USING "cards.all" "[1,2]" 60
+           CALL "LYN-CACHE-SET" USING "cards.kept" "[1]" 0${back}`, '*> @Endpoint(POST, "/api/start")\n'),
+    program('TELL', '       01 WS-OK              BINARY-LONG VALUE 0.', `           CALL "LYN-LIVE-EMIT" USING "orders" '{"id":1,"note":"</script>"}'
+           CALL "LYN-LIVE-EMIT" USING "job:17" "{}"
+           CALL "LYN-MAIL-SEND" USING "Ann <ann@example.com>" "Your order" "It is on its way: https://shop.example/reset?token=abc" WS-OK${back}`, '*> @Endpoint(POST, "/api/tell")\n'),
+    program('TELL-EVE', '       01 WS-OK              BINARY-LONG VALUE 0.', `           CALL "LYN-MAIL-SEND" USING "eve@example.com" " " "Hi" WS-OK${back}`, '*> @Endpoint(POST, "/api/tell-eve")\n'),
+  ].join('\n'),
+  'database/migrations/2026_01_01_000001_create_notes.sql': 'CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT);\n-- down\nDROP TABLE notes;\n',
+}, { name: 'Shop', auth: { table: 'users' }, database: 'database/app.sqlite', admin: { groups: { Cards: { icon: 'tasks', order: 1, description: 'Every card' } } } });
+const right = await run(['check', dir]);
+if (!same(right.code, 0, 'the app of this test is right')) console.log(right.out);
+
+const preview = async read => { for (const f of ['component/StatusBadge.lyncb', 'demo/Demo.lyncb', 'docs/README.md', 'faq/FAQ.md']) await read(`ui/remote/preview?file=${LIBRARY}${f}&repo=${REPO}&branch=${COMMIT}`); };
+
+/** Every answer the pages read, by the address they ask (without the API's prefix) */
+async function answers(restart) {
+  const headers = { 'X-Lyn-Studio': '1', 'X-Lyn-Admin': '1', 'Content-Type': 'application/json', 'Sec-Fetch-Site': 'same-origin' };
+  const send = async (url, body, cookie = '') => {
+    const r = await ask(s, encodeURI(url), { headers: { ...headers, ...(cookie ? { Cookie: cookie } : {}) }, ...(body ? { method: 'POST', body: JSON.stringify(body) } : {}) });
+    check(r.status === 200, `${url} answers`, `${r.status} ${r.text.slice(0, 300)}`);
+    return r;
+  };
+  const studio = {}, admin = {}, read = async a => { studio[a] = (await send(`/_lyn/studio/api/${a}`)).json; };
+  await send('/api/start', {});
+  await send('/_lyn/studio/api/queue/work', {});
+  const role = (await send('/_lyn/admin/api/dev-login', { id: 1 })).cookie;
+  await send('/_lyn/admin/api/rbac/permissions', { key: 'cards.print', label: 'Print cards', group: 'Cards', description: 'On paper' }, role);
+  const [{ id }] = (await send('/_lyn/admin/api/rbac', undefined, role)).json.roles;
+  const editors = (await send('/_lyn/admin/api/rbac/roles', { id, name: 'Editors', description: 'Who edit', permissions: ['cards.view', 'cards.print'] }, role)).json.role;
+  await send('/_lyn/admin/api/rbac/groups', { name: 'Desk', description: 'The desk', roleIds: [editors.id], memberIds: ['2'] }, role);
+  await restart({ MAIL_DRIVER: 'none' });
+  await send('/api/tell-eve', {}); // a mail that isn't sent
+  await restart(); // the events of all this are gone
+  await send('/api/tell', {});
+  for (const id of ['0:CLEAN-UP', '1:REPORT']) await send('/_lyn/studio/api/schedules/run', { id });
+  await ask(s, '/?q=1');
+  await rpc(s, 'save_card', ['x', 1]);
+  await ask(s, '/api/cards');
+  for (const a of ['overview', 'routes', 'services', 'middlewares', 'impersonation', 'db/tables', 'db/rows?table=users&page=1', 'migrations', 'queue', 'live', 'schedules', 'mail', 'cache', 'ui/catalog', `ui/remote?repo=${REPO}&branch=main`]) await read(a);
+  for (const m of studio.mail.messages) await read(`mail/message?id=${m.id}`);
+  await preview(read);
+  await read('profiler');
+  const signed = await send('/_lyn/admin/api/dev-login', { id: 1 });
+  admin['dev-login'] = signed.json;
+  for (const a of ['schema', 'docs', 'rbac', 'rbac/inspect?userId=2&check=cards.view']) admin[a] = (await send(`/_lyn/admin/api/${a}`, undefined, signed.cookie)).json;
+  // With a file that doesn't compile and one that uses a component there isn't; the server goes on with the app it has
+  fs.writeFileSync(path.join(dir, 'ui/components/Broken.lyncb'), program('Broken', none, '           RETURN ( <div> ).'));
+  fs.writeFileSync(path.join(dir, 'ui/components/Lost.lyncb'), program('Lost', none, '           RETURN ( <Missing title="x" /> ).'));
+  for (const a of ['graph', 'diagnostics']) for (let i = 0; i < 50; i++) { try { await read(a); break; } catch { await new Promise(r => setTimeout(r, 100)); } }
+  return { studio, admin };
+}
+
+let s;
+const start = async (env = {}) => { s = await serve(dir, PORT, { env: { ...github.env, LYN_JOBS: 'off', ...env } }); };
+await start();
+const file = path.join(TMP, 'pages-answers.json');
+try { fs.writeFileSync(file, JSON.stringify(await answers(async env => { await s.stop(); await start(env); }))); } finally { await s.stop(); }
+
+// Each view that the features allow, opened with the answers: of the app above, and of one that has nothing
+async function smoke(what, answersFile, least) {
+  const r = await run([path.join(ROOT, 'tests/pages/smoke.js'), answersFile, path.join(ROOT, 'runtime/ui')], { bin: process.execPath, timeout: 300000 });
+  const views = Number(/^(\d+) views, nothing wrong$/m.exec(r.out)?.[1]);
+  check(r.code === 0 && views >= least, `${what}: every view opens, and nothing is wrong in it`, r.out.slice(0, 3000));
+}
+await smoke('an app with something everywhere', file, 80);
+const bare = app('pages-nothing', { 'ui/pages/Index.lyncb': program('Index', none, '           RETURN ( <p>Hello</p> ).') }, { database: 'database/app.sqlite' });
+s = await serve(bare, PORT, { env: { ...github.env, LYN_JOBS: 'off' } });
+try {
+  const headers = { 'X-Lyn-Studio': '1', 'X-Lyn-Admin': '1', 'Sec-Fetch-Site': 'same-origin' }, nothing = { studio: {}, admin: {} };
+  const tables = async () => (await run(['-batch', path.join(bare, 'database/app.sqlite'), "SELECT type, name, sql FROM sqlite_master; SELECT 'roles', COUNT(*) FROM lyn_roles"], { bin: 'sqlite3' })).out;
+  const before = await tables();
+  for (const a of ['overview', 'routes', 'services', 'middlewares', 'impersonation', 'graph', 'db/tables', 'migrations', 'queue', 'live', 'schedules', 'mail', 'cache', 'ui/catalog', `ui/remote?repo=${REPO}&branch=main`, 'diagnostics', 'profiler']) nothing.studio[a] = (await ask(s, `/_lyn/studio/api/${a}`, { headers })).json;
+  await preview(async a => { nothing.studio[a] = (await ask(s, encodeURI(`/_lyn/studio/api/${a}`), { headers })).json; });
+  for (const t of nothing.studio['db/tables'].tables.filter(t => t.name !== 'lyn_sessions')) nothing.studio[`db/rows?table=${t.name}&page=1`] = (await ask(s, `/_lyn/studio/api/db/rows?table=${t.name}&page=1`, { headers })).json;
+  for (const a of ['schema', 'docs', 'rbac']) nothing.admin[a] = (await ask(s, `/_lyn/admin/api/${a}`, { headers })).json;
+  same(await tables(), before, 'reading makes no table and no role');
+  const nothingFile = path.join(TMP, 'pages-nothing.json');
+  fs.writeFileSync(nothingFile, JSON.stringify(nothing));
+  await smoke('an app with nothing', nothingFile, 30);
+} finally { await s.stop(); }
+
+const casesOf = (...files) => files.flatMap(f => [...fs.readFileSync(path.join(ROOT, 'tests/pages', f), 'utf8').matchAll(/^ {2,4}async (\w+)\(\) \{$/gm)].map(m => m[1])).sort();
+async function pages(cases, dom, ...only) {
+  const r = await run([path.join(ROOT, 'tests/pages/pages.js'), path.join(ROOT, 'runtime/ui'), file, ...only], { bin: process.execPath, env: { LYN_TEST_DOM: dom }, timeout: 300000 });
+  const seen = [];
+  for (const line of r.out.split('\n').filter(Boolean)) {
+    let c; try { c = JSON.parse(line); } catch { check(false, `${dom}: a case per line`, line.slice(0, 1000)); continue; }
+    seen.push(c.name);
+    check(c.ok, `${dom}: ${c.name}`, String(c.message).slice(0, 1500));
+  }
+  same(seen.sort(), cases, `${dom}: every case ran`);
+}
+const activity = casesOf('activity.js');
+check(activity.length > 10, 'the cases are found');
+await pages([...casesOf('pages.js', 'access.js'), ...activity].sort(), './dom.js');
+if (fs.existsSync(path.join(ROOT, 'tests/pages/node_modules/jsdom'))) await pages(activity, './jsdom.js', 'activity');
+else if (process.env.CI) check(false, 'CI has jsdom: npm ci --ignore-scripts in tests/pages');
+else console.log('  no jsdom here (npm ci --ignore-scripts in tests/pages): the cases of activity.js ran in dom.js only');
+done('The shared pages in use');

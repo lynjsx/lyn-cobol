@@ -1,0 +1,7 @@
+{
+  "private": true,
+  "description": "Only for tests/test_pages.mjs: the cases of activity.js run once more in jsdom",
+  "devDependencies": {
+    "jsdom": "29.1.1"
+  }
+}

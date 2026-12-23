@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 // Studio, the Admin Console, and the project's lyn.json and folders
-const DEVTOOLS = ['lyn_admin.c', 'lyn_admin_rbac.c', 'lyn_studio.c', 'lyn_studio_ui.c', 'lyn_devtools.c', 'lyn_profiler.c', 'lyn_project.c'];
+const DEVTOOLS = ['lyn_activity.c', 'lyn_admin.c', 'lyn_admin_rbac.c', 'lyn_studio.c', 'lyn_studio_ui.c', 'lyn_devtools.c', 'lyn_profiler.c', 'lyn_project.c'];
 
 const args = process.argv.slice(2);
 const option = name => { const i = args.indexOf(name); return i >= 0 ? Number(args[i + 1]) : null; };
