@@ -935,7 +935,9 @@ static void read_program(PS *ps, LynTok first) {
     const LynVal *cron = lyn_obj_get(anns, "Scheduled");
     if (cron) {
         const char *when = lyn_as_str(AT(lyn_obj_get(cron, "_args"), 0), "");
-        if (!lyn_cron_valid(when)) ERR(m, INT(p, "pos"), "ANNOTATION", "@Scheduled(\"%s\") isn't a time. It takes minute, hour, day, month and day of the week, for example @Scheduled(\"30 8 * * 1-5\")", when);
+        m->src.errors = m->warnings; /* the app starts, and its other tasks run */
+        if (!lyn_cron_valid(when)) ERR(m, INT(p, "pos"), "ANNOTATION", "@Scheduled(\"%s\") isn't a time, so it never runs. It takes minute, hour, day, month and day of the week, for example @Scheduled(\"30 8 * * 1-5\")", when);
+        m->src.errors = m->errors;
     }
     if (!BOOL(p, "broken")) read_flow(ps, p);
     else lyn_obj_set(p, "flow", lyn_arr());
@@ -944,7 +946,7 @@ static void read_program(PS *ps, LynTok first) {
     free(name);
 }
 
-static LynModule *module_new(const char *source, const char *path, LynVal *errors) {
+static LynModule *module_new(const char *source, const char *path, LynVal *errors, LynVal *warnings) {
     LynModule *m = calloc(1, sizeof(LynModule));
     m->path = lyn_strdup(path);
     m->ns = lyn_strdup("");
@@ -952,6 +954,7 @@ static LynModule *module_new(const char *source, const char *path, LynVal *error
     m->progs = lyn_arr();
     m->tail = lyn_arr();
     m->errors = errors;
+    m->warnings = warnings;
     lyn_src_init(&m->src, source, m->path, errors);
     PS ps = {.m = m};
     bool lost = false;
@@ -2553,9 +2556,10 @@ static LynCompileResult **compile_all(const char *const *paths, const char *cons
     for (size_t i = 0; i < n; i++) {
         out[i] = calloc(1, sizeof(LynCompileResult));
         out[i]->errors = lyn_arr();
+        out[i]->warnings = lyn_arr();
         char *file = sources && sources[i] ? NULL : lyn_read_file_alloc(paths[i], NULL);
         const char *text = sources && sources[i] ? sources[i] : file;
-        out[i]->mod = L.mods[i] = module_new(text ? text : "", paths[i], out[i]->errors);
+        out[i]->mod = L.mods[i] = module_new(text ? text : "", paths[i], out[i]->errors, out[i]->warnings);
         if (!text) ERR(L.mods[i], 0, "FILE", "This file can't be read");
         out[i]->parse_errors = LEN(out[i]->errors);
         free(file);
@@ -2620,6 +2624,7 @@ void lyn_compile_free(LynCompileResult *res) {
     free(res->js_src);
     module_free(res->mod);
     lyn_free(res->errors);
+    lyn_free(res->warnings);
     free(res);
 }
 

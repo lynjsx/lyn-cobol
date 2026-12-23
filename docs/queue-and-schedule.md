@@ -79,7 +79,9 @@ Put a job into the queue, and answer the visitor at once:
 ```
 
 `LYN-QUEUE-LIST` gives the last 30 jobs of everybody, with `id`, `type`, `payload`, `status`, `progress`,
-`progress_msg`, `result`, `last_error` and `attempts`. Show it to staff only.
+`progress_msg`, `result`, `last_error` and `attempts`. Show it to staff only. `last_error` is the text of the job's
+`LYN-RPC-THROW`, which is meant for whoever asked for the job; for anything else that went wrong it is `The job failed`,
+in development too. The reason is in the terminal and in [Studio](studio.md).
 
 ```bash
 lyncb queue:stats
@@ -111,6 +113,8 @@ runs one at once. Each server runs the schedule: with two servers, a program run
 
 - `LYN-RPC-THROW` makes a run fail, with its message in the log and in Studio; `RETURN-CODE` doesn't, as in a job. The
   other programs of that minute still run.
+- A time that can't be read (`61 * * * *`) stops only its own program: the start, `schedule:list` and Studio say so, the
+  others run, and `lyncb check` fails on it.
 - An error of the COBOL runtime ends the process, and `lyncb serve` starts another one. That one doesn't run the
   program again in the same minute.
 - A program that still runs when its minute comes again is left out that time.

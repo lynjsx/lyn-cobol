@@ -33,7 +33,7 @@ typedef struct { LynApp *app; int64_t id; const char *lease; } Job;
 static void job_cut_off(void *ctx, const char *what) {
     const Job *j = ctx;
     if (j->app->db) lyn_db_end_request(j->app->db);
-    lyn_queue_fail(&j->app->queue, j->id, j->lease, what);
+    lyn_queue_fail(&j->app->queue, j->id, j->lease, what, false);
 }
 
 static bool one_job(LynApp *app) {
@@ -46,13 +46,14 @@ static bool one_job(LynApp *app) {
     snprintf(what, sizeof(what), "job %lld (%.100s)", (long long)id, type);
     Job mine_now = {app, id, lease};
     LynAtEnd at_end = {job_cut_off, &mine_now, NULL};
+    int status = 200;
     begin(&rc, app, &req, "/_lyn/job");
     lyn_cobrt_at_end(&at_end);
-    LynVal *result = lyn_run_job(&rc, job, err, sizeof(err));
+    LynVal *result = lyn_run_job(&rc, job, &status, err, sizeof(err));
     lyn_cobrt_went_well(&at_end);
     memcpy(at, rc.threw_at, sizeof(at));
     end(&rc, req, what);
-    bool mine = result ? lyn_queue_complete(&app->queue, id, lease, result) : lyn_queue_fail(&app->queue, id, lease, err);
+    bool mine = result ? lyn_queue_complete(&app->queue, id, lease, result) : lyn_queue_fail(&app->queue, id, lease, err, status < 500);
     if (!result) fprintf(stderr, "[lyn] %s%s: %s\n", at, what, err);
     if (!mine) fprintf(stderr, "[lyn] %s took longer than its lease and another worker has it now: this result is dropped\n", what);
     lyn_free(result);

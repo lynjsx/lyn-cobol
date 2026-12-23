@@ -257,7 +257,8 @@ int32_t lyn_c_cli_main(int32_t *argc_ptr, char *cmdline, int32_t *cmdlen_ptr) {
             LynVal *ls = lyn_schedule_list(&app->schedule);
             for (size_t i = 0; i < lyn_arr_len(ls); i++) {
                 LynVal *t = lyn_arr_get(ls, i);
-                printf("  %-32s %s\n", lyn_obj_get_str(t, "name", ""), lyn_obj_get_str(t, "cron", ""));
+                const char *cron = lyn_obj_get_str(t, "cron", "");
+                printf("  %-32s %s%s\n", lyn_obj_get_str(t, "name", ""), cron, lyn_cron_valid(cron) ? "" : "   (isn't a time: it never runs)");
             }
             lyn_free(ls);
             lyn_app_free(app);

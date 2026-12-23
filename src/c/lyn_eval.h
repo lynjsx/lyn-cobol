@@ -157,7 +157,7 @@ LynVal *lyn_args_from_object(const LynVal *params, const LynVal *args, char *bad
 LynVal *lyn_eval_endpoint(LynReqCtx *rc, const LynVal *ep_ast, int *status, char *err, size_t cap);
 
 /* Runs the program of a claimed job; NULL with err when it threw */
-LynVal *lyn_run_job(LynReqCtx *rc, const LynVal *job, char *err, size_t cap);
+LynVal *lyn_run_job(LynReqCtx *rc, const LynVal *job, int *status, char *err, size_t cap);
 
 /* @RateLimit, @Auth and @Permission of a page, endpoint or function: 0 or the status to answer */
 int     lyn_guard(LynReqCtx *rc, const LynVal *annotations, const char *what, char *err, size_t cap);

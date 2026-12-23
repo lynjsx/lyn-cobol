@@ -79,6 +79,17 @@ static int64_t word_end(const char *text, int64_t line, int64_t col) {
     return e > i ? e : i + 1;
 }
 
+/* The errors, then the warnings, which say of themselves that they are */
+static LynVal *said_of(const LynCompileResult *r) {
+    LynVal *out = lyn_clone(r->errors);
+    for (size_t i = 0; i < lyn_arr_len(r->warnings); i++) {
+        LynVal *w = lyn_clone(lyn_arr_get(r->warnings, i));
+        lyn_obj_set_int(w, "severity", 2);
+        lyn_arr_push(out, w);
+    }
+    return out;
+}
+
 static LynVal *mk_diagnostics_notification(const char *uri, const char *text) {
     char *file = path_of_uri(uri), *src = file ? src_of_app(file) : NULL;
     LynVal *paths = lyn_arr(), *errors = NULL;
@@ -91,12 +102,12 @@ static LynVal *mk_diagnostics_notification(const char *uri, const char *text) {
         for (size_t i = 0; i < n; i++) names[i] = lyn_as_str(lyn_arr_get(paths, i), "");
         texts[mine] = text;
         LynCompileResult **all = lyn_compile_files(names, texts, n);
-        errors = lyn_clone(all[mine]->errors);
+        errors = said_of(all[mine]);
         for (size_t i = 0; i < n; i++) lyn_compile_free(all[i]);
         free(all); free(names); free(texts);
     } else {
         LynCompileResult *cr = lyn_compile_source(text, file ? file : uri);
-        errors = lyn_clone(cr->errors);
+        errors = said_of(cr);
         lyn_compile_free(cr);
     }
     LynVal *diags = lyn_arr();
@@ -109,7 +120,7 @@ static LynVal *mk_diagnostics_notification(const char *uri, const char *text) {
         lyn_obj_set(rng, "start", position(text, ln, col));
         lyn_obj_set(rng, "end", position(text, ln, word_end(text, ln, col)));
         lyn_obj_set(d, "range", rng);
-        lyn_obj_set_int(d, "severity", 1); /* Error */
+        lyn_obj_set_int(d, "severity", lyn_obj_get_int(e, "severity", 1));
         lyn_obj_set_str(d, "source", "lyn-cobol");
         lyn_obj_set_str(d, "code", lyn_obj_get_str(e, "code", "LYNCB"));
         lyn_obj_set_str(d, "message", lyn_obj_get_str(e, "message", "Syntax error"));

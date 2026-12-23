@@ -181,7 +181,8 @@ int64_t lyn_queue_push(LynQueue *q, const char *job_type, const LynVal *payload,
 LynVal *lyn_queue_pop(LynQueue *q, int lease_seconds);
 bool    lyn_queue_progress(LynQueue *q, int64_t job_id, const char *lease, int pct, const char *message);
 bool    lyn_queue_complete(LynQueue *q, int64_t job_id, const char *lease, const LynVal *result);
-bool    lyn_queue_fail(LynQueue *q, int64_t job_id, const char *lease, const char *error);
+/* for_visitors: the program wrote the text for them (LYN-RPC-THROW); else pages read "The job failed" */
+bool    lyn_queue_fail(LynQueue *q, int64_t job_id, const char *lease, const char *error, bool for_visitors);
 LynVal *lyn_queue_get_job(LynQueue *q, int64_t job_id, const char *requester_id, bool is_admin);
 LynVal *lyn_queue_stats(LynQueue *q);
 LynVal *lyn_queue_list(LynQueue *q, int limit);

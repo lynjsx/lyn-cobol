@@ -57,6 +57,10 @@
   quotes now.
 - **`LYN_ENV=staging`,** or any name that Lyn doesn't know, is production; it was development. Development is
   `development`, `dev`, `local`, `test`, `testing`, or nothing set.
+- **`@Scheduled`** with a time that can't be read doesn't stop the app any more: that program never runs, the start and
+  Studio say so, and `lyncb check` fails on it as before.
+- **A page reads why a job failed** (`last_error` of `LYN-QUEUE-LIST`) only when the job said it with `LYN-RPC-THROW`;
+  for anything else it is `The job failed`. The reason is in the terminal and in Studio.
 - **`@RateLimit`** counts an IPv6 visitor by their network (/64). Behind your own web servers the last address in
   `X-Forwarded-For` that isn't one of theirs counts, also with a port behind it.
 - **`LYN-VALIDATE`:** `email` and `url` refuse blanks and line breaks, and no text with a NUL in it is right.

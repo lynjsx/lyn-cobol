@@ -64,12 +64,12 @@ static void test_lease(LynQueue *a, LynQueue *b, const char *where) {
     CHECK(*l1 && *l2 && strcmp(l1, l2) != 0, "each has its own lease");
     LynVal *late = lyn_str("late"), *good = lyn_str("good");
     CHECK(!lyn_queue_progress(a, id, l1, 99, "late"), "late progress is refused");
-    CHECK(!lyn_queue_fail(a, id, l1, "late failure"), "a late failure is refused");
+    CHECK(!lyn_queue_fail(a, id, l1, "late failure", true), "a late failure is refused");
     CHECK(!lyn_queue_complete(a, id, l1, late), "a late result is refused");
     CHECK(is(a, id, "status", "running") && is(a, id, "progress", "0"), "and nothing changed");
     CHECK(lyn_queue_progress(b, id, l2, 50, "half") && is(b, id, "progress", "50"), "the worker that has it reports");
     CHECK(lyn_queue_complete(b, id, l2, good), "and finishes it");
-    CHECK(!lyn_queue_complete(a, id, l1, late) && !lyn_queue_fail(a, id, l1, "late") && !lyn_queue_progress(a, id, l1, 1, "late"), "late after that: refused too");
+    CHECK(!lyn_queue_complete(a, id, l1, late) && !lyn_queue_fail(a, id, l1, "late", true) && !lyn_queue_progress(a, id, l1, 1, "late"), "late after that: refused too");
     CHECK(!lyn_queue_complete(b, id, l2, late), "a job is finished once");
     CHECK(is(a, id, "status", "completed") && is(a, id, "result", "\"good\"") && is(a, id, "attempts", "2"), "the result is that of the second");
     CHECK(!lyn_queue_complete(a, id, "", late) && !lyn_queue_complete(a, id, NULL, late), "no lease, no result");
@@ -83,9 +83,21 @@ static void test_lease(LynQueue *a, LynQueue *b, const char *where) {
 
     id = lyn_queue_push(a, "fails", NULL, 0, 0, NULL, NULL, 2);
     LynVal *j = lyn_queue_pop(a, 60);
-    CHECK(lyn_queue_fail(a, id, lyn_obj_get_str(j, "lease", ""), "no paper") && is(a, id, "status", "pending") && is(a, id, "last_error", "no paper"), "a failure waits for another try");
+    CHECK(lyn_queue_fail(a, id, lyn_obj_get_str(j, "lease", ""), "no paper", true) && is(a, id, "status", "pending") && is(a, id, "last_error", "no paper"), "a failure waits for another try");
     CHECK(lyn_queue_pop(a, 60) == NULL, "and not at once");
     lyn_free(j);
+
+    /* what a page reads of a job that failed: "The job failed", unless its program wrote the text for visitors. retry forgets both */
+    LynVal *all = lyn_queue_list(a, 50), *own = lyn_queue_get_job(a, id, "", false);
+    int right = 0;
+    for (size_t i = 0; i < lyn_arr_len(all); i++) {
+        const LynVal *o = lyn_arr_get(all, i);
+        const char *type = lyn_obj_get_str(o, "type", ""), *said = lyn_obj_get_str(o, "last_error", "");
+        right += !lyn_obj_has(o, "public_error") && !lyn_obj_has(o, "lease") && ((strcmp(type, "fails") == 0 && strcmp(said, "no paper") == 0) || (strcmp(type, "dies") == 0 && strcmp(said, "The job failed") == 0));
+    }
+    CHECK(right == 2 && strcmp(lyn_obj_get_str(own, "last_error", ""), "no paper") == 0, "a page reads why a job failed only when its program said it to visitors");
+    lyn_free(all);
+    lyn_free(own);
 
     /* unique keys, order, owners */
     int64_t k = lyn_queue_push(a, "mail", NULL, 0, 0, "mail-1", "ann", 3);

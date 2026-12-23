@@ -419,10 +419,10 @@ LynVal *lyn_call_function(LynReqCtx *rc, const char *fn_name, const LynVal *args
 }
 
 /* A worker runs the program with @Job for this type. NULL with err when it threw or there is none */
-LynVal *lyn_run_job(LynReqCtx *rc, const LynVal *job, char *err, size_t cap) {
+LynVal *lyn_run_job(LynReqCtx *rc, const LynVal *job, int *status, char *err, size_t cap) {
     const char *type = lyn_obj_get_str(job, "type", "");
     const LynVal *fn = lyn_obj_get(rc->app->functions, lyn_obj_get_str(rc->app->jobs, type, ""));
-    if (!fn) { snprintf(err, cap, "No program has *> @Job(\"%s\")", type); return NULL; }
+    if (!fn) { *status = 500; snprintf(err, cap, "No program has *> @Job(\"%s\")", type); return NULL; }
     /* a list gives the program its items, anything else is its one argument */
     LynVal *args = lyn_json_parse(lyn_obj_get_str(job, "payload", ""), NULL, 0);
     if (!args || args->type != LYN_ARR) {
@@ -430,8 +430,7 @@ LynVal *lyn_run_job(LynReqCtx *rc, const LynVal *job, char *err, size_t cap) {
         lyn_arr_push(one, args ? args : lyn_obj());
         args = one;
     }
-    int status = 200;
-    LynVal *r = run_with_job(rc, lyn_obj_get_str(fn, "program", ""), args, job, &status, err, cap);
+    LynVal *r = run_with_job(rc, lyn_obj_get_str(fn, "program", ""), args, job, status, err, cap);
     lyn_free(args);
     return r;
 }

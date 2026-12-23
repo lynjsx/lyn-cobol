@@ -24,6 +24,7 @@ typedef struct {
     const char *source;    /* the file itself, with what its COPY statements bring in (mod's) */
     bool       ok;
     LynVal    *errors;     /* array of { file, line, col, code, message } */
+    LynVal    *warnings;   /* the same, of what doesn't stop the app: a task whose time can't be read. lyncb check fails on them */
     size_t     parse_errors; /* the first errors[] that came from reading the file, before linking */
     LynModule *mod;
 } LynCompileResult;

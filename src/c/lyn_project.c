@@ -782,6 +782,7 @@ LynVal *lyn_project_check(const char *root_dir, const LynVal *build_errors) {
     LynCompileResult **res = n ? lyn_compile_files(paths, NULL, n) : NULL;
     for (size_t i = 0; i < n; i++) {
         for (size_t e = 0; res[i] && e < lyn_arr_len(res[i]->errors); e++) add_problem(problems, lyn_arr_get(res[i]->errors, e), root_dir, paths[i]);
+        for (size_t e = 0; res[i] && e < lyn_arr_len(res[i]->warnings); e++) add_problem(problems, lyn_arr_get(res[i]->warnings, e), root_dir, paths[i]);
         if (res[i]) lyn_compile_free(res[i]);
     }
     free(res);
@@ -1130,6 +1131,11 @@ static LynApp *load(const char *root_dir, bool check, LynVal **errors_out) {
     open_parts(app, check);
 
     ok = ok && compile_app(app, errors) && !wrong_keys; /* the programs are checked too */
+    for (size_t i = 0; i < app->file_count; i++) for (size_t w = 0; w < lyn_arr_len(app->files[i]->warnings); w++) {
+        const LynVal *e = lyn_arr_get(app->files[i]->warnings, w);
+        if (check) { lyn_arr_push(errors, lyn_clone(e)); ok = false; }
+        else fprintf(stderr, "[lyn] %s:%lld: %s\n", lyn_paths_rel(app->paths, lyn_obj_get_str(e, "file", "")), (long long)lyn_obj_get_int(e, "line", 1), lyn_obj_get_str(e, "message", ""));
+    }
     if (ok && !check) run_inits(app);
     if (!ok) { lyn_app_free(app); app = NULL; }
     if (errors_out) *errors_out = errors; else lyn_free(errors);

@@ -17,6 +17,7 @@
 #include "lyn_lsp.h"
 #include "lyn_project.h"
 #include "lyn_serve.h"
+#include "lyn_worker.h"
 #include "lyn_runtime_files.h"
 
 #include <libcob.h>
@@ -3507,7 +3508,7 @@ static void test_small_apps(void) {
     for (int i = 0; i < 2; i++) { lyn_env_init(&twice, TMP "/noenv"); lyn_env_free(&twice); }
     char *warned = stderr_back(TMP "/env.err");
     const char *staging = strstr(warned, "APP_ENV is \"staging\", which Lyn doesn't know: it counts as production");
-    CHECK(staging && !strstr(staging + 1, "staging\"") && strstr(warned, "LYN_ENV is \"productive\"") && !strstr(warned, "\"local\""), "a name that isn't known is said, once: %s", warned);
+    CHECK(staging && !strstr(staging + 30, "is \"staging") && strstr(warned, "LYN_ENV is \"productive\"") && !strstr(warned, "\"local\""), "a name that isn't known is said, once: %s", warned);
     free(warned);
     static const char *const VALUES[][3] = {{"A=\"it # is\" # a comment", "A", "it # is"}, {"A='it''s' #x", "A", "it''s"}, {"A=a#b", "A", "a#b"}, {"A=\"open # one", "A", "\"open"}, {"A=pass\"word\"", "A", "pass\"word\""},
                                             {"A=\"x\" y", "A", "\"x\" y"}, {"A=#b", "A", "#b"}, {"A=\"\"", "A", ""}, {"export B = c d # e", "B", "c d"}};
@@ -5110,7 +5111,7 @@ static void test_beneath(void) {
     lyn_free(payload);
     for (int i = 0; i < 2; i++) {
         LynVal *job = lyn_queue_pop(&q, 60);
-        CHECK(job && lyn_queue_fail(&q, lyn_obj_get_int(job, "id", 0), lyn_obj_get_str(job, "lease", ""), "boom"), "a job fails (%d)", i);
+        CHECK(job && lyn_queue_fail(&q, lyn_obj_get_int(job, "id", 0), lyn_obj_get_str(job, "lease", ""), "boom", false), "a job fails (%d)", i);
         lyn_free(job);
     }
     LynVal *st = lyn_queue_stats(&q);
@@ -5238,6 +5239,28 @@ static void test_ports(void) {
  * main
  * ========================================================================= */
 
+/* A task that failed isn't "running" for ever: it runs again when it is due again, and Run now works */
+static void test_failed_task_again(void) {
+    printf("[34] Schedules: a task that failed runs again\n");
+    rm_rf(TMP "/again");
+    put(TMP "/again/lyn.json", "{\"name\": \"Again\"}");
+    put(TMP "/again/.env", "APP_KEY=0123456789abcdef0123456789abcdef0123456789abcdef\n");
+    put(TMP "/again/ui/pages/Index.lyncb", PROG("Index", "", "       01 WS-N               PIC 9       VALUE 0.\n", "           RETURN ( <p>{WS-N}</p> ).\n"));
+    put(TMP "/again/ui/Tasks.lyncb", PROG("FAILS", "*> @Scheduled(\"* * * * *\")\n", "       01 WS-N               PIC 9       VALUE 0.\n", "           CALL \"LYN-RPC-THROW\" USING \"No ink\"\n           GOBACK.\n"));
+    LynVal *errs = NULL;
+    LynApp *a = lyn_app_load(TMP "/again", &errs);
+    CHECK(a != NULL, "the app loads");
+    lyn_free(errs);
+    if (!a) return;
+    int64_t minute = (int64_t)time(NULL) / 60 * 60;
+    CHECK(lyn_work_one_task(a, minute) && !lyn_work_one_task(a, minute + 30), "it runs, once in its minute");
+    CHECK(lyn_work_one_task(a, minute + 60) && lyn_work_one_task(a, minute + 120), "and in each minute after it, although it failed");
+    CHECK(lyn_schedule_take(&a->schedule, 0), "nobody holds it afterwards");
+    CHECK(!lyn_work_one_task(a, minute + 180), "while it runs it isn't started again");
+    lyn_schedule_release(&a->schedule, 0);
+    lyn_app_free(a);
+}
+
 /* The file with the last runs is held by another process: the task isn't held up for it, and only the line about it is missing */
 static void test_held_runs(void) {
     printf("[33] Schedules: another process holds the file with the last runs\n");
@@ -5304,6 +5327,7 @@ int main(int argc, char **argv) {
     test_beneath();
     test_project_odds();
     test_held_runs();
+    test_failed_task_again();
     LynApp *app = load_fixture(TMP "/app");
     test_shared_pages(app);
     test_studio_guards(app);
