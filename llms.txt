@@ -176,3 +176,8 @@ Lower-level programs, see cobol/: LYN-HTML-ESCAPE-CHK, LYN-AMORT-CALC, LYN-PAYRO
 - Every function checks whether this person may touch this row; permission="..." on a tag only hides it.
 - Not inside markup: FUNCTION LENGTH, MAX, MOD, INTEGER, REVERSE. Use .length, Math.max, % or a paragraph.
 - COBOL source lines stay under 512 characters.
+
+Commands: lyncb new <dir> [--minimal|--api|--saas]|serve|check|build|list|clear|lsp|version|help
+lyncb migrate|migrate:rollback|migrate:status|make:page|make:component|make:migration
+lyncb make:crud Product name:string price:float [--public]   (signed-in accounts may open it unless --public)
+lyncb queue:work|queue:stats|queue:failed|schedule:list|schedule:run|ui:list|ui:add <Name>|ui:add --all

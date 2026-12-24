@@ -1,0 +1,42 @@
+*> @Namespace("App.Api")
+*> GET /api/ping. An app without pages: every .lyncb file below ui/ may have endpoints.
+*> @Endpoint(GET, "/api/ping")
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. API-PING.
+
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-ANSWER          PIC X(100) VALUE "{}".
+       01 WS-NOW             BINARY-DOUBLE VALUE 0.
+
+       PROCEDURE DIVISION.
+           CALL "LYN-DATE-NOW" USING WS-NOW
+           CALL "LYN-JSON-SET" USING WS-ANSWER "ok" "true"
+           CALL "LYN-JSON-SET-INT" USING WS-ANSWER "time" WS-NOW
+           CALL "LYN-RES-JSON" USING WS-ANSWER
+           GOBACK.
+       END PROGRAM API-PING.
+
+*> POST /api/greet with {"name": "Ann"}
+*> @Endpoint(POST, "/api/greet")
+*> @RateLimit(60, 60)
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. API-GREET.
+
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-NAME            PIC X(200) VALUE SPACES.
+       01 WS-TEXT            PIC X(220) VALUE SPACES.
+       01 WS-ANSWER          PIC X(1000) VALUE "{}".
+
+       PROCEDURE DIVISION.
+           CALL "LYN-BODY-GET" USING "name" WS-NAME
+           IF WS-NAME = SPACES
+               CALL "LYN-RES-JSON-STATUS" USING 422 '{"error":"Send a name"}'
+               GOBACK
+           END-IF
+           STRING "Hello, " FUNCTION TRIM(WS-NAME) DELIMITED BY SIZE INTO WS-TEXT
+           CALL "LYN-JSON-SET-TEXT" USING WS-ANSWER "message" WS-TEXT
+           CALL "LYN-RES-JSON" USING WS-ANSWER
+           GOBACK.
+       END PROGRAM API-GREET.

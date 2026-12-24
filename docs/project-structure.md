@@ -14,7 +14,7 @@ elsewhere (tables, roles). A file names its namespace itself: `*> @Namespace("Ap
 my-app/
 ├── lyn.json              the project's settings (below)
 ├── .env                  APP_ENV, APP_KEY (random), the app's name; never committed
-├── .gitignore            .env, .lyn-cache/, storage/, database/*.sqlite
+├── .gitignore            .env, .lyn-cache/, storage/, build/, dist/, *.sqlite*
 ├── ui/
 │   ├── pages/            pages: ui/pages/Index.lyncb is /, ui/pages/Layout.lyncb goes around them
 │   └── components/       components the pages use
@@ -58,6 +58,7 @@ Every Lyn port has two extensions: its own `.lyn…` one, and `l` with the langu
     "navigation": "mpa",
     "database": "database/app.sqlite",
     "migrations": "database/migrations",
+    "auth": { "table": "users" },
     "port": 8080
 }
 ```
@@ -73,7 +74,7 @@ change. Paths are relative to the folder lyn.json is in (absolute paths work too
 | `components` | The components folder: where `lyncb ui:add` and Studio's UI kit put components | `components` (or `Components`) in the first source folder |
 | `extension` | What the generators name source files: `"lyncb"` or `"lcob"`. Files of both are always read | `"lyncb"` |
 | `public` | Static files, served as they are (never dotfiles) | `public` |
-| `cache` | Compiled files and the cache's data | `.lyn-cache` |
+| `cache` | Compiled files and the cache's data: a folder of its own. In another one than `.lyn-cache` a build deletes only its own old libraries | `.lyn-cache` |
 | `navigation` | `"spa"`: links load the next page in the background and keep shared layouts alive; `"mpa"`: every link loads a whole page | `"mpa"` |
 | `database` | The SQLite database, or `":memory:"`. The file and its folder are made at the first start | none: in memory |
 | `migrations` | The migrations folder: `lyncb migrate` and Studio's Migrations tab run its `.sql` files, and Studio's CRUD generator writes there | `database/migrations` |
@@ -124,14 +125,19 @@ Projects made before this layout keep working unchanged:
 
 ## What `lyncb new` writes
 
-There are no presets: `lyn.json` with every key above, `.env` with `APP_ENV=development`, a random `APP_KEY` and the
-app's name, `.gitignore`, `ui/pages/Index.lyncb` and `ui/pages/Layout.lyncb`, `ui/components/Tickets.lyncb` (buttons
-that count in the browser and a server function), `public/style.css`, and `database/migrations/` (with a `.gitkeep`).
-With `--ext=lcob` the three source files end in `.lcob`, and `"extension"` says so.
+`lyn.json` with every key above, `.env` with a random `APP_KEY` that only you can read, `.gitignore`,
+`database/migrations/`, `public/style.css`, `ui/pages/Index.lyncb`, `Layout.lyncb` and `NotFound.lyncb`. And with
 
-The app's name comes from its folder: `lyncb new my-shop` names it "My Shop" in `lyn.json` and `.env`. The folder
-must be new or empty; only what a repository starts with may be there (`.git`, `.gitignore`, `README.md`, `LICENSE`),
-and a `.gitignore` that is there is kept.
+- no option: `ui/components/Tickets.lyncb`, and the sign-in: `ui/Account.lyncb`, `ui/pages/Login.lyncb`, `Register.lyncb`, `Dashboard.lyncb` and
+  the migration of the table `users`
+- `--saas`: the sign-in, `ui/pages/Projects.lyncb` and `Settings.lyncb`, and the migration of `projects`
+- `--minimal`: nothing more, and no `"auth"` in `lyn.json`
+- `--api`: `ui/api/Ping.lyncb` in place of the pages, and no `"auth"`
+
+`--preset=saas` is the same as `--saas`. The folder has to be empty, but for what a new repository has:
+`.git`, `README.md`, `LICENSE` and a `.gitignore`, which gets the lines that it lacks.
+
+The app's name comes from its folder: `lyncb new my-shop` names it "My Shop" in `lyn.json` and `.env`.
 
 ## Upgrading an existing project
 

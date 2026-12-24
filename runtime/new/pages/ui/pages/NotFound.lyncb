@@ -1,0 +1,15 @@
+*> @Namespace("App.Pages")
+*> The page for an address that isn't there
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. NotFound.
+
+       PROCEDURE DIVISION.
+       RENDER-COMPONENT.
+           CALL "LYN-PAGE-TITLE" USING "Not found"
+           RETURN (
+               <section>
+                   <h1>There is no such page</h1>
+                   <p><a href="/">To the first page</a></p>
+               </section>
+           ).
+       END PROGRAM NotFound.

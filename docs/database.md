@@ -186,7 +186,7 @@ COBOL can't take a row out of a list. Let SQL do the sums, or walk through the t
 
 Put a `.sql` file in `database/migrations`, named so that file-name order is the order to run them in; the part
 after a line `-- down` undoes it. `lyncb migrate` runs the new ones (also in production, before the server starts),
-`lyncb migrate --rollback` undoes the last run (both are one transaction: `BEGIN`, `COMMIT` and `ROLLBACK` can't stand in
+`lyncb migrate:rollback` undoes the last run (both are one transaction: `BEGIN`, `COMMIT` and `ROLLBACK` can't stand in
 such a file), and [Studio](studio.md#what-the-tabs-do)'s Migrations tab does the
 same in development. An `@Init` program works too: add a column after looking whether it is there:
 

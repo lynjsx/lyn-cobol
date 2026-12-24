@@ -371,14 +371,22 @@ static const char *const COBC_FLAGS[] = {"-b", "-free", "-fstatic-call", "-fec=E
 #endif
     NULL};
 
+/* app_v3_<16 hex digits>.so: the folder may be one of the app's own, or others may use it too */
+static bool a_library(const char *name) {
+    if (strncmp(name, "app_", 4) != 0) return false;
+    name += 4;
+    if (*name == 'v') { name += 1 + strspn(name + 1, "0123456789"); if (*name++ != '_') return false; }
+    return strspn(name, "0123456789abcdef") == 16 && strcmp(name + 16, "." LIB_EXT) == 0;
+}
+
 /* Files of earlier versions of the app; another server may have just written one, so young ones stay */
-static void drop_old(const char *dir, const char *prefix, const char *keep) {
+static void drop_old(const char *dir, const char *keep) {
     DIR *dp = opendir(dir);
     struct dirent *de;
     while (dp && (de = readdir(dp)) != NULL) {
         char full[PATH_MAX];
         struct stat st;
-        if (strncmp(de->d_name, prefix, strlen(prefix)) != 0 || strstr(de->d_name, keep)) continue;
+        if (!a_library(de->d_name) || strstr(de->d_name, keep)) continue;
         if (snprintf(full, sizeof(full), "%s/%s", dir, de->d_name) < (int)sizeof(full) && lstat(full, &st) == 0 &&
             time(NULL) - st.st_mtime > 600) (void)(S_ISDIR(st.st_mode) ? 0 : unlink(full));
     }
@@ -413,7 +421,7 @@ static bool build_library(LynApp *app, const char *const *cob, size_t n, const c
     free(argv);
     if (ok && rename(tmp, out_path) != 0) { ok = false; lynbuf_appendf(&out, "cannot write %s", out_path); }
     if (!ok) { lyn_cobc_errors(out.data, app->files, cob, n, errors); unlink(tmp); }
-    else drop_old(dir, "app_", name);
+    else drop_old(dir, name);
     lynbuf_free(&out);
     return ok;
 }
@@ -564,6 +572,13 @@ static void register_components(LynApp *app, const LynVal *ast, const char *file
 
 bool (*lyn_app_before_load)(const char *root_dir, char *why, size_t cap);
 
+/* May what is in the cache folder's gen/ be deleted by its name? The names are like those of others (01_init.js), so only in a
+ * .lyn-cache. In another folder that "cache" in lyn.json names, an old file stays; it is in no build. */
+static bool own_cache(const LynApp *app) {
+    const char *base = strrchr(app->paths->cache, '/');
+    return base && strcmp(base, "/.lyn-cache") == 0;
+}
+
 /* What was generated for a file that has another name now, or is gone */
 static void drop_generated(const char *dir, char *const *cob, LynCompileResult *const *files, size_t n) {
     DIR *dp = opendir(dir);
@@ -643,7 +658,7 @@ static bool compile_app(LynApp *app, LynVal *errors) {
             free(old);
             snprintf(out, sizeof(out), "%s/%02zu_%s.js", gen_dir, i, flat);
             if (*app->files[i]->js_src) lyn_write_file_atomic(out, app->files[i]->js_src, strlen(app->files[i]->js_src), 0644);
-            else unlink(out);
+            else if (own_cache(app)) unlink(out);
             lynbuf_puts(&all, code);
             lynbuf_putc(&all, '\n');
             register_functions(app, app->files[i]->ast, paths[i]);
@@ -658,7 +673,7 @@ static bool compile_app(LynApp *app, LynVal *errors) {
                 lyn_arr_push(app->endpoints, rec);
             }
         }
-        drop_generated(gen_dir, cob, app->files, n);
+        if (own_cache(app)) drop_generated(gen_dir, cob, app->files, n);
         if (!ok) add_error(errors, "FILE", NULL, 0, "The folder .lyn-cache in the app can't be written");
         ok = ok && lyn_arr_len(errors) == before;
         char hash[65], version[65];
@@ -1120,7 +1135,7 @@ static LynApp *load(const char *root_dir, bool check, LynVal **errors_out) {
         ok = false;
     }
     if (!check && !app->env.unreadable && !lyn_env_validate_app_key(&app->env, key_err, sizeof(key_err))) {
-        add_error(errors, "H-05", NULL, 0, key_err);
+        add_error(errors, "APP_KEY", NULL, 0, key_err);
         ok = false;
     }
     const char *db = check ? "" : app->paths->database;
@@ -1333,13 +1348,68 @@ static char *with_ext(const LynRuntimeFile *f, const char *ext) {
     return lynbuf_steal(&b);
 }
 
-/* The standard layout (docs/project-structure.md): lyn.json with every key, .env with a random APP_KEY,
- * .gitignore, ui/pages, ui/components, public/, database/migrations/, and the files of runtime/new/ */
-bool lyn_app_scaffold_new(const char *target_dir, const char *ext, char *err, size_t cap) {
+static const struct { const char *name, *parts[5]; } PRESETS[] = { /* folders of runtime/new/ */
+    {"default", {"common", "pages", "account", "default", NULL}}, {"minimal", {"common", "pages", "minimal", NULL}},
+    {"api", {"common", "api", NULL}}, {"saas", {"common", "pages", "account", "saas", NULL}}, {NULL, {NULL}}};
+
+/* The file of runtime/new/ that a new project of this preset has, as the project calls it, or NULL */
+static const char *starter_file(const LynRuntimeFile *f, const char *const *parts) {
+    for (int i = 0; parts[i] && strncmp(f->name, "new/", 4) == 0; i++) {
+        size_t n = strlen(parts[i]);
+        if (strncmp(f->name + 4, parts[i], n) != 0 || f->name[4 + n] != '/') continue;
+        const char *file = f->name + 5 + n;
+        return strcmp(file, "gitignore") == 0 ? ".gitignore" : file;
+    }
+    return NULL;
+}
+
+bool lyn_app_clear(const char *root_dir, char *why, size_t cap) {
+    char root[PATH_MAX];
+    if (!realpath(root_dir, root)) { snprintf(why, cap, "There is no folder %s", root_dir); return false; }
+    LynPaths *pp = malloc(sizeof(LynPaths));
+    lyn_paths_resolve(root, NULL, pp, false);
+    size_t n = strlen(root);
+    bool own = strncmp(pp->cache, root, n) == 0 && strcmp(pp->cache + n, "/.lyn-cache") == 0, ok = own && lyn_delete_tree(pp->cache);
+    if (!own) snprintf(why, cap, "\"cache\" in lyn.json names %s, which may hold files of yours: delete there by hand what you don't need", pp->cache);
+    else if (!ok) snprintf(why, cap, "%s can't be deleted", pp->cache);
+    free(pp);
+    return ok;
+}
+
+/* The standard layout (docs/project-structure.md): lyn.json with every key, .env with a random APP_KEY that only its owner
+ * reads, and the files of the preset's folders in runtime/new/ */
+/* A repository's own .gitignore stays, with what Lyn needs below it when it doesn't have that yet */
+static bool add_ignored(const char *path, const LynRuntimeFile *f) {
+    char *old = lyn_read_file_alloc(path, NULL);
+    bool env = false, cache = false;
+    for (const char *p = old ? old : ""; *p; p += strcspn(p, "\n"), p += *p == '\n') {
+        size_t n = strcspn(p, "\r\n");
+        env = env || (n == 4 && strncmp(p, ".env", 4) == 0);
+        cache = cache || strncmp(p, ".lyn-cache", 10) == 0;
+    }
+    bool ok = old != NULL;
+    if (ok && !(env && cache)) {
+        LynBuf b;
+        lynbuf_init(&b);
+        lynbuf_appendf(&b, "%s%s%.*s", old, *old && old[strlen(old) - 1] != '\n' ? "\n" : "", (int)f->len, (const char *)f->data);
+        ok = lyn_write_file_atomic(path, b.data, b.len, 0644);
+        lynbuf_free(&b);
+    }
+    free(old);
+    return ok;
+}
+
+bool lyn_app_scaffold_new(const char *target_dir, const char *preset, const char *ext, char *err, size_t cap) {
     char p[PATH_MAX], name[256];
     if (!target_dir || !*target_dir) { snprintf(err, cap, "Where to? lyncb new <dir>"); return false; }
     const char *dot_ext = lyn_ext_named(ext ? ext : &LYN_EXT[1]);
     if (!dot_ext) { snprintf(err, cap, "Unknown extension '%.80s': Lyn's source files end in " LYN_EXTS, ext); return false; }
+    int which = 0;
+    while (preset && PRESETS[which].name && strcmp(PRESETS[which].name, preset) != 0) which++;
+    if (!PRESETS[which].name) { snprintf(err, cap, "There is no preset '%.100s': default, minimal, api and saas", preset); return false; }
+    const char *const *parts = PRESETS[which].parts;
+    bool accounts = false;
+    for (int i = 0; parts[i]; i++) accounts = accounts || strcmp(parts[i], "account") == 0;
     app_name_of(target_dir, name, sizeof(name));
     LynVal *nm = lyn_str(name);
     char *name_json = lyn_json_stringify(nm);
@@ -1359,8 +1429,9 @@ bool lyn_app_scaffold_new(const char *target_dir, const char *ext, char *err, si
         "    \"navigation\": \"mpa\",\n"
         "    \"database\": \"database/app.sqlite\",\n"
         "    \"migrations\": \"database/migrations\",\n"
+        "%s"
         "    \"port\": 8080\n"
-        "}\n", name_json, dot_ext + 1);
+        "}\n", name_json, dot_ext + 1, accounts ? "    \"auth\": { \"table\": \"users\" },\n" : "");
     free(name_json);
     char *key = lyn_random_hex(32);
     char *env_name = lyn_strdup(name);
@@ -1395,12 +1466,12 @@ bool lyn_app_scaffold_new(const char *target_dir, const char *ext, char *err, si
             }
         }
         for (const LynRuntimeFile *f = lyn_runtime_files; ok && f->name; f++) {
-            if (strncmp(f->name, "new/", 4) != 0) continue;
-            bool gitignore = strcmp(f->name, "new/gitignore") == 0;
-            const char *fname = gitignore ? ".gitignore" : f->name + 4;
+            const char *fname = starter_file(f, parts);
+            if (!fname) continue;
+            bool gitignore = strcmp(fname, ".gitignore") == 0;
             size_t el = lyn_ext_len(fname);
             if (snprintf(p, sizeof(p), "%s/%.*s%s", target_dir, (int)(strlen(fname) - el), fname, el ? dot_ext : "") >= (int)sizeof(p)) { snprintf(err, cap, "The path is too long"); ok = false; break; }
-            if (gitignore && access(p, F_OK) == 0) continue; /* the repository's own stays */
+            if (gitignore && access(p, F_OK) == 0) { if (writing && !add_ignored(p, f)) { snprintf(err, cap, "%s can't be written", p); ok = false; } continue; }
             if (!writing && access(p, F_OK) == 0) { snprintf(err, cap, "%s is already there", p); ok = false; break; }
             char *text = with_ext(f, dot_ext); /* (the first page says its own name) */
             if (writing && !lyn_write_file_atomic(p, text, strlen(text), 0644)) { snprintf(err, cap, "%s can't be written", p); ok = false; }

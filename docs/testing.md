@@ -39,7 +39,7 @@ try {
 } finally { server.kill(); }
 ```
 
-This one passes in a new app made with `lyncb new`.
+This one passes in a new app made with `lyncb new`. It goes with the page that `lyncb new` made: change it when you change that.
 
 - Give the tests a database of their own: a copy of the app with `"database": ":memory:"` in `lyn.json`.
 - A wrong answer for a function: `{"ok": false, "error": "..."}`, with the status of `@Auth` (401, 403), `@RateLimit` (429)
@@ -50,6 +50,6 @@ This one passes in a new app made with `lyncb new`.
 
 ```yaml
 - run: sudo apt-get update && sudo apt-get install -y gnucobol3 libsqlite3-dev build-essential
-- run: git clone --depth 1 -b v0.3.0 https://github.com/lynjsx/lyn-cobol /tmp/lyn && make -C /tmp/lyn
+- run: git clone --depth 1 -b v0.4.0 https://github.com/lynjsx/lyn-cobol /tmp/lyn && make -C /tmp/lyn
 - run: /tmp/lyn/bin/lyncb check .
 ```

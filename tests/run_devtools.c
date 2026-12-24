@@ -776,16 +776,16 @@ static void test_scaffold(void) {
     char err[600] = "";
     rm_rf(TMP "/new");
     lyn_mkdir_p(TMP "/new");
-    CHECK(!lyn_app_scaffold_new("", NULL, err, sizeof(err)) && strstr(err, "Where to?"), "no folder: %s", err);
-    CHECK(!lyn_app_scaffold_new(NULL, NULL, err, sizeof(err)), "NULL folder");
+    CHECK(!lyn_app_scaffold_new("", NULL, NULL, err, sizeof(err)) && strstr(err, "Where to?"), "no folder: %s", err);
+    CHECK(!lyn_app_scaffold_new(NULL, NULL, NULL, err, sizeof(err)), "NULL folder");
 
     /* a new folder whose name has a space */
     const char *dir = TMP "/new/my shop_v2";
-    CHECK(lyn_app_scaffold_new(dir, NULL, err, sizeof(err)), "a new app in a folder with a space: %s", err);
+    CHECK(lyn_app_scaffold_new(dir, NULL, NULL, err, sizeof(err)), "a new app in a folder with a space: %s", err);
     char *cfg = slurp(TMP "/new/my shop_v2/lyn.json"), *env = slurp(TMP "/new/my shop_v2/.env");
     LynVal *j = cfg ? json_of(cfg) : NULL;
-    static const char *const KEYS[] = {"name", "sources", "pages", "components", "extension", "public", "cache", "navigation", "database", "migrations", "port", NULL};
-    bool keys = j && j->type == LYN_OBJ && j->u.o.len == 11;
+    static const char *const KEYS[] = {"name", "sources", "pages", "components", "extension", "public", "cache", "navigation", "database", "migrations", "auth", "port", NULL};
+    bool keys = j && j->type == LYN_OBJ && j->u.o.len == 12;
     for (int i = 0; KEYS[i] && keys; i++) keys = strcmp(j->u.o.entries[i].key, KEYS[i]) == 0;
     CHECK(keys, "lyn.json has the standard keys, in order: %s", cfg ? cfg : "(none)");
     CHECK(strcmp(lyn_obj_get_str(j, "name", ""), "My Shop V2") == 0 && strcmp(lyn_obj_get_str(j, "database", ""), "database/app.sqlite") == 0 &&
@@ -808,13 +808,13 @@ static void test_scaffold(void) {
     }
     lyn_free(j);
     /* a second app has another key */
-    CHECK(lyn_app_scaffold_new(TMP "/new/second", NULL, err, sizeof(err)), "a second app: %s", err);
+    CHECK(lyn_app_scaffold_new(TMP "/new/second", NULL, NULL, err, sizeof(err)), "a second app: %s", err);
     char *env2 = slurp(TMP "/new/second/.env");
     CHECK(env2 && k && strncmp(strstr(env2, "APP_KEY="), k, 72) != 0, "with another APP_KEY");
     free(cfg); free(env); free(env2);
 
     /* the other extension: every file, and what the first page says of itself */
-    CHECK(lyn_app_scaffold_new(TMP "/new/lcob", "lcob", err, sizeof(err)), "a new app of .lcob files: %s", err);
+    CHECK(lyn_app_scaffold_new(TMP "/new/lcob", NULL, "lcob", err, sizeof(err)), "a new app of .lcob files: %s", err);
     cfg = slurp(TMP "/new/lcob/lyn.json");
     char *home = slurp(TMP "/new/lcob/ui/pages/Index.lcob");
     CHECK(cfg && strstr(cfg, "\"extension\": \"lcob\"") && home && strstr(home, "ui/pages/Index.lcob") && !strstr(home, ".lyncb") && !exists(TMP "/new/lcob/ui/pages/Index.lyncb"),
@@ -827,7 +827,7 @@ static void test_scaffold(void) {
     CHECK(all, "every source file is .lcob");
     lyn_free(found);
     static const char *const NO_EXT[] = {"php", ".lcob", "LCOB", "", "../lcob", "lcob ", "cob", NULL};
-    for (int i = 0; NO_EXT[i]; i++) CHECK(!lyn_app_scaffold_new(TMP "/new/wrong", NO_EXT[i], err, sizeof(err)) && strstr(err, ".lyncb or .lcob") && !exists(TMP "/new/wrong"),
+    for (int i = 0; NO_EXT[i]; i++) CHECK(!lyn_app_scaffold_new(TMP "/new/wrong", NULL, NO_EXT[i], err, sizeof(err)) && strstr(err, ".lyncb or .lcob") && !exists(TMP "/new/wrong"),
                                           "'%s' is refused before anything is written: %s", NO_EXT[i], err);
 
     static const struct { const char *name; size_t ext; } NAMES[] = {
@@ -837,11 +837,11 @@ static void test_scaffold(void) {
     for (size_t i = 0; i < sizeof(NAMES) / sizeof(NAMES[0]); i++) CHECK(lyn_ext_len(NAMES[i].name) == NAMES[i].ext, "%s has an extension of %zu", NAMES[i].name ? NAMES[i].name : "(nothing)", NAMES[i].ext);
 
     /* into the same folder again, a file, a folder that isn't empty */
-    CHECK(!lyn_app_scaffold_new(dir, NULL, err, sizeof(err)) && strstr(err, "not empty"), "the same folder again: %s", err);
+    CHECK(!lyn_app_scaffold_new(dir, NULL, NULL, err, sizeof(err)) && strstr(err, "not empty"), "the same folder again: %s", err);
     put(TMP "/new/file", "x");
-    CHECK(!lyn_app_scaffold_new(TMP "/new/file", NULL, err, sizeof(err)) && strstr(err, "is a file"), "a file: %s", err);
+    CHECK(!lyn_app_scaffold_new(TMP "/new/file", NULL, NULL, err, sizeof(err)) && strstr(err, "is a file"), "a file: %s", err);
     put(TMP "/new/busy/notes.txt", "mine");
-    CHECK(!lyn_app_scaffold_new(TMP "/new/busy", NULL, err, sizeof(err)) && strstr(err, "not empty (notes.txt)"), "a folder with a file of its own: %s", err);
+    CHECK(!lyn_app_scaffold_new(TMP "/new/busy", NULL, NULL, err, sizeof(err)) && strstr(err, "not empty (notes.txt)"), "a folder with a file of its own: %s", err);
     CHECK(!exists(TMP "/new/busy/lyn.json") && !exists(TMP "/new/busy/.env"), "and nothing was written there");
 
     /* what a repository starts with is fine, and its .gitignore stays */
@@ -849,29 +849,31 @@ static void test_scaffold(void) {
     put(TMP "/new/repo/README.md", "# repo\n");
     put(TMP "/new/repo/LICENSE", "MIT\n");
     put(TMP "/new/repo/.gitignore", "my-own\r\n");
-    CHECK(lyn_app_scaffold_new(TMP "/new/repo", NULL, err, sizeof(err)), "a fresh repository (.git, README.md, LICENSE, .gitignore): %s", err);
+    CHECK(lyn_app_scaffold_new(TMP "/new/repo", NULL, NULL, err, sizeof(err)), "a fresh repository (.git, README.md, LICENSE, .gitignore): %s", err);
     char *gi = slurp(TMP "/new/repo/.gitignore"), *readme = slurp(TMP "/new/repo/README.md");
-    CHECK(gi && strcmp(gi, "my-own\r\n") == 0 && readme && strcmp(readme, "# repo\n") == 0, "its .gitignore and README stay as they were");
+    CHECK(gi && strncmp(gi, "my-own\r\n.env\n", 13) == 0 && readme && strcmp(readme, "# repo\n") == 0, "its README stays, and its .gitignore gets the lines that it lacks");
     free(gi); free(readme);
 
     /* names with quotes and dots; a name of nothing but dashes */
-    CHECK(lyn_app_scaffold_new(TMP "/new/quo\"te.app", NULL, err, sizeof(err)), "a folder name with a quote: %s", err);
+    CHECK(lyn_app_scaffold_new(TMP "/new/quo\"te.app", NULL, NULL, err, sizeof(err)), "a folder name with a quote: %s", err);
     cfg = slurp(TMP "/new/quo\"te.app/lyn.json");
     env = slurp(TMP "/new/quo\"te.app/.env");
     j = cfg ? json_of(cfg) : NULL;
     CHECK(j && strcmp(lyn_obj_get_str(j, "name", ""), "Quo\"te App") == 0 && env && strstr(env, "APP_NAME=\"Quo te App\""),
           "the quote is JSON in lyn.json and gone from .env: %s", env ? env : "");
     lyn_free(j); free(cfg); free(env);
-    CHECK(lyn_app_scaffold_new(TMP "/new/---/", NULL, err, sizeof(err)), "a folder of dashes: %s", err);
+    CHECK(lyn_app_scaffold_new(TMP "/new/---/", NULL, NULL, err, sizeof(err)), "a folder of dashes: %s", err);
     cfg = slurp(TMP "/new/---/lyn.json");
     CHECK(cfg && strstr(cfg, "\"My App\""), "is My App");
     free(cfg);
+
+    CHECK(!lyn_app_scaffold_new(TMP "/new/blog", "blog", NULL, err, sizeof(err)) && strstr(err, "no preset 'blog'") && !exists(TMP "/new/blog"), "a preset that isn't there: %s", err);
 
     /* a folder nobody may write to */
     lyn_mkdir_p(TMP "/new/locked");
     chmod(TMP "/new/locked", 0555);
     if (geteuid() != 0) {
-        CHECK(!lyn_app_scaffold_new(TMP "/new/locked", NULL, err, sizeof(err)) && strstr(err, "can't be written"), "a read-only folder: %s", err);
+        CHECK(!lyn_app_scaffold_new(TMP "/new/locked", NULL, NULL, err, sizeof(err)) && strstr(err, "can't be written"), "a read-only folder: %s", err);
     } else printf("  (running as root: the read-only folder can't be tested)\n");
     chmod(TMP "/new/locked", 0755);
     /* a path that is too long */
@@ -879,7 +881,7 @@ static void test_scaffold(void) {
     memset(longp, 'a', sizeof(longp) - 1);
     longp[sizeof(longp) - 1] = '\0';
     memcpy(longp, TMP "/new/", strlen(TMP "/new/"));
-    CHECK(!lyn_app_scaffold_new(longp, NULL, err, sizeof(err)), "a path that is too long: %s", err);
+    CHECK(!lyn_app_scaffold_new(longp, NULL, NULL, err, sizeof(err)), "a path that is too long: %s", err);
     rm_rf(TMP "/new");
 }
 
@@ -3546,12 +3548,12 @@ static void test_small_apps(void) {
     free(key2);
     if (a) lyn_app_free(a);
     lyn_free(errs);
-    /* production without APP_KEY: H-05, and nothing runs */
+    /* production without APP_KEY: refused, and nothing runs */
     put(TMP "/noenv/.env", "APP_ENV=production\r\n");
     errs = NULL;
     a = lyn_app_load(TMP "/noenv", &errs);
     const LynVal *e2 = lyn_arr_get(errs, 0);
-    CHECK(!a && strcmp(lyn_obj_get_str(e2, "code", ""), "H-05") == 0 && strstr(lyn_obj_get_str(e2, "message", ""), "APP_KEY"), "production without APP_KEY: H-05: %s", errs ? lyn_json_stringify(errs) : "");
+    CHECK(!a && strcmp(lyn_obj_get_str(e2, "code", ""), "APP_KEY") == 0 && strstr(lyn_obj_get_str(e2, "message", ""), "APP_KEY"), "production without APP_KEY: %s", errs ? lyn_json_stringify(errs) : "");
     if (a) lyn_app_free(a);
     LynApp *b = lyn_app_broken(TMP "/noenv", errs);
     CHECK(status_of(b, "GET", "/_lyn/studio/api/overview", NULL, NULL, NULL) == 404, "and no Studio in production, also when broken");
@@ -4993,7 +4995,7 @@ static void test_crud_names(void) {
         {"{\"model\":\"goods\"}", 200, "Goods"},
         {"{\"model\":\"wides\"}", 200, "Wides"},
         {"{\"model\":\"MEMBERS\"}", 200, "\"table\":\"members\""},
-        {"{\"model\":\"User\"}", 200, "\"table\":\"users\""},
+        {"{\"model\":\"User\",\"public\":true}", 200, "\"table\":\"users\""},
         {"{\"model\":\"people\",\"virtual\":true}", 200, "Scrolling list"},
         {"{\"model\":\"logins\"}", 422, "taken when you name them"},
         {"{\"model\":\"logins\",\"fields\":\"role\"}", 200, "Logins"},
@@ -5467,6 +5469,7 @@ static void test_ports(void) {
     CHECK(lyn_server_listen("example.com", 0, NULL, err, sizeof(err)) < 0 && strstr(err, "IPv4"), "a host name for --host: %s", err);
     if (!exists("bin/lyncb")) { printf("  (bin/lyncb isn't built: lyncb serve not tested)\n"); if (fd >= 0) close(fd); return; }
     lyn_mkdir_p(TMP "/serve");
+    put(TMP "/serve/lyn.json", "{}\n");
     put(TMP "/serve/.env", "APP_KEY=0123456789abcdef0123456789abcdef0123456789abcdef\n");
     char cmd[600];
     snprintf(cmd, sizeof(cmd), TMP "/serve --port %d", port);
@@ -5485,6 +5488,29 @@ static void test_ports(void) {
     }
     CHECK(refuses(TMP "/serve --port abc", TMP "/serve.out"), "--port abc stops");
     rm_rf(TMP "/serve");
+}
+
+/* lyncb clear: only the app's own .lyn-cache */
+static void test_clear_cache(void) {
+    printf("[21] the cache of an app\n");
+    char why[2 * PATH_MAX] = "";
+    CHECK(!lyn_app_clear(TMP "/nowhere", why, sizeof(why)) && strstr(why, "There is no folder"), "a folder that isn't there: %s", why);
+    lyn_mkdir_p(TMP "/clear/.lyn-cache/sub");
+    lyn_mkdir_p(TMP "/clear/mine");
+    put(TMP "/clear/mine/notes.txt", "mine\n");
+    put(TMP "/clear/.lyn-cache/sub/x.txt", "x\n");
+    put(TMP "/clear/lyn.json", "{\"cache\": \"mine\"}\n");
+    CHECK(!lyn_app_clear(TMP "/clear", why, sizeof(why)) && strstr(why, "may hold files of yours"), "a cache in another folder: %s", why);
+    CHECK(exists(TMP "/clear/mine/notes.txt"), "stays as it is");
+    put(TMP "/clear/lyn.json", "{}\n");
+    if (geteuid() != 0) { /* (root may delete everywhere) */
+        chmod(TMP "/clear/.lyn-cache/sub", 0555);
+        CHECK(!lyn_app_clear(TMP "/clear", why, sizeof(why)) && strstr(why, "can't be deleted"), "a file that can't be deleted: %s", why);
+        chmod(TMP "/clear/.lyn-cache/sub", 0755);
+    }
+    CHECK(lyn_app_clear(TMP "/clear", why, sizeof(why)) && !exists(TMP "/clear/.lyn-cache") && exists(TMP "/clear/lyn.json"), "its own is deleted, and nothing else");
+    CHECK(lyn_app_clear(TMP "/clear", why, sizeof(why)), "and may be missing");
+    rm_rf(TMP "/clear");
 }
 
 /* =========================================================================
@@ -5661,6 +5687,7 @@ int main(int argc, char **argv) {
     test_scaffold();
     test_broken_config();
     test_ports();
+    test_clear_cache();
     test_small_apps();
     test_units();
     test_profiler_units();

@@ -40,7 +40,12 @@ LynVal *lyn_project_check(const char *root_dir, const LynVal *build_errors);
 /* Every source file of the project (absolute paths, sorted) */
 LynVal *lyn_project_files(const char *root_dir);
 bool    lyn_delete_tree(const char *path);            /* a file, or a folder with what is in it; links aren't followed */
-bool    lyn_app_scaffold_new(const char *target_dir, const char *ext, char *err, size_t cap);
+/* Deletes the cache folder, when it is the .lyn-cache in the app. One that lyn.json names elsewhere may hold files of the
+ * app: false, and why */
+bool    lyn_app_clear(const char *root_dir, char *why, size_t cap);
+/* A new app in a folder that is new or empty (but for what a repository starts with). preset: "default", "minimal", "api",
+ * "saas", or NULL for the first; ext: "lyncb", "lcob", or NULL for the usual one */
+bool    lyn_app_scaffold_new(const char *target_dir, const char *preset, const char *ext, char *err, size_t cap);
 
 /* Main CLI bridge invoked directly by GnuCOBOL cobol/lyn-cli.cob */
 int32_t lyn_c_cli_main(int32_t *argc_ptr, char *cmdline, int32_t *cmdlen_ptr);
