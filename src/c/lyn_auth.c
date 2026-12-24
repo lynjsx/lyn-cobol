@@ -155,7 +155,7 @@ bool lyn_env_validate_app_key(const LynEnv *e, char *err_buf, size_t err_cap) {
         const char *k = lyn_env_get(e, "APP_KEY", "");
         if (!k || strlen(k) < 32) {
             if (err_buf && err_cap) {
-                snprintf(err_buf, err_cap, "APP_KEY must be set to at least 32 bytes in production (H-05)");
+                snprintf(err_buf, err_cap, "In production APP_KEY has to be set, in .env or the environment, to 32 characters or more. This makes one: openssl rand -hex 32");
             }
             return false;
         }

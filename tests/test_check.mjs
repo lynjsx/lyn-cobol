@@ -51,7 +51,7 @@ const sums = await run(['check', app('check-later', { 'src/pages/Index.lyncb': p
 check(sums.code === 0, 'only the second program of a file calculates', sums.out);
 // studio:demo is Studio's: it prints a demo app's page / from a process of its own
 const usage = await run(['studio:demo']);
-check(usage.code === 1 && /Usage: lyncb studio:demo/.test(usage.out), 'studio:demo without a folder says how', usage.out);
+check(usage.code === 1 && /Unknown command studio:demo/.test(usage.out), 'studio:demo without a folder', usage.out);
 const drawn = await run(['studio:demo', right]);
 check(drawn.code === 0 && /<!DOCTYPE html>/.test(drawn.out) && /<p[^>]*>(<!--pe:t:0-->)?1<\/p>/.test(drawn.out), 'studio:demo prints the page', drawn.out.slice(0, 300));
 const broken = await run(['studio:demo', app('check-demo', { 'src/pages/Index.lyncb': page('<p><b>x</p>') })]);

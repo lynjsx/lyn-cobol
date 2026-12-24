@@ -1,0 +1,15 @@
+*> @Namespace("App.Pages")
+*> The page /. Its title is the name in lyn.json, until it has one of its own: CALL "LYN-PAGE-TITLE" USING "Welcome"
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. Index.
+
+       PROCEDURE DIVISION.
+       RENDER-COMPONENT.
+           RETURN (
+               <section>
+                   <h1>It works</h1>
+                   <p>Everybody has projects of their own here. This page is ui/pages/Index.lyncb.</p>
+                   <p><a href="/register">Sign up</a> or <a href="/login">sign in</a> to see <a href="/dashboard">your dashboard</a>.</p>
+               </section>
+           ).
+       END PROGRAM Index.

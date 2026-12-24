@@ -19,7 +19,7 @@ endif
 C_SRCS    := $(wildcard src/c/*.c)
 C_OBJS    := $(patsubst src/c/%.c,build/obj/%.o,$(C_SRCS)) build/obj/lyn_runtime_files.o
 C_HDRS    := $(wildcard src/c/*.h)
-RUNTIME   := $(sort $(shell find runtime/dist runtime/ui runtime/port runtime/kit runtime/new -type f ! -name .DS_Store))
+RUNTIME   := $(sort $(shell find runtime/dist runtime/ui runtime/port runtime/kit runtime/make runtime/new -type f ! -name .DS_Store))
 COB_LIBS  := cobol/lyn-core.cob cobol/lyn-finance.cob cobol/lyn-security.cob
 COB_OBJS  := $(patsubst cobol/%.cob,build/obj/cob_%.o,$(COB_LIBS))
 
@@ -27,7 +27,9 @@ COB_OBJS  := $(patsubst cobol/%.cob,build/obj/cob_%.o,$(COB_LIBS))
 
 all: bin/lyncb
 
+# The first build: what the machine needs is there, or one sentence says what isn't
 build/obj:
+	@{ command -v $(COBC) && echo '#include <sqlite3.h>' | $(CC) $(CFLAGS) -E -xc -; } >/dev/null 2>&1 || { echo "Lyn COBOL needs GnuCOBOL 3.1.2 or later, a C compiler and SQLite's header sqlite3.h. Ubuntu, Debian: sudo apt install gnucobol3 build-essential libsqlite3-dev; macOS: xcode-select --install and brew install gnucobol"; exit 1; }
 	@mkdir -p build/obj bin
 
 build/obj/%.o: src/c/%.c $(C_HDRS) | build/obj

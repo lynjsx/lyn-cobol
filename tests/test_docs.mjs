@@ -25,7 +25,7 @@ for (const f of docs) {
   }
   const gone = f === 'docs/upgrading.md' ? ['LYN-QUEUE-COMPLETE'] : [];
   same([...new Set(text.match(/\bLYN-[A-Z0-9]+(?:-[A-Z0-9]+)+/g) || [])].filter(c => !calls.has(c) && !gone.includes(c)), [], `${f}: every call exists`);
-  same([...new Set([...text.matchAll(/lyncb (new|[a-z]+:[a-z]+|serve|check|list|lsp|build|test|migrate)\b/g)].map(m => m[1]))].filter(c => !source.includes(`strcmp(cmd, "${c}")`)), [], `${f}: every command exists`);
+  same([...new Set([...text.matchAll(/lyncb (new|[a-z]+:[a-z]+|serve|check|list|lsp|build|test|dev|clear|version|help|migrate)\b/g)].map(m => m[1]))].filter(c => !source.includes(`{"${c}", `)), [], `${f}: every command exists`);
   same([...new Set(text.match(/\b(?:LYN|APP|MAIL|SMTP|REDIS|CACHE|TRUSTED)_[A-Z0-9_]+/g) || [])].filter(c => !source.includes(`"${c}"`)), [], `${f}: every setting exists`);
   for (const [, to, at] of text.matchAll(/\]\(([^)#:]+)#([^)]+)\)/g)) check(read(path.join(path.dirname(f), to)).split('\n').some(l => /^#+ /.test(l) && l.replace(/^#+ /, '').toLowerCase().replace(/[^a-z0-9 -]/g, '').replaceAll(' ', '-') === at), `${f}: link to ${to}#${at}`);
   for (const [, to] of text.matchAll(/\]\(([^)#:]+)\)/g)) check(fs.existsSync(path.join(ROOT, path.dirname(f), to)), `${f}: link to ${to}`);
@@ -49,7 +49,7 @@ function callsAreRight(text, where) {
   }
   const words = text.replace(/<[^>]+>/g, ' ').replace(/&gt;/g, '>');
   same([...new Set([...words.matchAll(/\*> @([A-Za-z]+)/g)].map(m => m[1]))].filter(a => !annotations.has(a)), [], `${where}: every annotation exists`);
-  same([...new Set([...words.matchAll(/lyncb (new|[a-z]+:[a-z]+|serve|check|list|build|test|migrate)\b/g)].map(m => m[1]))].filter(c => !source.includes(`strcmp(cmd, "${c}")`)), [], `${where}: every command exists`);
+  same([...new Set([...words.matchAll(/lyncb (new|[a-z]+:[a-z]+|serve|check|list|build|test|dev|clear|version|help|migrate)\b/g)].map(m => m[1]))].filter(c => !source.includes(`{"${c}", `)), [], `${where}: every command exists`);
   same([...new Set(words.match(/\b(?:LYN|APP)_[A-Z0-9_]+/g) || [])].filter(c => !source.includes(`"${c}"`)), [], `${where}: every setting exists`);
 }
 /** A lyn.json in which lyncb check finds nothing wrong (it fails on a key of the wrong type) */

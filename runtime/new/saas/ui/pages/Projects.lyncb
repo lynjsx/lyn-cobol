@@ -1,0 +1,114 @@
+*> @Namespace("App.Pages")
+*> Every statement below asks for the account that is signed in, so nobody sees or changes the projects of somebody else
+*> @Auth
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. Projects.
+
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-USER            PIC X(2000) VALUE SPACES.
+       01 WS-SIGNED-IN       BINARY-LONG VALUE 0.
+       01 WS-ID              PIC X(20)  VALUE SPACES.
+       01 WS-ARGS            PIC X(100) VALUE "[]".
+       01 WS-LIST            PIC X(100000) VALUE "[]" IS STATE IS JSON.
+       01 WS-NAME            PIC X(200) VALUE SPACES IS STATE.
+       01 WS-ERROR           PIC X(200) VALUE SPACES IS STATE.
+
+       PROCEDURE DIVISION.
+       RENDER-COMPONENT.
+           CALL "LYN-AUTH-USER" USING WS-USER WS-SIGNED-IN
+           CALL "LYN-JSON-FIELD" USING WS-USER "id" WS-ID
+           CALL "LYN-JSON-ADD" USING WS-ARGS WS-ID
+           CALL "LYN-DB-QUERY" USING "SELECT id, name FROM projects WHERE user_id = ? ORDER BY id DESC LIMIT 200" WS-ARGS WS-LIST
+           CALL "LYN-PAGE-TITLE" USING "Projects"
+           RETURN (
+               <section>
+                   <h1>Your projects</h1>
+                   <form onSubmit={PREVENT-DEFAULT;
+                                   CALL "addProject" USING WS-NAME GIVING WS-LIST
+                                       ON EXCEPTION MOVE EVENT-ERROR TO WS-ERROR
+                                       NOT ON EXCEPTION MOVE SPACES TO WS-NAME WS-ERROR
+                                   END-CALL}>
+                       <label>Name <input type="text" name="name" required value={WS-NAME} onInput={MOVE EVENT-VALUE TO WS-NAME} /></label>
+                       <button type="submit">Add</button>
+                   </form>
+                   {WS-ERROR != "" ? <p role="alert">{WS-ERROR}</p> : null}
+                   {WS-LIST.length = 0 ? <p>None yet.</p> : null}
+                   <ul>
+                       {WS-LIST.map((p) => (
+                           <li key={p.id}>{p.name}{" "}
+                               <button type="button" onClick={CALL "deleteProject" USING p.id GIVING WS-LIST
+                                                                  ON EXCEPTION MOVE EVENT-ERROR TO WS-ERROR
+                                                              END-CALL}>Delete</button>
+                           </li>
+                       ))}
+                   </ul>
+                   <p><a href="/dashboard">Dashboard</a></p>
+               </section>
+           ).
+       END PROGRAM Projects.
+
+*> @Auth
+*> @RateLimit(60, 60)
+*> @Params(name: string)
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. addProject.
+
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-USER            PIC X(2000) VALUE SPACES.
+       01 WS-SIGNED-IN       BINARY-LONG VALUE 0.
+       01 WS-ID              PIC X(20)  VALUE SPACES.
+       01 WS-ARGS            PIC X(100) VALUE "[]".
+       01 WS-NAME            PIC X(1000) VALUE SPACES.
+       01 WS-NEW             PIC X(1200) VALUE "[]".
+       01 WS-ROWS            PIC X(100000) VALUE "[]".
+
+       PROCEDURE DIVISION.
+           CALL "LYN-RPC-ARG-STR" USING 1 WS-NAME
+           IF WS-NAME = SPACES OR FUNCTION LENGTH(FUNCTION TRIM(WS-NAME)) > 200
+               CALL "LYN-RPC-THROW" USING "A project has a name of up to 200 characters"
+               GOBACK
+           END-IF
+           CALL "LYN-AUTH-USER" USING WS-USER WS-SIGNED-IN
+           CALL "LYN-JSON-FIELD" USING WS-USER "id" WS-ID
+           CALL "LYN-JSON-ADD" USING WS-ARGS WS-ID
+           CALL "LYN-JSON-ADD" USING WS-NEW WS-ID
+           CALL "LYN-JSON-ADD" USING WS-NEW WS-NAME
+           CALL "LYN-DB-EXEC" USING "INSERT INTO projects (user_id, name) VALUES (?, ?)" WS-NEW
+           CALL "LYN-DB-QUERY" USING "SELECT id, name FROM projects WHERE user_id = ? ORDER BY id DESC LIMIT 200" WS-ARGS WS-ROWS
+           CALL "LYN-RPC-RETURN-JSON" USING WS-ROWS
+           GOBACK.
+       END PROGRAM addProject.
+
+*> @Auth
+*> @Params(id: int)
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. deleteProject.
+
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-USER            PIC X(2000) VALUE SPACES.
+       01 WS-SIGNED-IN       BINARY-LONG VALUE 0.
+       01 WS-ID              PIC X(20)  VALUE SPACES.
+       01 WS-ARGS            PIC X(100) VALUE "[]".
+       01 WS-PROJECT         PIC X(20) VALUE SPACES.
+       01 WS-WHICH           PIC X(100) VALUE "[]".
+       01 WS-ROWS            PIC X(100000) VALUE "[]".
+
+       PROCEDURE DIVISION.
+           CALL "LYN-RPC-ARG-STR" USING 1 WS-PROJECT
+           CALL "LYN-AUTH-USER" USING WS-USER WS-SIGNED-IN
+           CALL "LYN-JSON-FIELD" USING WS-USER "id" WS-ID
+           CALL "LYN-JSON-ADD" USING WS-ARGS WS-ID
+           CALL "LYN-JSON-ADD" USING WS-WHICH WS-PROJECT
+           CALL "LYN-JSON-ADD" USING WS-WHICH WS-ID
+           CALL "LYN-DB-EXEC" USING "DELETE FROM projects WHERE id = ? AND user_id = ?" WS-WHICH
+           IF RETURN-CODE NOT = 1
+               CALL "LYN-RPC-THROW" USING "You have no such project"
+               GOBACK
+           END-IF
+           CALL "LYN-DB-QUERY" USING "SELECT id, name FROM projects WHERE user_id = ? ORDER BY id DESC LIMIT 200" WS-ARGS WS-ROWS
+           CALL "LYN-RPC-RETURN-JSON" USING WS-ROWS
+           GOBACK.
+       END PROGRAM deleteProject.

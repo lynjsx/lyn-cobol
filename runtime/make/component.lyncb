@@ -1,0 +1,10 @@
+*> @Namespace("App.Components")
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. __NAME__.
+
+       PROCEDURE DIVISION.
+       RENDER-COMPONENT.
+           RETURN (
+               <div>{children}</div>
+           ).
+       END PROGRAM __NAME__.
