@@ -258,7 +258,14 @@ LynVal *lyn_lsp_handle_message(const LynVal *msg, LynVal **notification_out) {
         lyn_obj_set(resp, "result", lyn_null());
         return resp;
     }
-    return NULL;
+    if (!id || !*method) return NULL; /* a notification, or an answer of the editor's */
+    LynVal *resp = lyn_obj(), *error = lyn_obj(); /* every question gets an answer: the editor waits for one */
+    lyn_obj_set_str(resp, "jsonrpc", "2.0");
+    lyn_obj_set(resp, "id", lyn_clone(id));
+    lyn_obj_set_int(error, "code", -32601);
+    lyn_obj_set_str(error, "message", "lyncb lsp doesn't do this");
+    lyn_obj_set(resp, "error", error);
+    return resp;
 }
 
 static void lsp_send(const LynVal *obj) {
