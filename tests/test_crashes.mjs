@@ -55,11 +55,21 @@ for (const production of [true, false]) {
     await sleep(700);
     same([ends(s), (await get(s, '/')).status], [12, 200], `${mode}: and none without a reason`);
 
+    // several at once ask for that page without a pause: the others are served, or read that they should come back, but never wait
+    const other = {}, end = Date.now() + 3000;
+    let worst = 0;
+    await Promise.all([...[1, 2].map(async () => { while (Date.now() < end) await get(s, '/crash'); }), ...[1, 2, 3].map(async () => {
+      while (Date.now() < end) { const r = await get(s, '/'); worst = Math.max(worst, r.ms); const k = r.status === 503 && r.headers['retry-after'] !== '1' ? 'no Retry-After' : r.status; other[k] = (other[k] || 0) + 1; await sleep(10); }
+    })]);
+    const cut = Object.entries(other).reduce((n, [k, v]) => n + (k === '200' || k === '503' ? 0 : v), 0);
+    check(other[200] > 0 && cut <= (other[200] + (other[503] || 0)) / 50 && worst < 3000, `${mode}: while others ask for it all the time, visitors get an answer`, `${JSON.stringify(other)}, ${worst} ms`);
+    check(await until('', async () => (await get(s, '/')).status === 200), `${mode}: and afterwards all is well`);
+
     // jobs that end their worker wait longer each time, the site doesn't
     same((await get(s, '/jobs')).status, 200, `${mode}: jobs are queued`);
     const before = ends(s), odd = [];
     let asked = 0;
-    for (const end = Date.now() + 6000; Date.now() < end; asked++) { const r = await get(s, '/'); if (r.status !== 200 && r.status !== 'ECONNRESET' || r.ms > 3000) odd.push([r.status, r.ms]); await sleep(50); }
+    for (const end = Date.now() + 6000; Date.now() < end; asked++) { const r = await get(s, '/'); if (![200, 503].includes(r.status) || r.ms > 3000) odd.push([r.status, r.ms]); await sleep(50); }
     same(odd, [], `${mode}: the site answers while jobs end one worker after the other`);
     const n = ends(s) - before;
     check(asked > 20 && n >= 2 && n <= 4, `${mode}: the jobs wait 1, 2, 4 seconds`, `${n} in 6 s\n${s.log.slice(-900)}`);

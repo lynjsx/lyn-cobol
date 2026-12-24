@@ -142,11 +142,13 @@ struct LynWorker {
     LynApp     *app;
     atomic_bool running;
     pthread_t   thread;
+    LynAtEnd    at_end;
 };
 
 static void *work(void *arg) {
     LynWorker *w = arg;
     struct timespec nap = {0, 250 * 1000000L};
+    lyn_cobrt_at_end(&w->at_end); /* (the job's own comes first) */
     while (atomic_load(&w->running)) {
         while (atomic_load(&w->running) && lyn_work_one_task(w->app, (int64_t)time(NULL))) {}
         if (!lyn_work_one_job(w->app)) nanosleep(&nap, NULL);
@@ -154,12 +156,13 @@ static void *work(void *arg) {
     return NULL;
 }
 
-LynWorker *lyn_worker_start(LynApp *app) {
+LynWorker *lyn_worker_start(LynApp *app, void (*cut_off)(void *ctx, const char *what), void *ctx) {
     LynWorker *w = calloc(1, sizeof(*w));
     pthread_attr_t at;
     pthread_attr_init(&at);
     pthread_attr_setstacksize(&at, 8 * 1024 * 1024);
     w->app = app;
+    w->at_end = (LynAtEnd){cut_off, ctx, NULL};
     atomic_store(&w->running, true);
     if (pthread_create(&w->thread, &at, work, w) != 0) { free(w); w = NULL; }
     pthread_attr_destroy(&at);

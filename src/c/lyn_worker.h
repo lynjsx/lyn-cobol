@@ -20,8 +20,8 @@ void lyn_work_ends(LynApp *app);
 /* Runs a scheduled task now, as from the scheduler, whose locks are the caller's; false: err says why (never empty) */
 bool lyn_run_task(LynApp *app, size_t index, const char *name, double *ms, char *err, size_t cap);
 
-/* A thread that does both for as long as it runs */
-LynWorker *lyn_worker_start(LynApp *app);
+/* A thread that does both for as long as it runs. cut_off is called when a program in it ends the whole process */
+LynWorker *lyn_worker_start(LynApp *app, void (*cut_off)(void *ctx, const char *what), void *ctx);
 void       lyn_worker_stop(LynWorker *w);
 
 #ifdef __cplusplus

@@ -47,11 +47,19 @@ struct LynServer {
     atomic_int    connections;
     atomic_int    streams;
     atomic_long   body_bytes;
+    pthread_mutex_t mu;     /* the connections, for the one whose program ends this process */
+    struct Conn  *first;
     pthread_t     thread;
 };
 
-typedef struct {
+/* How far a connection is. Who has no answer yet can be told to come back by another thread (TOLD), once */
+enum { READING, ASKED, ANSWERING, STREAMING, TOLD, OVER };
+
+typedef struct Conn {
     LynServer *srv;
+    struct Conn *next, *prev;
+    atomic_int state;
+    atomic_bool head;       /* it is a HEAD request */
     int        fd;
     char       remote_ip[64];
     long       reserved;    /* of MAX_BODIES_TOTAL, until the request is answered */
@@ -510,23 +518,79 @@ static void run_stream(Conn *c, LynVal *req, const LynHttpResponse *resp) {
     atomic_fetch_sub(&srv->streams, 1);
 }
 
+size_t lyn_server_come_back(char *out, size_t cap, long long seconds, bool head) {
+    static const char text[] = "The site is starting again. Please try again in a moment.\n";
+    return (size_t)snprintf(out, cap, "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\n"
+        "X-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nRetry-After: %lld\r\nContent-Length: %zu\r\n\r\n%s",
+        seconds, sizeof(text) - 1, head ? "" : text);
+}
+
+/* From one state to the next, unless this connection was told to come back meanwhile */
+static bool goes_on(Conn *c, int from, int to) { return atomic_compare_exchange_strong(&c->state, &from, to); }
+
+/* This process ends: those who wait for their turn read that they should come back, and answers on their way are finished */
+static void tell_the_others(LynServer *srv, const Conn *mine) {
+    char out[512];
+    pthread_mutex_lock(&srv->mu);
+    for (Conn *c = srv->first; c; c = c->next) {
+        if (c == mine || !(goes_on(c, READING, TOLD) || goes_on(c, ASKED, TOLD))) continue;
+        ssize_t sent = send(c->fd, out, lyn_server_come_back(out, sizeof(out), 1, atomic_load(&c->head)), 0);
+        (void)sent;
+        shutdown(c->fd, SHUT_WR);
+    }
+    pthread_mutex_unlock(&srv->mu);
+    for (int i = 0; i < 100; i++) {
+        bool busy = false;
+        pthread_mutex_lock(&srv->mu);
+        for (Conn *c = srv->first; c && !busy; c = c->next) busy = c != mine && atomic_load(&c->state) == ANSWERING;
+        pthread_mutex_unlock(&srv->mu);
+        if (!busy) break;
+        nap_ms(5);
+    }
+}
+
+void lyn_server_cut_off(void *srv, const char *what) {
+    (void)what;
+    atomic_store(&((LynServer *)srv)->running, false);
+    tell_the_others(srv, NULL);
+}
+
 static bool is_head(const LynVal *req) { return strcmp(lyn_obj_get_str(req, "method", ""), "HEAD") == 0; }
 
 /* The program that was to answer ends this process: the visitor still gets an answer. (Another worker starts then, lyn_serve.c) */
-typedef struct { const Conn *c; const LynVal *req; } Asked;
+typedef struct { Conn *c; const LynVal *req; } Asked;
 static void cut_off(void *ctx, const char *what) {
     const Asked *a = ctx;
     LynHttpResponse resp;
     lyn_http_cut_off(a->c->srv->app, a->req, what, &resp);
     atomic_store(&a->c->srv->running, false); /* who comes after this answer is for the next worker, not cut off with this one */
     send_response(a->c->fd, &resp, is_head(a->req));
+    tell_the_others(a->c->srv, a->c);
+}
+
+static void keep(Conn *c) {
+    pthread_mutex_lock(&c->srv->mu);
+    c->next = c->srv->first;
+    if (c->next) c->next->prev = c;
+    c->srv->first = c;
+    pthread_mutex_unlock(&c->srv->mu);
+}
+
+static void forget(Conn *c) {
+    pthread_mutex_lock(&c->srv->mu);
+    if (c->next) c->next->prev = c->prev;
+    if (c->prev) c->prev->next = c->next; else c->srv->first = c->next;
+    pthread_mutex_unlock(&c->srv->mu);
 }
 
 static void *connection_thread(void *arg) {
     Conn *c = (Conn *)arg;
     LynVal *req = NULL;
     int status = read_request(c, &req);
-    if (status > 0) {
+    if (status == 0) atomic_store(&c->head, is_head(req));
+    if (!goes_on(c, READING, status == 0 ? ASKED : status > 0 ? ANSWERING : OVER)) {
+        /* told to come back while it was still sending */
+    } else if (status > 0) {
         send_error(c->fd, status);
     } else if (status == 0) {
         LynHttpResponse resp;
@@ -536,12 +600,15 @@ static void *connection_thread(void *arg) {
         if (c->srv->app->life) atomic_store(&c->srv->app->life->asked, true);
         lyn_http_handle(c->srv->app, req, &resp);
         lyn_cobrt_went_well(&at_end);
-        if (resp.stream) { keep_reserved(c, 0); run_stream(c, req, &resp); }
+        if (!goes_on(c, ASKED, resp.stream ? STREAMING : ANSWERING)) { /* the same, while it waited for its turn */ }
+        else if (resp.stream) { keep_reserved(c, 0); run_stream(c, req, &resp); }
         else send_response(c->fd, &resp, is_head(req));
         lyn_http_resp_free(&resp);
     }
     lyn_free(req);
     keep_reserved(c, 0);
+    atomic_store(&c->state, OVER);
+    forget(c); /* (waits for a thread that is just telling it something; from here on nobody else uses the socket) */
     if (status < 0) close(c->fd); else close_gently(c->fd);
     atomic_fetch_sub(&c->srv->connections, 1);
     free(c);
@@ -592,7 +659,9 @@ static void *accept_loop(void *arg) {
             c->fd = fd;
             snprintf(c->remote_ip, sizeof(c->remote_ip), "%s", from);
         }
+        if (c) keep(c);
         if (!c || pthread_create(&th, &at, connection_thread, c) != 0) {
+            if (c) forget(c);
             close(fd);
             free(c);
             atomic_fetch_sub(&srv->connections, 1);
@@ -656,6 +725,7 @@ LynServer *lyn_server_start_fd(LynApp *app, int fd) {
     LynServer *srv = (LynServer *)calloc(1, sizeof(LynServer));
     srv->app = app;
     srv->listen_fd = fd;
+    pthread_mutex_init(&srv->mu, NULL);
     atomic_store(&srv->running, true);
     if (pthread_create(&srv->thread, NULL, accept_loop, srv) != 0) { free(srv); return NULL; }
     return srv;

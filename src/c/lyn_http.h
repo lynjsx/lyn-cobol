@@ -66,9 +66,13 @@ bool       lyn_server_port_is_shared(const char *host, int port);
 /* A listening socket, or -1 with the reason in err */
 int        lyn_server_listen(const char *host, int port, int *actual_port_out, char *err, size_t err_cap);
 LynServer *lyn_server_start_fd(LynApp *app, int listen_fd);
+/* The whole answer for who has to ask again: the worker ended, or none runs. Gives its length (always under 512) */
+size_t     lyn_server_come_back(char *out, size_t cap, long long seconds, bool head);
 LynServer *lyn_server_start(LynApp *app, const char *host, int port, int *actual_port_out);
 void       lyn_server_wait(LynServer *srv);
 void       lyn_server_stop(LynServer *srv);
+/* A program outside a request ends this process: visitors who wait for an answer read that they should come back */
+void       lyn_server_cut_off(void *srv, const char *what);
 
 /* Forward hooks implemented in lyn_admin.c and lyn_studio.c */
 bool lyn_admin_handle(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp);

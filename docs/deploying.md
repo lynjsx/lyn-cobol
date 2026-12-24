@@ -47,7 +47,7 @@ The account must be able to write to `/srv/shop/database`, `/srv/shop/storage` a
 When COBOL goes wrong in a way that ends the program, only a worker ends:
 
 - After a page or a function that did it, the next worker starts at once, however often that happens. Visitors who
-  arrive in between wait a moment.
+  arrive in between wait a moment; those whose request the ended worker had taken already get 503 with `Retry-After`.
 - After a job or a scheduled program that did it, the next worker answers visitors at once too, but runs jobs and
   scheduled programs only after 1 second, then 2, 4 and so on, up to 30.
 - A worker that ends before it can answer anybody (`@Init` goes wrong, say) is followed by another one after 1 second,

@@ -5,7 +5,7 @@
  * moment. In development a changed source file ends the worker the same way, and the next one has the new code.
  *
  * A page that ends its worker is asked for as often as somebody likes, so that never makes the others wait: the next
- * worker starts at once. Only what goes wrong by itself waits, longer each time: jobs and scheduled programs in a
+ * worker starts at once (one start for each such request, which takes some 10 ms, so there is no loop). Only what goes wrong by itself waits, longer each time: jobs and scheduled programs in a
  * worker that serves visitors meanwhile, and an app that doesn't get as far as that, for which the parent answers. */
 #define _DARWIN_C_SOURCE
 #define _DEFAULT_SOURCE
@@ -145,7 +145,7 @@ static int worker(const char *dir, int listen_fd, int ready, int alive, bool aga
 
     int code = 0;
     while (!g_stop) {
-        if (has_jobs && !jobs && now_ms() >= jobs_at) has_jobs = (jobs = lyn_worker_start(app)) != NULL;
+        if (has_jobs && !jobs && now_ms() >= jobs_at) has_jobs = (jobs = lyn_worker_start(app, lyn_server_cut_off, srv)) != NULL;
         struct pollfd pf = {alive, POLLIN, 0};
         if (poll(&pf, 1, 250) > 0) { char c; if (read(alive, &c, 1) <= 0) break; }
         if (!dev) continue;
@@ -177,15 +177,11 @@ static int why_ended(int status, char *out, size_t cap) {
 typedef struct { int fd; int64_t until; bool told; } Caller;
 
 static void come_back(Caller *c, int64_t seconds) {
-    char head[8] = "", out[400];
+    char head[8] = "", out[512];
     ssize_t n = c->fd < 0 ? 0 : recv(c->fd, head, sizeof(head) - 1, 0);
     if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) return;
     if (n > 0) {
-        static const char text[] = "The site is starting again. Please try again in a moment.\n";
-        int len = snprintf(out, sizeof(out), "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\n"
-            "X-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nRetry-After: %lld\r\nContent-Length: %zu\r\n\r\n%s",
-            (long long)seconds, sizeof(text) - 1, strncmp(head, "HEAD ", 5) == 0 ? "" : text);
-        n = send(c->fd, out, (size_t)len, 0);
+        n = send(c->fd, out, lyn_server_come_back(out, sizeof(out), (long long)seconds, strncmp(head, "HEAD ", 5) == 0), 0);
         shutdown(c->fd, SHUT_WR);
         c->told = true;
         if (n > 0) return; /* closed when the rest of the request is read: earlier would take the answer back */
@@ -290,7 +286,6 @@ int lyn_serve(const char *root_dir, const char *host, int port) {
         atomic_store(&g_life->asked, false);
         atomic_store(&g_life->working, false);
         atomic_store(&g_life->worked, false);
-        int64_t began = now_ms();
         pid_t pid = fork();
         if (pid < 0) { perror("fork"); return 1; }
         if (pid == 0) {
@@ -346,8 +341,6 @@ int lyn_serve(const char *root_dir, const char *host, int port) {
             if (answer_meanwhile(fd, wait_s * 1000, dev ? dir : NULL)) { printf("Changed: starting again\n"); fflush(stdout); wait_s = 0; }
             continue;
         }
-        /* not more than five in a second, however often somebody asks for the page that ends them */
-        for (int64_t left; !g_stop && (left = began + 200 - now_ms()) > 0;) nap_ms((int)left);
     }
     close(fd);
     return 0;
