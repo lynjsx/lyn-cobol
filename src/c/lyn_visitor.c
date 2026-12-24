@@ -36,7 +36,7 @@ static bool loopback(Part a) {
     if (strspn(text, "0123456789abcdefABCDEF:.") != a.n) return false; /* no %zone */
     /* 127.0.0.010: 8 to some programs and 10 to others, and not every inet_pton refuses it */
     const char *colon = strrchr(text, ':'), *part = colon ? colon + 1 : text;
-    for (bool dots = strchr(part, '.') != NULL; dots && part; part = strchr(part, '.'), part += part != NULL)
+    for (bool dots = strchr(part, '.') != NULL; dots && part; part = strchr(part, '.'), part = part ? part + 1 : NULL)
         if (part[0] == '0' && isdigit((unsigned char)part[1])) return false;
     if (inet_pton(AF_INET, text, b) == 1) return b[0] == 127;
     if (inet_pton(AF_INET6, text, b) != 1) return false;
