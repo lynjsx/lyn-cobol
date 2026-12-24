@@ -3,6 +3,8 @@
 Write web pages in free-format COBOL with JSX in `RETURN ( ... ).`. GnuCOBOL compiles the programs to machine code
 that runs on the server; the parts that react to clicks also become a little JavaScript.
 
+**[Lyn COBOL on lynjsx.com](https://lynjsx.com/cobol)** · [Guides](https://lynjsx.com/cobol/docs) · [Live demos](https://lynjsx.com/cobol/demo)
+
 ```cobol
        IDENTIFICATION DIVISION.
        PROGRAM-ID. Tickets.
