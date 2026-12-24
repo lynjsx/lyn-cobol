@@ -5490,6 +5490,29 @@ static void test_ports(void) {
     rm_rf(TMP "/serve");
 }
 
+/* lyncb clear: only the app's own .lyn-cache */
+static void test_clear_cache(void) {
+    printf("[21] the cache of an app\n");
+    char why[2 * PATH_MAX] = "";
+    CHECK(!lyn_app_clear(TMP "/nowhere", why, sizeof(why)) && strstr(why, "There is no folder"), "a folder that isn't there: %s", why);
+    lyn_mkdir_p(TMP "/clear/.lyn-cache/sub");
+    lyn_mkdir_p(TMP "/clear/mine");
+    put(TMP "/clear/mine/notes.txt", "mine\n");
+    put(TMP "/clear/.lyn-cache/sub/x.txt", "x\n");
+    put(TMP "/clear/lyn.json", "{\"cache\": \"mine\"}\n");
+    CHECK(!lyn_app_clear(TMP "/clear", why, sizeof(why)) && strstr(why, "may hold files of yours"), "a cache in another folder: %s", why);
+    CHECK(exists(TMP "/clear/mine/notes.txt"), "stays as it is");
+    put(TMP "/clear/lyn.json", "{}\n");
+    if (geteuid() != 0) { /* (root may delete everywhere) */
+        chmod(TMP "/clear/.lyn-cache/sub", 0555);
+        CHECK(!lyn_app_clear(TMP "/clear", why, sizeof(why)) && strstr(why, "can't be deleted"), "a file that can't be deleted: %s", why);
+        chmod(TMP "/clear/.lyn-cache/sub", 0755);
+    }
+    CHECK(lyn_app_clear(TMP "/clear", why, sizeof(why)) && !exists(TMP "/clear/.lyn-cache") && exists(TMP "/clear/lyn.json"), "its own is deleted, and nothing else");
+    CHECK(lyn_app_clear(TMP "/clear", why, sizeof(why)), "and may be missing");
+    rm_rf(TMP "/clear");
+}
+
 /* =========================================================================
  * main
  * ========================================================================= */
@@ -5664,6 +5687,7 @@ int main(int argc, char **argv) {
     test_scaffold();
     test_broken_config();
     test_ports();
+    test_clear_cache();
     test_small_apps();
     test_units();
     test_profiler_units();
