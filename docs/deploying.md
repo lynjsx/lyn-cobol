@@ -44,8 +44,17 @@ WantedBy=multi-user.target
 
 The account must be able to write to `/srv/shop/database`, `/srv/shop/storage` and `/srv/shop/.lyn-cache`.
 
-When COBOL goes wrong in a way that ends the program, only a worker ends: the server starts another one, and visitors
-wait a moment.
+When COBOL goes wrong in a way that ends the program, only a worker ends:
+
+- After a page or a function that did it, the next worker starts at once, however often that happens. Visitors who
+  arrive in between wait a moment.
+- After a job or a scheduled program that did it, the next worker answers visitors at once too, but runs jobs and
+  scheduled programs only after 1 second, then 2, 4 and so on, up to 30.
+- A worker that ends before it can answer anybody (`@Init` goes wrong, say) is followed by another one after 1 second,
+  2, 4 and so on, up to 30. Visitors meanwhile get 503 with `Retry-After`. In development a changed file ends the wait.
+
+The terminal says each time which of them it was. The first worker is different: when that one can't start, the server
+ends.
 
 ## 4. A web server in front
 

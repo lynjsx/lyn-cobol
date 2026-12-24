@@ -4,6 +4,7 @@
 #include "lyn_val.h"
 #include "lyn_db.h"
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <time.h>
@@ -210,6 +211,13 @@ typedef struct {
  * its worker, or one that ran just before a file changed, isn't due again in the same minute */
 enum { LYN_BEGUN = 256 };
 typedef struct { uint64_t task; int64_t at; } LynBegun;
+
+/* What a worker of `serve` was doing when it ended, in memory that its parent reads afterwards */
+typedef struct {
+    atomic_bool asked;    /* it had taken a visitor's request */
+    atomic_bool working;  /* a job or a scheduled program was running (requests wait for it: only one of them runs) */
+    atomic_bool worked;   /* one has come to its end */
+} LynLife;
 
 typedef struct {
     LynCronTask    *tasks;

@@ -119,7 +119,8 @@ runs one at once. Each server runs the schedule: with two servers, a program run
 - A time that can't be read (`61 * * * *`) stops only its own program: the start, `schedule:list` and Studio say so, the
   others run, and `lyncb check` fails on it.
 - An error of the COBOL runtime ends the process, and `lyncb serve` starts another one. That one doesn't run the
-  program again in the same minute.
+  program again in the same minute, and [waits a little](deploying.md#3-keep-it-running) before it runs jobs and
+  scheduled programs again.
 - A program that still runs when its minute comes again is left out that time.
 - Commit what you began: a transaction that is open at the end is undone.
 

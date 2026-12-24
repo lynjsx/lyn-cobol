@@ -18,11 +18,13 @@ static void begin(LynReqCtx *rc, LynApp *app, LynVal **req, const char *path) {
     lyn_obj_set_str(*req, "method", "JOB");
     lyn_obj_set_str(*req, "path", path);
     lyn_cobol_lock();
+    if (app->life) atomic_store(&app->life->working, true);
     lyn_req_init(rc, app, *req);
 }
 
 static void end(LynReqCtx *rc, LynVal *req, const char *what) {
     if (rc->app->db && lyn_db_end_request(rc->app->db)) fprintf(stderr, "[lyn] %s left a transaction open: rolled back\n", what);
+    if (rc->app->life) { atomic_store(&rc->app->life->worked, true); atomic_store(&rc->app->life->working, false); }
     lyn_req_free(rc);
     lyn_cobol_unlock();
     lyn_free(req);

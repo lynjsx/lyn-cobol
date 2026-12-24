@@ -518,6 +518,7 @@ static void cut_off(void *ctx, const char *what) {
     const Asked *a = ctx;
     LynHttpResponse resp;
     lyn_http_cut_off(a->c->srv->app, a->req, what, &resp);
+    atomic_store(&a->c->srv->running, false); /* who comes after this answer is for the next worker, not cut off with this one */
     send_response(a->c->fd, &resp, is_head(a->req));
 }
 
@@ -532,6 +533,7 @@ static void *connection_thread(void *arg) {
         Asked asked = {c, req};
         LynAtEnd at_end = {cut_off, &asked, NULL};
         lyn_cobrt_at_end(&at_end);
+        if (c->srv->app->life) atomic_store(&c->srv->app->life->asked, true);
         lyn_http_handle(c->srv->app, req, &resp);
         lyn_cobrt_went_well(&at_end);
         if (resp.stream) { keep_reserved(c, 0); run_stream(c, req, &resp); }
@@ -559,7 +561,7 @@ static void *accept_loop(void *arg) {
     pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
     while (atomic_load(&srv->running)) {
         struct pollfd pf = { srv->listen_fd, POLLIN, 0 };
-        if (poll(&pf, 1, 200) <= 0) continue;
+        if (poll(&pf, 1, 200) <= 0 || !atomic_load(&srv->running)) continue;
         struct sockaddr_in cli;
         socklen_t clen = sizeof(cli);
         int fd = accept(srv->listen_fd, (struct sockaddr *)&cli, &clen);
