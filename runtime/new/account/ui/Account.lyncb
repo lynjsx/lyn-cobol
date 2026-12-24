@@ -1,0 +1,112 @@
+*> @Namespace("App.Account")
+*> Signing up, in and out. The accounts are in the table users, which a file in database/migrations makes. "auth" in
+*> lyn.json names it, so every request looks its account up again.
+
+*> @Public
+*> @RateLimit(10, 300)
+*> @Params(name: string, email: string, password: string)
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. registerUser.
+
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-NAME            PIC X(400) VALUE SPACES.
+       01 WS-EMAIL           PIC X(400) VALUE SPACES.
+       01 WS-PASSWORD        PIC X(1000) VALUE SPACES.
+       01 WS-DATA            PIC X(4000) VALUE "{}".
+       01 WS-ERRORS          PIC X(1000) VALUE SPACES.
+       01 WS-HASH            PIC X(256) VALUE SPACES.
+       01 WS-ARGS            PIC X(600) VALUE "[]".
+       01 WS-NEW             PIC X(1600) VALUE "[]".
+       01 WS-ROW             PIC X(2000) VALUE SPACES.
+
+       PROCEDURE DIVISION.
+           CALL "LYN-RPC-ARG-STR" USING 1 WS-NAME
+           CALL "LYN-RPC-ARG-STR" USING 2 WS-EMAIL
+           CALL "LYN-RPC-ARG-STR" USING 3 WS-PASSWORD
+           CALL "LYN-JSON-SET-TEXT" USING WS-DATA "name" WS-NAME
+           CALL "LYN-JSON-SET-TEXT" USING WS-DATA "email" WS-EMAIL
+           CALL "LYN-JSON-SET-TEXT" USING WS-DATA "password" WS-PASSWORD
+           CALL "LYN-VALIDATE" USING WS-DATA '{"name":"required|max:80"}' WS-ERRORS
+           IF WS-ERRORS NOT = SPACES
+               CALL "LYN-RPC-THROW" USING "A name of up to 80 characters, please"
+               GOBACK
+           END-IF
+           CALL "LYN-VALIDATE" USING WS-DATA '{"email":"required|email|max:200"}' WS-ERRORS
+           IF WS-ERRORS NOT = SPACES
+               CALL "LYN-RPC-THROW" USING "That isn't an email address"
+               GOBACK
+           END-IF
+           CALL "LYN-VALIDATE" USING WS-DATA '{"password":"required|min:8|max:200"}' WS-ERRORS
+           IF WS-ERRORS NOT = SPACES
+               CALL "LYN-RPC-THROW" USING "The password needs 8 characters or more"
+               GOBACK
+           END-IF
+*> Before the look: it takes as long when the account is there already
+           CALL "LYN-AUTH-HASH" USING WS-PASSWORD WS-HASH
+           CALL "LYN-JSON-ADD" USING WS-ARGS WS-EMAIL
+           CALL "LYN-DB-ONE" USING "SELECT id FROM users WHERE email = ?" WS-ARGS WS-ROW
+           IF WS-ROW NOT = SPACES
+               CALL "LYN-RPC-THROW" USING "There is an account with this email already. Sign in instead"
+               GOBACK
+           END-IF
+           CALL "LYN-JSON-ADD" USING WS-NEW WS-NAME
+           CALL "LYN-JSON-ADD" USING WS-NEW WS-EMAIL
+           CALL "LYN-JSON-ADD" USING WS-NEW WS-HASH
+           CALL "LYN-DB-EXEC" USING "INSERT INTO users (name, email, password_hash) VALUES (?, ?, ?)" WS-NEW
+           IF RETURN-CODE NOT = 1
+               CALL "LYN-RPC-THROW" USING "The account wasn't made. Have the migrations run?"
+               GOBACK
+           END-IF
+           CALL "LYN-DB-ONE" USING "SELECT id, name, email, role FROM users WHERE email = ?" WS-ARGS WS-ROW
+           CALL "LYN-AUTH-LOGIN" USING WS-ROW
+           CALL "LYN-RPC-RETURN-TEXT" USING "Welcome"
+           GOBACK.
+       END PROGRAM registerUser.
+
+*> @Public
+*> @RateLimit(10, 300)
+*> @Params(email: string, password: string)
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. signIn.
+
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-EMAIL           PIC X(400) VALUE SPACES.
+       01 WS-PASSWORD        PIC X(1000) VALUE SPACES.
+       01 WS-ARGS            PIC X(600) VALUE "[]".
+       01 WS-ROW             PIC X(2000) VALUE SPACES.
+       01 WS-HASH            PIC X(256) VALUE SPACES.
+       01 WS-OK              BINARY-LONG VALUE 0.
+
+       PROCEDURE DIVISION.
+           CALL "LYN-RPC-ARG-STR" USING 1 WS-EMAIL
+           CALL "LYN-RPC-ARG-STR" USING 2 WS-PASSWORD
+           CALL "LYN-JSON-ADD" USING WS-ARGS WS-EMAIL
+           CALL "LYN-DB-ONE" USING "SELECT password_hash FROM users WHERE email = ?" WS-ARGS WS-ROW
+           IF WS-ROW = SPACES
+*> As slow as a real check, so that the time doesn't tell which accounts exist
+               CALL "LYN-AUTH-DUMMY-VERIFY" USING WS-PASSWORD
+           ELSE
+               CALL "LYN-JSON-FIELD" USING WS-ROW "password_hash" WS-HASH
+               CALL "LYN-AUTH-VERIFY" USING WS-PASSWORD WS-HASH WS-OK
+           END-IF
+           IF WS-OK NOT = 1
+               CALL "LYN-RPC-THROW" USING "Wrong email or password"
+               GOBACK
+           END-IF
+           CALL "LYN-DB-ONE" USING "SELECT id, name, email, role FROM users WHERE email = ?" WS-ARGS WS-ROW
+           CALL "LYN-AUTH-LOGIN" USING WS-ROW
+           CALL "LYN-RPC-RETURN-TEXT" USING "Welcome"
+           GOBACK.
+       END PROGRAM signIn.
+
+*> @Public
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. signOut.
+
+       PROCEDURE DIVISION.
+           CALL "LYN-AUTH-LOGOUT"
+           CALL "LYN-RPC-RETURN-TEXT" USING "Bye"
+           GOBACK.
+       END PROGRAM signOut.

@@ -173,7 +173,7 @@ for (const [args, ext] of [[[], 'lyncb'], [['--ext=lcob'], 'lcob'], [['--ext', '
   const to = path.join(parent, 'shop');
   fs.rmSync(to, { recursive: true, force: true });
   r = await run(['new', ...(first ? [...args, to] : [to, ...args])]);
-  same([r.code, JSON.parse(fs.readFileSync(path.join(to, 'lyn.json'))).extension, sources(to)], [0, ext, ['ui/components/Tickets', 'ui/pages/Index', 'ui/pages/Layout'].map(f => `${f}.${ext}`)], `lyncb new ${args.join(' ')}${first ? ' <dir>' : ' (after the folder)'}`);
+  same([r.code, JSON.parse(fs.readFileSync(path.join(to, 'lyn.json'))).extension, sources(to)], [0, ext, ['ui/Account', 'ui/components/Tickets', ...['Dashboard', 'Index', 'Layout', 'Login', 'NotFound', 'Register'].map(f => `ui/pages/${f}`)].map(f => `${f}.${ext}`)], `lyncb new ${args.join(' ')}${first ? ' <dir>' : ' (after the folder)'}`);
 }
 fs.rmSync(path.join(parent, 'shop'), { recursive: true });
 r = await run(['new', '--ext=lcob', path.join(parent, 'shop')]);
@@ -182,7 +182,7 @@ check(r.code === 0, 'a new app of .lcob files compiles', r.out);
 check(fs.readFileSync(path.join(parent, 'shop/ui/pages/Index.lcob'), 'utf8').includes('ui/pages/Index.lcob'), 'its first page says its own name');
 for (const args of [['--ext=php'], ['--ext='], ['--ext'], ['--ext=.lcob'], ['--ext=LCOB'], ['--size=2']]) {
   r = await run(['new', path.join(parent, 'none'), ...args]);
-  same([r.code !== 0, fs.existsSync(path.join(parent, 'none')), /\.lyncb or \.lcob|new doesn't know --size=2/.test(r.out)], [true, false, true], `lyncb new ${args.join(' ')} writes nothing`);
+  same([r.code !== 0, fs.existsSync(path.join(parent, 'none')), /\.lyncb or \.lcob|new doesn't know --(size=2|ext)\b/.test(r.out)], [true, false, true], `lyncb new ${args.join(' ')} writes nothing`);
 }
 r = await run(['new', '--ext=lcob']);
 check(r.code !== 0 && r.out.includes('Usage: lyncb new'), 'without a folder it says how', r.out);

@@ -1,0 +1,13 @@
+*> @Namespace("App.Pages")
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. __NAME__.
+
+       PROCEDURE DIVISION.
+       RENDER-COMPONENT.
+           CALL "LYN-PAGE-TITLE" USING "__TITLE__"
+           RETURN (
+               <section>
+                   <h1>__TITLE__</h1>
+               </section>
+           ).
+       END PROGRAM __NAME__.

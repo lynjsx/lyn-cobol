@@ -9,5 +9,6 @@
 #define LYN_EXT_2      ".lcob"
 #define LYN_EXTS       LYN_EXT " or " LYN_EXT_2
 #define LYN_TOOL       "lyncb"
+#define LYN_FILES_UPPER true               /* do the files of pages begin with a capital? */
 
 #endif

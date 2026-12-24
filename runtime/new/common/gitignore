@@ -1,0 +1,10 @@
+.env
+.lyn-cache/
+/storage/
+/build/
+/dist/
+/node_modules/
+*.sqlite
+*.sqlite-*
+*.log
+.DS_Store

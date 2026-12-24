@@ -1,0 +1,19 @@
+*> @Namespace("App.Pages")
+*> The page /. Its title is the name in lyn.json, until it has one of its own: CALL "LYN-PAGE-TITLE" USING "Welcome"
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. Index.
+
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-COUNT           PIC 9(4)   VALUE 0 IS STATE.
+
+       PROCEDURE DIVISION.
+       RENDER-COMPONENT.
+           RETURN (
+               <section>
+                   <h1>It works</h1>
+                   <p>This page is ui/pages/Index.lyncb. Change it and the browser shows it at once.</p>
+                   <button type="button" onClick={ADD 1 TO WS-COUNT}>Clicked {WS-COUNT} times</button>
+               </section>
+           ).
+       END PROGRAM Index.

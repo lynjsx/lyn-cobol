@@ -1,0 +1,24 @@
+*> @Namespace("App.Pages")
+*> @Use("App.Account")
+*> Only for who is signed in: everybody else is sent to /login
+*> @Auth
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. Dashboard.
+
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-USER            PIC X(2000) VALUE "{}" IS JSON.
+       01 WS-SIGNED-IN       BINARY-LONG VALUE 0.
+
+       PROCEDURE DIVISION.
+       RENDER-COMPONENT.
+           CALL "LYN-AUTH-USER" USING WS-USER WS-SIGNED-IN
+           CALL "LYN-PAGE-TITLE" USING "Dashboard"
+           RETURN (
+               <section>
+                   <h1>Hello, {WS-USER.name}</h1>
+                   <p>You are signed in as {WS-USER.email}. This page is ui/pages/Dashboard.lyncb.</p>
+                   <button type="button" onClick={CALL "signOut" NOT ON EXCEPTION NAVIGATE "/login" END-CALL}>Sign out</button>
+               </section>
+           ).
+       END PROGRAM Dashboard.

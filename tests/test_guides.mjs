@@ -178,6 +178,14 @@ try {
   fs.writeFileSync(path.join(fresh, 'tests/app.mjs'), read('testing.md').split('```js\n')[1].split('```')[0]);
   const own = await run(['tests/app.mjs'], { bin: process.execPath, cwd: fresh, env: { PATH: `${path.dirname(process.env.LYNCB || path.join(ROOT, 'bin/lyncb'))}:${process.env.PATH}` } });
   same([own.code, own.out.trim()], [0, 'ok'], 'the test in testing.md');
+  // getting-started.md and the README: their programs in that app, as the texts say, beside what it has
+  const first = (text, file) => fs.writeFileSync(path.join(fresh, file), text.split('```cobol\n')[1].split('```')[0]);
+  first(read('getting-started.md'), 'ui/pages/Product.lyncb');
+  first(fs.readFileSync(path.join(ROOT, 'README.md'), 'utf8'), 'ui/pages/Tickets.lyncb');
+  const pasted = await serve(fresh, PORT + 2);
+  try {
+    same([(await ask(pasted, '/')).status, (await ask(pasted, '/products/none')).status, (await ask(pasted, '/tickets')).status, (await rpc(pasted, 'orderTickets', [3])).json?.result], [200, 404, 200, 'Ordered'], 'the first pages of the guide and the README in a new app');
+  } finally { await pasted.stop(); }
   check(!/left empty|rror:/.test(s.log), 'the server has nothing to say', s.log);
 } finally {
   await browser?.close();

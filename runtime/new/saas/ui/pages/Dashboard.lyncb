@@ -1,0 +1,31 @@
+*> @Namespace("App.Pages")
+*> @Use("App.Account")
+*> Only for who is signed in: everybody else is sent to /login
+*> @Auth
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. Dashboard.
+
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-USER            PIC X(2000) VALUE "{}" IS JSON.
+       01 WS-SIGNED-IN       BINARY-LONG VALUE 0.
+       01 WS-ID              PIC X(20)  VALUE SPACES.
+       01 WS-ARGS            PIC X(100) VALUE "[]".
+       01 WS-COUNT           BINARY-DOUBLE VALUE 0.
+
+       PROCEDURE DIVISION.
+       RENDER-COMPONENT.
+           CALL "LYN-AUTH-USER" USING WS-USER WS-SIGNED-IN
+           CALL "LYN-JSON-FIELD" USING WS-USER "id" WS-ID
+           CALL "LYN-JSON-ADD" USING WS-ARGS WS-ID
+           CALL "LYN-DB-SCALAR-INT" USING "SELECT COUNT(*) FROM projects WHERE user_id = ?" WS-ARGS WS-COUNT
+           CALL "LYN-PAGE-TITLE" USING "Dashboard"
+           RETURN (
+               <section>
+                   <h1>Hello, {WS-USER.name}</h1>
+                   <p>You have {WS-COUNT} projects.</p>
+                   <p><a href="/projects">Your projects</a> and <a href="/settings">your settings</a></p>
+                   <button type="button" onClick={CALL "signOut" NOT ON EXCEPTION NAVIGATE "/login" END-CALL}>Sign out</button>
+               </section>
+           ).
+       END PROGRAM Dashboard.

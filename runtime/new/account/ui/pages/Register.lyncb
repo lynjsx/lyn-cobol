@@ -1,0 +1,39 @@
+*> @Namespace("App.Pages")
+*> @Use("App.Account")
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. Register.
+
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-USER            PIC X(2000) VALUE "{}".
+       01 WS-SIGNED-IN       BINARY-LONG VALUE 0.
+       01 WS-NAME            PIC X(200) VALUE SPACES IS STATE.
+       01 WS-EMAIL           PIC X(200) VALUE SPACES IS STATE.
+       01 WS-PASSWORD        PIC X(256) VALUE SPACES IS STATE.
+       01 WS-ERROR           PIC X(200) VALUE SPACES IS STATE.
+
+       PROCEDURE DIVISION.
+       RENDER-COMPONENT.
+           CALL "LYN-AUTH-USER" USING WS-USER WS-SIGNED-IN
+           IF WS-SIGNED-IN = 1
+               CALL "LYN-PAGE-REDIRECT" USING "/dashboard"
+           END-IF
+           CALL "LYN-PAGE-TITLE" USING "Sign up"
+           RETURN (
+               <section>
+                   <h1>Sign up</h1>
+                   <form onSubmit={PREVENT-DEFAULT;
+                                   CALL "registerUser" USING WS-NAME WS-EMAIL WS-PASSWORD
+                                       ON EXCEPTION MOVE EVENT-ERROR TO WS-ERROR
+                                       NOT ON EXCEPTION NAVIGATE "/dashboard"
+                                   END-CALL}>
+                       <label>Name <input type="text" name="name" autocomplete="name" required value={WS-NAME} onInput={MOVE EVENT-VALUE TO WS-NAME} /></label>
+                       <label>Email <input type="email" name="email" autocomplete="username" required value={WS-EMAIL} onInput={MOVE EVENT-VALUE TO WS-EMAIL} /></label>
+                       <label>Password, 8 characters or more <input type="password" name="password" autocomplete="new-password" minlength="8" required value={WS-PASSWORD} onInput={MOVE EVENT-VALUE TO WS-PASSWORD} /></label>
+                       <button type="submit">Sign up</button>
+                   </form>
+                   {WS-ERROR != "" ? <p role="alert">{WS-ERROR}</p> : null}
+                   <p>You have an account? <a href="/login">Sign in</a></p>
+               </section>
+           ).
+       END PROGRAM Register.

@@ -52,18 +52,30 @@ This is an early release. Every change is tested on macOS and Ubuntu.
 
 ## Start
 
-You need GnuCOBOL 3.1.2 or later, a C11 compiler and SQLite 3. `brew install gnucobol` on macOS; on Ubuntu
-`apt-get install gnucobol3 libsqlite3-dev build-essential`.
+You need git, GnuCOBOL 3.1.2 or later, a C compiler, `make` and SQLite 3 with its header:
 
 ```bash
-make                              # bin/lyncb
-./bin/lyncb new my-app
-./bin/lyncb serve my-app          # http://127.0.0.1:8080
+sudo apt install git gnucobol3 build-essential libsqlite3-dev     # Ubuntu, Debian
+xcode-select --install && brew install gnucobol                   # macOS
 ```
+
+```bash
+git clone https://github.com/lynjsx/lyn-cobol
+make -C lyn-cobol                       # lyn-cobol/bin/lyncb, one file that needs nothing beside it
+export PATH="$PWD/lyn-cobol/bin:$PATH"  # so that lyncb is a command in this terminal
+lyncb new my-app                        # beside lyn-cobol, not in it
+cd my-app
+lyncb migrate
+lyncb serve                             # http://127.0.0.1:8080
+```
+
+The new app has a page, sign-up at `/register`, sign-in and a dashboard. `lyncb new my-app --saas` adds projects and settings for each
+account; `--minimal` is one page, `--api` endpoints without pages. The program above is a page: save it as `ui/pages/Tickets.lyncb`
+and open `/tickets`. The [guide](docs/getting-started.md) goes on from there.
 
 Source files end in `.lyncb` or `.lcob`; [both mean the same](docs/project-structure.md#file-extensions).
 
-`lyncb check my-app` reports mistakes with file and line. `make test` runs all tests; it needs Node 22 or later, the
+`lyncb check` reports mistakes with file and line. `make test` runs all tests; it needs Node 22 or later, the
 `sqlite3` command, `npm ci --ignore-scripts` in `tests/pages` once, and Chrome for the browser tests.
 
 ## Demos

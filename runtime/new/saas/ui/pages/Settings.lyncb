@@ -1,0 +1,121 @@
+*> @Namespace("App.Pages")
+*> @Auth
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. Settings.
+
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-USER            PIC X(2000) VALUE "{}" IS JSON.
+       01 WS-SIGNED-IN       BINARY-LONG VALUE 0.
+       01 WS-NAME            PIC X(200) VALUE SPACES IS STATE.
+       01 WS-OLD             PIC X(256) VALUE SPACES IS STATE.
+       01 WS-PASSWORD        PIC X(256) VALUE SPACES IS STATE.
+       01 WS-SAID            PIC X(80) VALUE SPACES IS STATE.
+       01 WS-ERROR           PIC X(200) VALUE SPACES IS STATE.
+
+       PROCEDURE DIVISION.
+       RENDER-COMPONENT.
+           CALL "LYN-AUTH-USER" USING WS-USER WS-SIGNED-IN
+           CALL "LYN-JSON-FIELD" USING WS-USER "name" WS-NAME
+           CALL "LYN-PAGE-TITLE" USING "Settings"
+           RETURN (
+               <section>
+                   <h1>Your settings</h1>
+                   <p>{WS-USER.email}</p>
+                   <form onSubmit={PREVENT-DEFAULT;
+                                   CALL "renameMe" USING WS-NAME GIVING WS-SAID
+                                       ON EXCEPTION MOVE EVENT-ERROR TO WS-ERROR
+                                       NOT ON EXCEPTION MOVE SPACES TO WS-ERROR
+                                   END-CALL}>
+                       <label>Name <input type="text" name="name" required value={WS-NAME} onInput={MOVE EVENT-VALUE TO WS-NAME} /></label>
+                       <button type="submit">Save</button>
+                   </form>
+                   <form onSubmit={PREVENT-DEFAULT;
+                                   CALL "changePassword" USING WS-OLD WS-PASSWORD
+                                       ON EXCEPTION MOVE EVENT-ERROR TO WS-ERROR
+                                       NOT ON EXCEPTION NAVIGATE "/login"
+                                   END-CALL}>
+                       <label>Password now <input type="password" name="old" autocomplete="current-password" required value={WS-OLD} onInput={MOVE EVENT-VALUE TO WS-OLD} /></label>
+                       <label>New password, 8 characters or more <input type="password" name="password" autocomplete="new-password" minlength="8" required value={WS-PASSWORD} onInput={MOVE EVENT-VALUE TO WS-PASSWORD} /></label>
+                       <button type="submit">Change password</button>
+                   </form>
+                   {WS-ERROR != "" ? <p role="alert">{WS-ERROR}</p> : <p>{WS-SAID}</p>}
+                   <p><a href="/dashboard">Dashboard</a></p>
+               </section>
+           ).
+       END PROGRAM Settings.
+
+*> @Auth
+*> @RateLimit(20, 60)
+*> @Params(name: string)
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. renameMe.
+
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-USER            PIC X(2000) VALUE SPACES.
+       01 WS-SIGNED-IN       BINARY-LONG VALUE 0.
+       01 WS-ID              PIC X(20)  VALUE SPACES.
+       01 WS-NAME            PIC X(1000) VALUE SPACES.
+       01 WS-ARGS            PIC X(1200) VALUE "[]".
+
+       PROCEDURE DIVISION.
+           CALL "LYN-RPC-ARG-STR" USING 1 WS-NAME
+           IF WS-NAME = SPACES OR FUNCTION LENGTH(FUNCTION TRIM(WS-NAME)) > 80
+               CALL "LYN-RPC-THROW" USING "A name of up to 80 characters, please"
+               GOBACK
+           END-IF
+           CALL "LYN-JSON-ADD" USING WS-ARGS WS-NAME
+           CALL "LYN-AUTH-USER" USING WS-USER WS-SIGNED-IN
+           CALL "LYN-JSON-FIELD" USING WS-USER "id" WS-ID
+           CALL "LYN-JSON-ADD" USING WS-ARGS WS-ID
+           CALL "LYN-DB-EXEC" USING "UPDATE users SET name = ? WHERE id = ?" WS-ARGS
+           CALL "LYN-RPC-RETURN-TEXT" USING "Saved."
+           GOBACK.
+       END PROGRAM renameMe.
+
+*> It signs the account out everywhere, here too
+*> @Auth
+*> @RateLimit(5, 300)
+*> @Params(old: string, password: string)
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. changePassword.
+
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-USER            PIC X(2000) VALUE SPACES.
+       01 WS-SIGNED-IN       BINARY-LONG VALUE 0.
+       01 WS-ID              PIC X(20)  VALUE SPACES.
+       01 WS-ARGS            PIC X(100) VALUE "[]".
+       01 WS-OLD             PIC X(1000) VALUE SPACES.
+       01 WS-PASSWORD        PIC X(1000) VALUE SPACES.
+       01 WS-ROW             PIC X(1000) VALUE SPACES.
+       01 WS-HASH            PIC X(256) VALUE SPACES.
+       01 WS-NEW             PIC X(400) VALUE "[]".
+       01 WS-OK              BINARY-LONG VALUE 0.
+
+       PROCEDURE DIVISION.
+           CALL "LYN-RPC-ARG-STR" USING 1 WS-OLD
+           CALL "LYN-RPC-ARG-STR" USING 2 WS-PASSWORD
+           CALL "LYN-AUTH-USER" USING WS-USER WS-SIGNED-IN
+           CALL "LYN-JSON-FIELD" USING WS-USER "id" WS-ID
+           CALL "LYN-JSON-ADD" USING WS-ARGS WS-ID
+           CALL "LYN-DB-ONE" USING "SELECT password_hash FROM users WHERE id = ?" WS-ARGS WS-ROW
+           CALL "LYN-JSON-FIELD" USING WS-ROW "password_hash" WS-HASH
+           CALL "LYN-AUTH-VERIFY" USING WS-OLD WS-HASH WS-OK
+           IF WS-OK NOT = 1
+               CALL "LYN-RPC-THROW" USING "The password now is another one"
+               GOBACK
+           END-IF
+           IF FUNCTION LENGTH(FUNCTION TRIM(WS-PASSWORD)) < 8 OR FUNCTION LENGTH(FUNCTION TRIM(WS-PASSWORD)) > 200
+               CALL "LYN-RPC-THROW" USING "The new password needs 8 characters or more"
+               GOBACK
+           END-IF
+           CALL "LYN-AUTH-HASH" USING WS-PASSWORD WS-HASH
+           CALL "LYN-JSON-ADD" USING WS-NEW WS-HASH
+           CALL "LYN-JSON-ADD" USING WS-NEW WS-ID
+           CALL "LYN-DB-EXEC" USING "UPDATE users SET password_hash = ? WHERE id = ?" WS-NEW
+           CALL "LYN-AUTH-END-SESSIONS" USING WS-ID
+           CALL "LYN-RPC-RETURN-TEXT" USING "Changed. Sign in again"
+           GOBACK.
+       END PROGRAM changePassword.
