@@ -364,8 +364,8 @@ try {
   const [today] = fs.readdirSync(studio(dir, 'mail')), old = `${(BigInt(today.slice(0, 16)) - 86401000000n).toString().padStart(16, '0')}-00000000.json`;
   fs.copyFileSync(studio(dir, 'mail', today), studio(dir, 'mail', old));
   same([(await mails()).map(x => x.subject), fs.existsSync(studio(dir, 'mail', old))], [['Today'], false], 'a mail older than a day goes');
-  for (const [f, age] of [['a.json.tmp.1', 120], ['b.json.tmp.2', 0]]) { fs.writeFileSync(studio(dir, 'mail', f), '{'); fs.utimesSync(studio(dir, 'mail', f), Date.now() / 1000 - age, Date.now() / 1000 - age); }
-  same([(await mails()).length, ...['a.json.tmp.1', 'b.json.tmp.2'].map(f => fs.existsSync(studio(dir, 'mail', f)))], [1, false, true], 'and what a process left half written, not what one is writing');
+  for (const [f, age] of [['0000000000000001-a.json.tmp.1.1', 120], ['0000000000000002-b.json.tmp.2.1', 0]]) { fs.writeFileSync(studio(dir, 'mail', f), '{'); fs.utimesSync(studio(dir, 'mail', f), Date.now() / 1000 - age, Date.now() / 1000 - age); }
+  same([(await mails()).length, ...['0000000000000001-a.json.tmp.1.1', '0000000000000002-b.json.tmp.2.1'].map(f => fs.existsSync(studio(dir, 'mail', f)))], [1, false, true], 'and what a process left half written, not what one is writing');
   // A worker, a task
   await call('/api/push', { job: 'letter', subject: 'By a worker' });
   same((await run(['queue:work', dir, '--once'])).out.includes('1 job done'), true, 'queue:work sends one');
