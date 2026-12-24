@@ -689,6 +689,15 @@ static void test_compiler_and_lsp(void) {
 
     /* LSP 3.17 */
     LynVal *init_req = lyn_json_parse("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}", NULL, 0);
+    /* A question it doesn't know gets an answer too, a notification and an answer none */
+    LynVal *outline = lyn_json_parse("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"textDocument/documentSymbol\",\"params\":{}}", NULL, 0), *refused = lyn_lsp_handle_message(outline, NULL);
+    CHECK(refused && lyn_obj_get_int(lyn_obj_get(refused, "error"), "code", 0) == -32601 && lyn_obj_get_int(refused, "id", 0) == 9, "a question the language server does not know gets an answer");
+    lyn_free(refused);
+    lyn_free(outline);
+    LynVal *note = lyn_json_parse("{\"jsonrpc\":\"2.0\",\"method\":\"$/setTrace\"}", NULL, 0), *answer = lyn_json_parse("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":null}", NULL, 0);
+    CHECK(!lyn_lsp_handle_message(note, NULL) && !lyn_lsp_handle_message(answer, NULL), "a notification and an answer get none");
+    lyn_free(note);
+    lyn_free(answer);
     LynVal *init_res = lyn_lsp_handle_message(init_req, NULL);
     CHECK(init_res != NULL && strcmp(lyn_obj_get_str(lyn_obj_get(lyn_obj_get(init_res, "result"), "serverInfo"), "name", ""), "lyn-cobol-lsp") == 0, "LSP 3.17 initialize");
     lyn_free(init_req); lyn_free(init_res);

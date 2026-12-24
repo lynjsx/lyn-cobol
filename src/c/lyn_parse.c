@@ -68,8 +68,23 @@ static char *find_copybook(const char *from, const char *name) {
     return NULL;
 }
 
+/* Whether the lines after this one are markup: from RETURN ( or RENDER to the line with its end */
+static bool markup_after(const char *q, size_t n, bool in) {
+    while (n && isspace((unsigned char)q[n - 1])) n--;
+    if (!in) {
+        if (n < 6 || (lyn_strncasecmp(q, "RETURN", 6) != 0 && lyn_strncasecmp(q, "RENDER", 6) != 0)) return false;
+        size_t i = 6;
+        while (i < n && isspace((unsigned char)q[i])) i++;
+        if (i < n && q[i] != '(' && q[i] != '<') return false;
+    }
+    if (n >= 10 && lyn_strncasecmp(q, "END-RENDER", 10) == 0) return false;
+    if (n >= 11 && lyn_strncasecmp(q, "END PROGRAM", 11) == 0) return false;
+    return !(n && (q[n - 1] == ')' || (n > 1 && q[n - 1] == '.' && q[n - 2] == ')')) && (!in || q[0] == ')' || q[n - 1] == '.'));
+}
+
 static void expand(Lines *l, const char *source, const char *file, LynVal *errors, int depth) {
     int no = 0;
+    bool markup = false; /* there "COPY" is a word of the page */
     const char *p = source;
     while (*p) {
         const char *nl = strchr(p, '\n');
@@ -78,7 +93,9 @@ static void expand(Lines *l, const char *source, const char *file, LynVal *error
         const char *q = p;
         while (q < p + n && isspace((unsigned char)*q)) q++;
         size_t left = (size_t)(p + n - q);
-        if (left > 5 && lyn_strncasecmp(q, "COPY", 4) == 0 && isspace((unsigned char)q[4])) {
+        bool copy = !markup;
+        markup = markup_after(q, left, markup);
+        if (copy && left > 5 && lyn_strncasecmp(q, "COPY", 4) == 0 && isspace((unsigned char)q[4])) {
             char name[256], rest[16];
             char *stmt = lyn_strndup(q + 4, left - 4);
             char *com = strstr(stmt, "*>");
@@ -627,7 +644,8 @@ static LynVal *with_pos(LynVal *n, size_t pos) { lyn_obj_set_int(n, "pos", (int6
 
 static LynVal *lit(LynVal *v) { LynVal *n = lyn_node("lit"); lyn_obj_set(n, "val", v); return n; }
 
-static char *string_lit(LynParser *p) {
+/* attr: the text of an attribute, where a backslash that begins nothing stays: pattern="\d+" */
+static char *string_in(LynParser *p, bool attr) {
     skip(p);
     char q = pk(p, 0);
     size_t st = p->pos;
@@ -645,11 +663,13 @@ static char *string_lit(LynParser *p) {
         }
         if (c == '\\' && !p->cobol && p->pos < p->len) {
             char e = TEXT(p)[p->pos++];
+            if (attr && !strchr("nrt\\\"'", e)) lynbuf_putc(&b, c);
             lynbuf_putc(&b, e == 'n' ? '\n' : e == 'r' ? '\r' : e == 't' ? '\t' : e);
         } else lynbuf_putc(&b, c);
     }
     return lynbuf_steal(&b);
 }
+static char *string_lit(LynParser *p) { return string_in(p, false); }
 
 /* ---- entities in markup: the browser's own code gets characters, not names ---- */
 
@@ -800,7 +820,7 @@ LynVal *lyn_parse_element(LynParser *p) {
             skip(p);
             size_t vpos = p->pos;
             if (pk(p, 0) == '"' || pk(p, 0) == '\'') {
-                char *s = string_lit(p);
+                char *s = string_in(p, true);
                 char *d = decode_entities(p, s, strlen(s), vpos);
                 val = lit(lyn_str(d));
                 if (handler) fail(p, vpos, "MARKUP", "Write %s={...} with statements between the braces", name);
