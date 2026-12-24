@@ -5,8 +5,9 @@
  * moment. In development a changed source file ends the worker the same way, and the next one has the new code.
  *
  * A page that ends its worker is asked for as often as somebody likes, so that never makes the others wait: the next
- * worker starts at once (one start for each such request, which takes some 10 ms, so there is no loop). Only what goes wrong by itself waits, longer each time: jobs and scheduled programs in a
- * worker that serves visitors meanwhile, and an app that doesn't get as far as that, for which the parent answers. */
+ * worker starts at once (one start for each such request, which takes some 10 ms, so there is no loop). Only what goes
+ * wrong by itself waits, longer each time: jobs and scheduled programs in a worker that serves visitors meanwhile, and an
+ * app that doesn't get as far as that, for which the parent answers. */
 #define _DARWIN_C_SOURCE
 #define _DEFAULT_SOURCE
 #define _POSIX_C_SOURCE 200809L
@@ -190,11 +191,18 @@ static void come_back(Caller *c, int64_t seconds) {
     c->fd = -1;
 }
 
+static void read_on(Caller *c) {
+    char sink[16384];
+    ssize_t got = recv(c->fd, sink, sizeof(sink), 0);
+    if (got > 0 || (got < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))) return;
+    close(c->fd);
+    c->fd = -1;
+}
+
 static bool answer_meanwhile(int listen_fd, int64_t ms, const char *watch) {
-    enum { CALLERS = 64, HOLD_MS = 2000 };
+    enum { CALLERS = 64, HOLD_MS = 2000, FINISH_MS = 300 };
     Caller callers[CALLERS];
     struct pollfd pf[CALLERS + 1];
-    char sink[16384];
     int64_t end = now_ms() + ms, look = now_ms() + 250;
     uint64_t seen = watch ? sources(watch) : 0, last = seen;
     bool changed = false;
@@ -211,11 +219,7 @@ static bool answer_meanwhile(int listen_fd, int64_t ms, const char *watch) {
             Caller *c = &callers[i];
             if (c->fd < 0) continue;
             if (n > 0 && pf[i].revents) {
-                if (!c->told) come_back(c, seconds);
-                else {
-                    ssize_t got = recv(c->fd, sink, sizeof(sink), 0);
-                    if (got == 0 || (got < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) { close(c->fd); c->fd = -1; }
-                }
+                if (c->told) read_on(c); else come_back(c, seconds);
             }
             if (c->fd >= 0 && now >= c->until) { close(c->fd); c->fd = -1; }
         }
@@ -236,6 +240,23 @@ static bool answer_meanwhile(int listen_fd, int64_t ms, const char *watch) {
             changed = is != seen && is == last;
             last = is;
             look = now_ms() + 250;
+        }
+    }
+    /* The next worker waits a moment for those who have their answer and are still sending, or have just come: closed now,
+     * they would lose it */
+    for (int i = 0; i < CALLERS; i++) {
+        Caller *c = &callers[i];
+        if (c->fd >= 0 && !c->told) come_back(c, 1);
+        bool fresh = now_ms() < c->until - HOLD_MS + FINISH_MS; /* (its request may be on its way) */
+        if (c->fd >= 0 && !c->told && !fresh) { close(c->fd); c->fd = -1; }
+    }
+    for (int64_t left, until = now_ms() + FINISH_MS; !g_stop && (left = until - now_ms()) > 0;) {
+        int here = 0;
+        for (int i = 0; i < CALLERS; i++) { pf[i] = (struct pollfd){callers[i].fd, POLLIN, 0}; here += callers[i].fd >= 0; }
+        if (here == 0) break;
+        if (poll(pf, CALLERS, (int)left) > 0) for (int i = 0; i < CALLERS; i++) {
+            if (callers[i].fd < 0 || !pf[i].revents) continue;
+            if (callers[i].told) read_on(&callers[i]); else come_back(&callers[i], 1);
         }
     }
     for (int i = 0; i < CALLERS; i++) if (callers[i].fd >= 0) close(callers[i].fd);

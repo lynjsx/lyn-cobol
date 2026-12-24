@@ -52,18 +52,24 @@ struct LynServer {
     pthread_t     thread;
 };
 
-/* How far a connection is. Who has no answer yet can be told to come back by another thread (TOLD), once */
-enum { READING, ASKED, ANSWERING, STREAMING, TOLD, OVER };
+/* How far a connection is. Who has no answer yet can be told to come back by another thread, once: TOLD, or CUT when the
+ * request may still be on its way (it has begun, or the connection is new): that is still read, for closing with a part
+ * unread would take the answer back */
+enum { READING, SENDING, ASKED, ANSWERING, STREAMING, CUT, TOLD, OVER };
 
 typedef struct Conn {
     LynServer *srv;
     struct Conn *next, *prev;
     atomic_int state;
+    int64_t    since;
     atomic_bool head;       /* it is a HEAD request */
     int        fd;
     char       remote_ip[64];
     long       reserved;    /* of MAX_BODIES_TOTAL, until the request is answered */
 } Conn;
+
+/* From one state to the next, unless this connection was told to come back meanwhile */
+static bool goes_on(Conn *c, int from, int to) { return atomic_compare_exchange_strong(&c->state, &from, to); }
 
 static int64_t now_ms(void) {
     struct timespec ts;
@@ -284,6 +290,7 @@ static int read_request(Conn *c, LynVal **out) {
     while (!head_len) {
         ssize_t n = read_some(c->fd, chunk, sizeof(chunk), deadline);
         if (n <= 0) { status = raw.len == 0 ? -1 : (n == 0 ? 400 : 408); goto done; }
+        goes_on(c, READING, SENDING);
         lynbuf_append(&raw, chunk, (size_t)n);
         for (; scan + 4 <= raw.len; scan++) {
             if (memcmp(raw.data + scan, "\r\n\r\n", 4) == 0) { head_len = scan + 4; break; }
@@ -525,15 +532,12 @@ size_t lyn_server_come_back(char *out, size_t cap, long long seconds, bool head)
         seconds, sizeof(text) - 1, head ? "" : text);
 }
 
-/* From one state to the next, unless this connection was told to come back meanwhile */
-static bool goes_on(Conn *c, int from, int to) { return atomic_compare_exchange_strong(&c->state, &from, to); }
-
 /* This process ends: those who wait for their turn read that they should come back, and answers on their way are finished */
 static void tell_the_others(LynServer *srv, const Conn *mine) {
     char out[512];
     pthread_mutex_lock(&srv->mu);
     for (Conn *c = srv->first; c; c = c->next) {
-        if (c == mine || !(goes_on(c, READING, TOLD) || goes_on(c, ASKED, TOLD))) continue;
+        if (c == mine || !(goes_on(c, READING, now_ms() < c->since + 300 ? CUT : TOLD) || goes_on(c, SENDING, CUT) || goes_on(c, ASKED, TOLD))) continue;
         ssize_t sent = send(c->fd, out, lyn_server_come_back(out, sizeof(out), 1, atomic_load(&c->head)), 0);
         (void)sent;
         shutdown(c->fd, SHUT_WR);
@@ -542,7 +546,7 @@ static void tell_the_others(LynServer *srv, const Conn *mine) {
     for (int i = 0; i < 100; i++) {
         bool busy = false;
         pthread_mutex_lock(&srv->mu);
-        for (Conn *c = srv->first; c && !busy; c = c->next) busy = c != mine && atomic_load(&c->state) == ANSWERING;
+        for (Conn *c = srv->first; c && !busy; c = c->next) busy = c != mine && (atomic_load(&c->state) == ANSWERING || (i < 60 && atomic_load(&c->state) == CUT));
         pthread_mutex_unlock(&srv->mu);
         if (!busy) break;
         nap_ms(5);
@@ -588,7 +592,7 @@ static void *connection_thread(void *arg) {
     LynVal *req = NULL;
     int status = read_request(c, &req);
     if (status == 0) atomic_store(&c->head, is_head(req));
-    if (!goes_on(c, READING, status == 0 ? ASKED : status > 0 ? ANSWERING : OVER)) {
+    if (!goes_on(c, status < 0 ? READING : SENDING, status == 0 ? ASKED : status > 0 ? ANSWERING : OVER)) {
         /* told to come back while it was still sending */
     } else if (status > 0) {
         send_error(c->fd, status);
@@ -607,9 +611,15 @@ static void *connection_thread(void *arg) {
     }
     lyn_free(req);
     keep_reserved(c, 0);
+    bool cut = atomic_load(&c->state) == CUT;
+    if (cut) { /* what it still sends is read before the process ends, which waits for this a moment */
+        pthread_mutex_lock(&c->srv->mu); /* (until it has its answer) */
+        pthread_mutex_unlock(&c->srv->mu);
+        close_gently(c->fd);
+    }
     atomic_store(&c->state, OVER);
     forget(c); /* (waits for a thread that is just telling it something; from here on nobody else uses the socket) */
-    if (status < 0) close(c->fd); else close_gently(c->fd);
+    if (!cut && status < 0) close(c->fd); else if (!cut) close_gently(c->fd);
     atomic_fetch_sub(&c->srv->connections, 1);
     free(c);
     return NULL;
@@ -657,6 +667,7 @@ static void *accept_loop(void *arg) {
         if (c) {
             c->srv = srv;
             c->fd = fd;
+            c->since = now_ms();
             snprintf(c->remote_ip, sizeof(c->remote_ip), "%s", from);
         }
         if (c) keep(c);

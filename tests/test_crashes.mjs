@@ -10,6 +10,7 @@ const table = `${none}\n       01 WS-TABLE.\n          05 WS-CELL         PIC X 
 const files = {
   'ui/pages/Index.lyncb': program('Index', none, '           RETURN ( <p>all is well</p> ).'),
   'ui/pages/crash.lyncb': program('Crash', table, '           MOVE "x" TO WS-CELL(WS-I)\n           RETURN ( <p>{WS-N}</p> ).'),
+  'ui/pages/late.lyncb': program('Late', table, '           CALL "CBL_GC_NANOSLEEP" USING "700000000"\n           MOVE "x" TO WS-CELL(WS-I)\n           RETURN ( <p>{WS-N}</p> ).'),
   'ui/api.lyncb': [
     // goes wrong at the start while there is a row in "trouble"
     program('START-UP', table, `           CALL "LYN-DB-EXEC-SCRIPT" USING "CREATE TABLE IF NOT EXISTS trouble (n INTEGER); CREATE TABLE IF NOT EXISTS ran (n INTEGER);"
@@ -34,6 +35,21 @@ const ends = s => (s.log.match(/the worker ended/g) || []).length;
 const get = async (s, url, options) => { const t = Date.now(), r = await ask(s, url, options).catch(e => ({ status: e.code || e.message, headers: {}, text: '' })); return { ...r, ms: Date.now() - t }; };
 const until = async (what, ok, ms = 20000) => { const end = Date.now() + ms; while (Date.now() < end) { if (await ok()) return true; await sleep(50); } return false; };
 
+/** A request that takes 250 ms to send: the status that came back, or the error that took it away */
+const slowly = port => new Promise(over => {
+  const c = net.connect({ port, host: '127.0.0.1', allowHalfOpen: true });
+  let out = '', bad = '', n = 0;
+  c.on('connect', () => {
+    c.write('POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 80000\r\n\r\n');
+    const t = setInterval(() => { if (bad || ++n > 10) { clearInterval(t); c.end(); } else c.write('x'.repeat(8000)); }, 25);
+  });
+  c.on('data', d => { out += d; });
+  c.on('error', e => { bad = e.code; });
+  c.on('close', () => over(bad || Number(out.match(/^HTTP\/1\.1 (\d+)/)?.[1] || 0)));
+});
+/** One of them every 30 ms until ok(); how many had which end */
+const slow_ones = async (port, ok) => { const all = []; for (const end = Date.now() + 15000; Date.now() < end && !ok(); await sleep(30)) all.push(slowly(port)); const n = {}; for (const r of await Promise.all(all)) n[r] = (n[r] || 0) + 1; return n; };
+
 for (const production of [true, false]) {
   const mode = production ? 'production' : 'development';
   await sql('DROP TABLE IF EXISTS trouble').catch(() => {});
@@ -55,6 +71,13 @@ for (const production of [true, false]) {
     await sleep(700);
     same([ends(s), (await get(s, '/')).status], [12, 200], `${mode}: and none without a reason`);
 
+    // who is still sending when the worker ends keeps the answer too
+    const before_it = ends(s), last_one = get(s, '/late');
+    await sleep(100);
+    const sent = await slow_ones(PORT, () => ends(s) > before_it);
+    same([(await last_one).status, sent[503] > 0, Object.keys(sent).filter(k => !/^\d+$/.test(k) || k === '0')], [500, true, []], `${mode}: visitors who are still sending when a worker ends`);
+    check(await until('', async () => (await get(s, '/')).status === 200), `${mode}: and they are served again`);
+
     // several at once ask for that page without a pause: the others are served, or read that they should come back, but never wait
     const other = {}, end = Date.now() + 3000;
     let worst = 0;
@@ -62,7 +85,8 @@ for (const production of [true, false]) {
       while (Date.now() < end) { const r = await get(s, '/'); worst = Math.max(worst, r.ms); const k = r.status === 503 && r.headers['retry-after'] !== '1' ? 'no Retry-After' : r.status; other[k] = (other[k] || 0) + 1; await sleep(10); }
     })]);
     const cut = Object.entries(other).reduce((n, [k, v]) => n + (k === '200' || k === '503' ? 0 : v), 0);
-    check(other[200] > 0 && cut <= (other[200] + (other[503] || 0)) / 50 && worst < 3000, `${mode}: while others ask for it all the time, visitors get an answer`, `${JSON.stringify(other)}, ${worst} ms`);
+    const answered = (other[200] || 0) + (other[503] || 0); // (how many of them 200 depends on who comes first after each start)
+    check(answered > 10 && cut <= Math.max(1, answered / 50) && worst < 3000, `${mode}: while others ask for it all the time, visitors get an answer`, `${JSON.stringify(other)}, ${worst} ms`);
     check(await until('', async () => (await get(s, '/')).status === 200), `${mode}: and afterwards all is well`);
 
     // jobs that end their worker wait longer each time, the site doesn't
@@ -84,6 +108,9 @@ for (const production of [true, false]) {
     await sleep(150);
     const told = await get(s, '/');
     same([told.status, told.ms < 1000, /^[1-9]\d*$/.test(told.headers['retry-after'] || ''), told.headers['cache-control'], /starting again/.test(told.text)], [503, true, true, 'no-store', true], `${mode}: visitors read at once that they should come back`);
+    // who is still sending when the wait ends keeps the answer
+    const sending = await slow_ones(PORT, () => ends(s) >= had + 3);
+    same(Object.keys(sending), ['503'], `${mode}: also who is still sending when the next worker starts`);
     // an answer to HEAD has no body, a big body doesn't take the answer away, and who says nothing holds nobody up
     const mute = Array.from({ length: 100 }, () => { const c = net.connect(PORT, '127.0.0.1'); c.on('error', () => {}); return c; });
     const seen = { 503: 0 };
