@@ -3,17 +3,23 @@
 SQLite. `lyn.json` names the file:
 
 ```json
-{ "name": "Tea shop", "database": "data/shop.sqlite" }
+{ "name": "Tea shop", "database": "database/app.sqlite" }
 ```
 
 `":memory:"` keeps everything in memory until the server stops.
+
+An app starts without its database too, when the file is damaged or can't be opened: the terminal and Studio say why,
+pages that need none work, and a page or function that asks for it answers 500. Lyn looks again before each request, so
+the app goes on without a restart when the file is mended or [another is put in its place](deploying.md#copies); `@Init`
+programs run then, as at a start. A file that was there and is gone counts as an error: no empty one is made while the
+app runs.
 
 ## Tables
 
 Programs with `@Init` run at every start, before the first visitor:
 
 ```cobol
-*> src/Tables.lyncb
+*> ui/Tables.lyncb
 *> @Init
        IDENTIFICATION DIVISION.
        PROGRAM-ID. TEA-TABLES.
@@ -39,7 +45,7 @@ Programs with `@Init` run at every start, before the first visitor:
 ## Rows on a page
 
 ```cobol
-*> src/pages/Teas.lyncb
+*> ui/pages/Teas.lyncb
        IDENTIFICATION DIVISION.
        PROGRAM-ID. Teas.
 
@@ -99,7 +105,7 @@ For one or two texts there is a shortcut: `CALL "LYN-JSON-ARR1" USING WS-SKU WS-
 | `LYN-DB-QUERY` | all rows, as a list |
 | `LYN-DB-ONE` | the first row, as an object; spaces when there is none |
 | `LYN-DB-SCALAR-INT` | the first column of the first row, as a number |
-| `LYN-DB-EXEC` | changes something |
+| `LYN-DB-EXEC` | changes something, in one statement |
 | `LYN-DB-LAST-ID` | the `id` of the last `INSERT` |
 | `LYN-DB-EXEC-SCRIPT` | several statements, without values |
 | `LYN-CSV-FROM-QUERY` | rows as CSV |
@@ -178,7 +184,11 @@ COBOL can't take a row out of a list. Let SQL do the sums, or walk through the t
 
 ## Changing a table later
 
-There is no migration command for COBOL programs. Add a column in an `@Init` program, after looking whether it is there:
+Put a `.sql` file in `database/migrations`, named so that file-name order is the order to run them in; the part
+after a line `-- down` undoes it. `lyncb migrate` runs the new ones (also in production, before the server starts),
+`lyncb migrate --rollback` undoes the last run (both are one transaction: `BEGIN`, `COMMIT` and `ROLLBACK` can't stand in
+such a file), and [Studio](studio.md#what-the-tabs-do)'s Migrations tab does the
+same in development. An `@Init` program works too: add a column after looking whether it is there:
 
 ```cobol
 *> @Init

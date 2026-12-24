@@ -3,7 +3,7 @@
 A field with `IS LIVE` follows a channel. When a program sends to it, every open page shows the new value:
 
 ```cobol
-*> src/pages/Scoreboard.lyncb
+*> ui/pages/Scoreboard.lyncb
        IDENTIFICATION DIVISION.
        PROGRAM-ID. Scoreboard.
 
@@ -55,7 +55,15 @@ Nobody, until `LYN-LIVE-ALLOW` says so:
 
 ## Good to know
 
-- The browser asks every few seconds. Other programs can read a stream at `/_lyn/live?channel=score&stream=1`.
+- The browser asks every few seconds. Other programs can read a stream at `/_lyn/live?channel=score&stream=1`. To go on
+  after a break, add `&since=` with the `id` of the last event.
+- A value goes out at once, also in a transaction. Send it after the `COMMIT`: else open pages show what a `ROLLBACK`
+  takes back.
+- Pages that are open while the server starts again go on with the next event. The last 500 to 1,000 events are kept. Who
+  slept through more than that still gets the last value of each channel. After a restart nobody knows it: the page keeps
+  what it shows until the next event. Both times `/_lyn/live` first gives an event with `"payload": null` for each channel,
+  for programs of your own.
 - The value is not stored. For a new visitor, read the current one from the database in the page.
+- [Studio](studio.md#activity) shows the channels and the last events, and can send one.
 - Messages are kept in the memory of one server. Two servers don't hear each other, and a job in `lyncb queue:work`
   can't send to the pages.

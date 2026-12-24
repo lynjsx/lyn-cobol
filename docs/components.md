@@ -1,6 +1,6 @@
 # Components, state and events
 
-A program with `RETURN ( ... ).` is a component. In `src/pages` it is a page; elsewhere it is a tag.
+A program with `RETURN ( ... ).` is a component. In `ui/pages` it is a page; elsewhere it is a tag.
 
 ```cobol
        IDENTIFICATION DIVISION.
@@ -100,7 +100,8 @@ one{" "}two
 ```
 
 Text is escaped, and an address like `javascript:...` becomes `#`. `html={...}` writes HTML as it is: only for HTML that
-you made, never for a visitor's text.
+you made, never for a visitor's text. `<script>` and `<base>` belong in what the server draws: in a part that the
+browser draws, a condition or a list that follows the state, they are left out, and the browser's console says so.
 
 ## Fields
 

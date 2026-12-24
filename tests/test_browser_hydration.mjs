@@ -4,8 +4,9 @@
 
 import { spawn } from 'node:child_process';
 import assert from 'node:assert/strict';
+import { ports } from './lib.mjs';
 
-const PORT = Number(process.env.LYN_TEST_PORT || 4990);
+const PORT = await ports();
 const BASE = `http://127.0.0.1:${PORT}`;
 
 const srv = spawn('./bin/lyncb', ['serve', 'examples/site', '--port', String(PORT)], {
@@ -63,6 +64,7 @@ try {
   const registered = new Map();
   globalThis.__lyn = {
     register(name, def) { registered.set(name, def); },
+    guard(name, fn) { fn(); }, // (the real one says what fails and goes on: here it is an error)
   };
   // The rules of COBOL in the browser, which the components use
   const rules = await (await fetch(`${BASE}/_lyn/assets/cobol.js`)).text();

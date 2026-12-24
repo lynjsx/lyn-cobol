@@ -73,7 +73,7 @@ Write the values after `USING` in the order of the table. Those in **bold** get 
 | `LYN-DB-QUERY` | sql, values, **rows** | all rows, as a JSON list |
 | `LYN-DB-ONE` | sql, values, **row** | the first row as a JSON object, or spaces |
 | `LYN-DB-SCALAR-INT` | sql, values, **number** (`BINARY-DOUBLE`) | the first column of the first row |
-| `LYN-DB-EXEC` | sql, values | change something; `RETURN-CODE` is how many rows |
+| `LYN-DB-EXEC` | sql, values | change something, in one statement; `RETURN-CODE` is how many rows |
 | `LYN-DB-EXEC-SCRIPT` | sql | several statements |
 | `LYN-DB-LAST-ID` | **number** (`BINARY-DOUBLE`) | the `id` of the last `INSERT` |
 | `LYN-CSV-FROM-QUERY` | sql, values, **csv** | rows as CSV |
@@ -197,5 +197,5 @@ In a `*>` comment of their own, above the program:
 | `@Params(id: int, name: string)`, `@Rpc(name)` | server functions |
 | `@Endpoint(GET, "/api/teas")` | an endpoint |
 | `@Init`, `@Job("type")`, `@Scheduled("0 2 * * *")` | at the start, from the queue, by the clock |
-| `@Admin(label="Teas", renderer="table", group="Shop")` | the Admin Console |
+| `@Admin(title="Teas", type="table", group="Shop")` | the [Admin Console](admin.md) |
 | `@Service` | listed by `lyncb split:plan` |

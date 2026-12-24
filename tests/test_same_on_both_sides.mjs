@@ -1,9 +1,9 @@
 // What the server draws and what the browser draws must be the same HTML. The browser only touches what changed, so
 // comparing after a click says nothing about the rest. Here the whole part goes away and comes back: two clicks on
 // a toggle, and then every expression in it was worked out by the browser.
-import { app, serve, chrome, check, same, done, program } from './lib.mjs';
+import { app, serve, chrome, check, same, done, program, ports } from './lib.mjs';
 
-const PORT = Number(process.env.LYN_TEST_PORT || 4990);
+const PORT = await ports();
 
 // [expression, in markup]. Fields: below.
 const EXPRESSIONS = [
@@ -106,24 +106,24 @@ const VIEW_FIELDS = `       01 WS-N               PIC 9(1)    VALUE 0 IS STATE.
        01 WS-T               PIC X(20)   VALUE SPACES.`;
 
 const dir = app('same', {
-  'src/pages/Index.lyncb': program('Index', FIELDS, `           RETURN (<main>
+  'ui/pages/Index.lyncb': program('Index', FIELDS, `           RETURN (<main>
                <button id="toggle" onClick={TOGGLE WS-SHOW}>toggle</button>
                {WS-SHOW = 1 ? (<div id="all">
 ${EXPRESSIONS.map(e => `                   <p>{${e}}</p>`).join('\n')}
 ${MARKUP.map(m => `                   <section>${m}</section>`).join('\n')}
                </div>) : null}
            </main>).`) + HELPERS,
-  'src/pages/Views.lyncb': program('Views', '       01 WS-X PIC X.', `           RETURN (<main>${Object.keys(VIEWS).map(v => `<section id="${v}"><V-${v} /></section>`).join('\n')}</main>).`),
-  'src/pages/Sums.lyncb': program('Sums', '       01 WS-X PIC X.', `           RETURN (<main>${SUMS.map((_, i) => `<p><S-${i} /></p><p><C-${i} /></p>`).join('\n')}</main>).`),
-  'src/Sums.lyncb': SUMS.map((x, i) => `${program(`S-${i}`, sumFields(''), `           ${sum(x)}\n           RETURN ( <b>{WS-A}|{WS-B}|{WS-T}</b> ).`)}\n${program(`C-${i}`, sumFields(' IS STATE'), `           RETURN ( <button onClick={${sum(x)}}>{WS-A}|{WS-B}|{WS-T}</button> ).`)}`).join('\n'),
-  'src/Views.lyncb': Object.entries(VIEWS).map(([n, body]) => program(`V-${n}`, VIEW_FIELDS, `           CALL "LYN-QUERY-INT" USING "n" WS-I
+  'ui/pages/Views.lyncb': program('Views', '       01 WS-X PIC X.', `           RETURN (<main>${Object.keys(VIEWS).map(v => `<section id="${v}"><V-${v} /></section>`).join('\n')}</main>).`),
+  'ui/pages/Sums.lyncb': program('Sums', '       01 WS-X PIC X.', `           RETURN (<main>${SUMS.map((_, i) => `<p><S-${i} /></p><p><C-${i} /></p>`).join('\n')}</main>).`),
+  'ui/Sums.lyncb': SUMS.map((x, i) => `${program(`S-${i}`, sumFields(''), `           ${sum(x)}\n           RETURN ( <b>{WS-A}|{WS-B}|{WS-T}</b> ).`)}\n${program(`C-${i}`, sumFields(' IS STATE'), `           RETURN ( <button onClick={${sum(x)}}>{WS-A}|{WS-B}|{WS-T}</button> ).`)}`).join('\n'),
+  'ui/Views.lyncb': Object.entries(VIEWS).map(([n, body]) => program(`V-${n}`, VIEW_FIELDS, `           CALL "LYN-QUERY-INT" USING "n" WS-I
            MOVE WS-I TO WS-N
            ${body}`)).join('\n'),
-});
+}, { database: 'database/app.sqlite' });
 
 // The markup without the marks by which the browser code finds its places
 // (what is in a field the browser keeps as a property, so that counts and not the attribute)
-const BARE = `(e => { const c = e.cloneNode(true); c.querySelectorAll('input').forEach(x => { if (x.type === 'checkbox') x.toggleAttribute('checked', x.checked); else { const v = x.value; x.removeAttribute('value'); x.setAttribute('value', v); } }); c.querySelectorAll('script').forEach(x => x.remove()); return c.innerHTML.replace(/<!--.*?-->/g, '').replace(/ data-pe[a-z-]*(="[^"]*")?/g, ''); })`;
+const BARE = `(e => { const c = e.cloneNode(true); c.querySelectorAll('input').forEach(x => { if (x.type === 'checkbox') x.toggleAttribute('checked', x.checked); else { const v = x.value; x.removeAttribute('value'); x.setAttribute('value', v); } }); c.querySelectorAll('textarea').forEach(x => { x.textContent = x.value; }); c.querySelectorAll('script').forEach(x => x.remove()); return c.innerHTML.replace(/<!--.*?-->/g, '').replace(/ data-pe[a-z-]*(="[^"]*")?/g, ''); })`;
 
 let server, browser;
 try {

@@ -14,6 +14,7 @@
 
 #include <arpa/inet.h>
 #include <ctype.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -33,6 +34,10 @@ static bool loopback(Part a) {
     memcpy(text, a.p, a.n);
     text[a.n] = '\0';
     if (strspn(text, "0123456789abcdefABCDEF:.") != a.n) return false; /* no %zone */
+    /* 127.0.0.010: 8 to some programs and 10 to others, and not every inet_pton refuses it */
+    const char *colon = strrchr(text, ':'), *part = colon ? colon + 1 : text;
+    for (bool dots = strchr(part, '.') != NULL; dots && part; part = strchr(part, '.'), part = part ? part + 1 : NULL)
+        if (part[0] == '0' && isdigit((unsigned char)part[1])) return false;
     if (inet_pton(AF_INET, text, b) == 1) return b[0] == 127;
     if (inet_pton(AF_INET6, text, b) != 1) return false;
     static const unsigned char MAPPED[12] = {[10] = 0xff, [11] = 0xff}, ONE[16] = {[15] = 1};
@@ -47,7 +52,7 @@ static Part without_port(Part h) {
     Part name = h;
     if (h.n && *h.p == '[') {
         const char *close = memchr(h.p, ']', h.n);
-        if (!close) return h;
+        if (!close || !memchr(h.p, ':', (size_t)(close - h.p))) return h;
         name = (Part){h.p + 1, (size_t)(close - h.p - 1)};
         stop = close + 1;
     } else {
@@ -56,7 +61,7 @@ static Part without_port(Part h) {
         name.n = (size_t)(stop - h.p);
     }
     if (stop == end) return name;
-    if (*stop++ != ':' || stop == end) return h;
+    if (*stop++ != ':' || stop == end || end - stop > 5) return h;
     for (; stop < end; stop++) if (!isdigit((unsigned char)*stop)) return h;
     return name;
 }
@@ -66,10 +71,28 @@ static bool same_text(Part a, Part b) { return a.n == b.n && lyn_strncasecmp(a.p
 static bool local_host(Part host) {
     static const Part LOCALHOST = {"localhost", 9}, DOT = {".localhost", 10};
     Part name = without_port(host);
-    return same_text(name, LOCALHOST) || (name.n > DOT.n && same_text((Part){name.p + name.n - DOT.n, DOT.n}, DOT)) || loopback(name);
+    if (name.n > DOT.n && same_text((Part){name.p + name.n - DOT.n, DOT.n}, DOT)) {
+        for (size_t i = 0; i < name.n; i++) if (!isalnum((unsigned char)name.p[i]) && (!name.p[i] || !strchr("._-", name.p[i]))) return false;
+        return true;
+    }
+    return same_text(name, LOCALHOST) || loopback(name);
 }
 
 bool lyn_is_local_host(const char *host) { return host && local_host(trimmed(host, strlen(host))); }
+
+bool lyn_asks_for_this_computer(const LynVal *req) {
+    const char *host = lyn_http_header(lyn_obj_get(req, "headers"), "Host");
+    return !host || !host[strspn(host, " \t")] || lyn_is_local_host(host);
+}
+
+void lyn_host_name(const char *host, char *out, size_t cap) {
+    Part name = without_port(trimmed(host ? host : "", host ? strlen(host) : 0));
+    out[0] = '\0';
+    while (name.n && name.p[name.n - 1] == '.') name.n--;
+    if (name.n >= cap) return; /* no name is that long, and a piece of it is another name */
+    for (size_t i = 0; i < name.n; i++) out[i] = (char)tolower((unsigned char)name.p[i]);
+    out[name.n] = '\0';
+}
 
 /* One hop: an address, maybe with a port, maybe in quotes. Anything else ("unknown", "_hidden", two addresses, a quote
  * left open) counts as another computer; an empty place in a list says nothing. */
@@ -86,19 +109,38 @@ static bool other_host(Part one, Part host) {
     return one.n && !local_host(one) && !same_text(without_port(one), without_port(host));
 }
 
-/* Forwarded (RFC 7239): is one of its for= another computer? Each value goes up to the next separator, also one in
- * quotes: what follows an address belongs to it, and makes it unreadable. */
-static bool forwarded_remote(const char *v) {
-    for (;;) {
-        v += strspn(v, " \t");
-        const char *end = v + strcspn(v, ";,");
-        if (lyn_strncasecmp(v, "for", 3) == 0) {
-            const char *is = v + 3 + strspn(v + 3, " \t");
-            if (*is == '=' && remote_hop((Part){is + 1, (size_t)(end - is - 1)})) return true;
+static size_t spaces(const char *v, size_t at) { return at + strspn(v + at, " \t"); }
+
+/* Forwarded (RFC 7239), for="[2001:db8::7]:80";proto=https, for=...: does it name an address or a host elsewhere? It is
+ * read from its first letter to its last, and what isn't name=value counts as elsewhere: a visitor sends the first part
+ * of it and the proxy adds the rest, so text after a value or a quote that is left open could hide the proxy's part. */
+static bool forwarded_elsewhere(const char *v, Part host) {
+    static const char TOKEN[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!#$%&'*+.^_`|~-";
+    char *given = (char *)malloc(strlen(v) + 1);
+    bool elsewhere = false;
+    for (size_t i = 0; !elsewhere;) {
+        i += strspn(v + i, " \t;,");
+        if (!v[i]) break;
+        Part name = {v + i, strspn(v + i, TOKEN)};
+        size_t n = 0;
+        i = spaces(v, i + name.n);
+        if (!name.n || v[i] != '=') { elsewhere = true; break; }
+        i = spaces(v, i + 1);
+        if (v[i] == '"') {
+            for (i++; v[i] && v[i] != '"'; i++) if (v[i] != '\\' || v[++i]) given[n++] = v[i]; else break;
+            if (v[i]) i++; else elsewhere = true;
+        } else {
+            for (size_t to = i + strcspn(v + i, " \t;,\"\\"); i < to; i++) given[n++] = v[i];
+            elsewhere = n == 0;
         }
-        if (!*end) return false;
-        v = end + 1;
+        i = spaces(v, i);
+        elsewhere = elsewhere || (v[i] && v[i] != ';' && v[i] != ',');
+        Part what = trimmed(given, n);
+        if (same_text(name, (Part){"for", 3})) elsewhere = elsewhere || !loopback(without_port(what));
+        if (same_text(name, (Part){"host", 4})) elsewhere = elsewhere || other_host(what, host);
     }
+    free(given);
+    return elsewhere;
 }
 
 /* What a header is, as the place in the order in which they are asked; the refusal names the first that tells */
@@ -117,7 +159,7 @@ static int kind_of(const char *key) {
 }
 
 static bool names_another(int kind, const char *v, Part host) {
-    if (kind == FORWARDED) return forwarded_remote(v);
+    if (kind == FORWARDED) return forwarded_elsewhere(v, host);
     if (kind == VIA) return v[strspn(v, " \t")] != '\0'; /* a proxy: it doesn't say for whom */
     for (;;) {
         Part one = {v, strcspn(v, ",")};
@@ -139,7 +181,10 @@ bool lyn_remote_header(const LynVal *req, char *why, size_t cap) {
         for (char *p = key; *p; p++) *p = isalnum((unsigned char)*p) ? (char)tolower((unsigned char)*p) : '-';
         const char *v = lyn_as_str(hdrs->u.o.entries[i].val, "");
         int kind = kind_of(key);
-        if (kind < first && names_another(kind, v, host)) {
+        /* No header has a name with a space: a server that made one of a line without a colon and the header after it */
+        bool two = strpbrk(hdrs->u.o.entries[i].key, " \t\r\n\v\f") && v[strspn(v, " \t")];
+        if (two && kind == OTHER) kind = VIA;
+        if (kind < first && (two || names_another(kind, v, host))) {
             char *before = name;
             first = kind, value = v, name = key, key = before;
         }
@@ -159,4 +204,13 @@ bool lyn_remote_header(const LynVal *req, char *why, size_t cap) {
 
 bool lyn_local_visitor(const LynVal *req) {
     return lyn_is_loopback(lyn_obj_get_str(req, "peer", "")) && !lyn_remote_header(req, NULL, 0);
+}
+
+void lyn_local_reason(const LynVal *req, char *out, size_t cap) {
+    char header[200];
+    out[0] = '\0';
+    if (!lyn_remote_header(req, header, sizeof(header))) return;
+    size_t n = strlen(header);
+    const char *why = n >= 9 && strcmp(header + n - 9, ": unknown") == 0 ? "which gave another host name or hid the address" : header;
+    snprintf(out, cap, ". This request is from another computer, or came through a proxy or tunnel (%s): open it at localhost, on the port `lyncb serve` shows", why);
 }

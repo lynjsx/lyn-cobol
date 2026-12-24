@@ -1,9 +1,14 @@
 {
-  "name": "ShiftGrid",
-  "database": "data/roster.sqlite",
-  "sessionCookie": "shiftgrid_session",
-  "port": 8083,
-  "auth": {
-    "table": "employees"
-  }
+    "name": "ShiftGrid",
+    "sources": ["ui"],
+    "pages": "ui/pages",
+    "components": "ui/components",
+    "public": "public",
+    "cache": ".lyn-cache",
+    "navigation": "mpa",
+    "database": "database/app.sqlite",
+    "migrations": "database/migrations",
+    "port": 8083,
+    "sessionCookie": "shiftgrid_session",
+    "auth": {"table": "employees"}
 }

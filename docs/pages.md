@@ -1,12 +1,12 @@
 # Pages and addresses
 
-A program with markup in `src/pages` is a page.
+A program with markup in `ui/pages` is a page.
 
 | file | address |
 |---|---|
-| `src/pages/Index.lyncb` | `/` |
-| `src/pages/About.lyncb` | `/about` |
-| `src/pages/products/Index.lyncb` | `/products` |
+| `ui/pages/Index.lyncb` | `/` |
+| `ui/pages/About.lyncb` | `/about` |
+| `ui/pages/products/Index.lyncb` | `/products` |
 | any, with `*> @Route("/teas/{sku}")` | `/teas/mug`, `/teas/pot`, ... |
 
 ## A part of the address, and the query
@@ -14,7 +14,7 @@ A program with markup in `src/pages` is a page.
 `/teas/mug?tab=care`:
 
 ```cobol
-*> src/pages/TeaPage.lyncb
+*> ui/pages/TeaPage.lyncb
 *> @Route("/teas/{sku}")
        IDENTIFICATION DIVISION.
        PROGRAM-ID. TeaPage.
@@ -41,7 +41,7 @@ A program with markup in `src/pages` is a page.
 What isn't in the address leaves the field as it is, so `VALUE` is the default. For numbers:
 
 ```cobol
-*> src/pages/Archive.lyncb
+*> ui/pages/Archive.lyncb
 *> @Route("/archive/{year}")
        IDENTIFICATION DIVISION.
        PROGRAM-ID. Archive.
@@ -69,7 +69,7 @@ What isn't in the address leaves the field as it is, so `VALUE` is the default. 
 ## Around every page
 
 ```cobol
-*> src/pages/Layout.lyncb
+*> ui/pages/Layout.lyncb
        IDENTIFICATION DIVISION.
        PROGRAM-ID. Layout.
 
@@ -98,7 +98,7 @@ What isn't in the address leaves the field as it is, so `VALUE` is the default. 
 A page without the layout:
 
 ```cobol
-*> src/pages/Receipt.lyncb
+*> ui/pages/Receipt.lyncb
 *> @NoLayout
        IDENTIFICATION DIVISION.
        PROGRAM-ID. Receipt.
@@ -111,7 +111,7 @@ A page without the layout:
 ## Not found
 
 ```cobol
-*> src/pages/NotFound.lyncb
+*> ui/pages/NotFound.lyncb
        IDENTIFICATION DIVISION.
        PROGRAM-ID. NotFound.
 
@@ -124,7 +124,7 @@ A page without the layout:
 ## Going somewhere else
 
 ```cobol
-*> src/pages/Old.lyncb
+*> ui/pages/Old.lyncb
 *> @Route("/old-address")
        IDENTIFICATION DIVISION.
        PROGRAM-ID. OldAddress.
@@ -142,7 +142,7 @@ In the browser: `<a href="/about">`, or `onClick={NAVIGATE "/about"}`.
 ## For some visitors only
 
 ```cobol
-*> src/pages/Accounts.lyncb
+*> ui/pages/Accounts.lyncb
 *> @Auth("admin")
        IDENTIFICATION DIVISION.
        PROGRAM-ID. Accounts.

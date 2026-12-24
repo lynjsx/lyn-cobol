@@ -3,7 +3,7 @@
 Two components that name the same `IS CONTEXT` have one value. A change in one shows in the other at once:
 
 ```cobol
-*> src/components/Basket.lyncb
+*> ui/components/Basket.lyncb
        IDENTIFICATION DIVISION.
        PROGRAM-ID. BasketButton.
 

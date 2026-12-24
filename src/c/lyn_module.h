@@ -15,6 +15,7 @@ struct LynModule {
     char    *ns;          /* "" without @Namespace */
     LynVal  *uses;        /* array of names */
     LynVal  *errors;
+    LynVal  *warnings;
     LynVal  *progs;       /* array of program objects */
     LynEdit *ed;
     int      ned, cap;

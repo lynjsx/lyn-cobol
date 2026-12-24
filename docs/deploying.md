@@ -11,8 +11,11 @@ APP_KEY=the-64-characters-of-openssl-rand-hex-32
 TRUSTED_PROXIES=127.0.0.1
 ```
 
-**Without `LYN_ENV=production` it runs in development**, with Studio, and the Admin Console open to this computer. Behind
+**Without `LYN_ENV` it runs in development**, with Studio, and the Admin Console open to this computer. Behind
 a web server that doesn't send `X-Forwarded-For` that means [to everybody](security.md#in-development).
+
+In production the Admin Console asks for a sign-in: set `LYN_ADMIN_PASSWORD_HASH`, or give the app a users table
+with administrators, see [Who gets in](admin.md#who-gets-in). With nothing set it answers 403.
 
 ## 2. Look first
 
@@ -39,10 +42,19 @@ Restart=always
 WantedBy=multi-user.target
 ```
 
-The account must be able to write to `/srv/shop/data` and `/srv/shop/.lyn-cache`.
+The account must be able to write to `/srv/shop/database`, `/srv/shop/storage` and `/srv/shop/.lyn-cache`.
 
-When COBOL goes wrong in a way that ends the program, only a worker ends: the server starts another one, and visitors
-wait a moment.
+When COBOL goes wrong in a way that ends the program, only a worker ends:
+
+- After a page or a function that did it, the next worker starts at once, however often that happens. Visitors who
+  arrive in between wait a moment; those whose request the ended worker had taken already get 503 with `Retry-After`.
+- After a job or a scheduled program that did it, the next worker answers visitors at once too, but runs jobs and
+  scheduled programs only after 1 second, then 2, 4 and so on, up to 30.
+- A worker that ends before it can answer anybody (`@Init` goes wrong, say) is followed by another one after 1 second,
+  2, 4 and so on, up to 30. Visitors meanwhile get 503 with `Retry-After`. In development a changed file ends the wait.
+
+The terminal says each time which of them it was. The first worker is different: when that one can't start, the server
+ends.
 
 ## 4. A web server in front
 
@@ -65,8 +77,8 @@ location / {
 }
 ```
 
-`TRUSTED_PROXIES` has the address of that server. Without it every visitor seems to come from there, and `@RateLimit`
-counts them together.
+`TRUSTED_PROXIES` has the address of that server; with several in front, all of them, separated by commas. Without it
+every visitor seems to come from there, and `@RateLimit` counts them together.
 
 ## 5. A new version
 
@@ -81,10 +93,18 @@ In production changed files don't restart the app.
 The database is one file. Copy it with SQLite, which is safe while the app runs:
 
 ```bash
-sqlite3 /srv/shop/data/shop.sqlite ".backup /srv/backup/shop.sqlite"
+sqlite3 /srv/shop/database/app.sqlite ".backup /srv/backup/shop.sqlite"
 ```
 
-Copy `data/storage` too.
+Copy `storage/` too.
+
+To go back to a copy, put it beside the database and rename it: the running app sees the new file at its next request.
+Don't copy it over the old one, which can leave the app with half of each:
+
+```bash
+cp /srv/backup/shop.sqlite /srv/shop/database/new.sqlite
+mv /srv/shop/database/new.sqlite /srv/shop/database/app.sqlite
+```
 
 ## Is it up?
 

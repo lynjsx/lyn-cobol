@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "lyn_compiler.h"
+#include "lyn_sandbox.h"
 #include "lyn_module.h"
 #include "lyn_cron.h"
 #include "lyn_crypto.h"
@@ -637,7 +638,7 @@ static void procedure_division(PS *ps) {
 
 /* Nodes: {k:"do",s,e} a statement; {k:"if",cs,ce,then,else}; {k:"case",s,e,whens:[{conds:[{s,e}],body}]};
  * {k:"view",v}; {k:"run",name,s,e} PERFORM of a paragraph; {k:"loop",s,e,body}; {k:"call",c}; {k:"end"}; {k:"go"} */
-typedef struct { PS *ps; LynVal *p; size_t pos, end; bool dot, odd; } FL;
+typedef struct { PS *ps; LynVal *p; size_t pos, end; bool dot, odd; int depth; } FL;
 
 static LynTok fnext(FL *f) { LynTok t = lyn_next_token(&f->ps->m->src, f->pos, f->end, false); f->pos = t.end; return t; }
 static LynTok flook(FL *f) { return lyn_next_token(&f->ps->m->src, f->pos, f->end, false); }
@@ -777,6 +778,10 @@ static void statement_flow(FL *f, LynVal *out, LynTok t) {
 
 static LynVal *block(FL *f) {
     LynVal *out = lyn_arr();
+    if (++f->depth > 201) { /* (the paragraph itself is the first) */
+        ERR(f->ps->m, f->pos, "SYNTAX", "These statements are nested more than 200 deep: put the inner ones in a paragraph of their own");
+        f->pos = f->end;
+    }
     while (!f->dot) {
         LynTok t = flook(f);
         if (t.type == LYN_T_EOF) break;
@@ -787,11 +792,12 @@ static LynVal *block(FL *f) {
         if (t.type != LYN_T_WORD) continue;
         statement_flow(f, out, t);
     }
+    f->depth--;
     return out;
 }
 
 static void read_flow(PS *ps, LynVal *p) {
-    FL f = {ps, p, (size_t)INT(p, "body"), (size_t)INT(p, "body_end"), false, false};
+    FL f = {ps, p, (size_t)INT(p, "body"), (size_t)INT(p, "body_end"), false, false, 0};
     LynVal *paras = lyn_obj_get(p, "paras"), *list = lyn_arr();
     lyn_obj_set(p, "flow", list);
     while (f.pos < f.end) {
@@ -921,7 +927,7 @@ static void read_program(PS *ps, LynTok first) {
     size_t nv = LEN(lyn_obj_get(p, "views"));
     static const char *const FN[] = {"Public", "Rpc", "Auth", "Permission", "RateLimit", "Admin", "Scheduled", "Job", "Service", "Params", NULL};
     const char *kind = nv ? "component" : lyn_obj_has(anns, "Endpoint") ? "endpoint" : lyn_obj_has(anns, "Init") ? "init" : "helper";
-    if (nv && (lyn_obj_has(anns, "Route") || strstr(m->path, "/src/pages/"))) kind = "page";
+    if (nv && (lyn_obj_has(anns, "Route") || (strstr(m->path, "/ui/pages/") || strstr(m->path, "/src/pages/")))) kind = "page";
     for (int i = 0; FN[i] && strcmp(kind, "helper") == 0; i++) if (lyn_obj_has(anns, FN[i])) kind = "function";
     if (fn && strcmp(kind, "helper") != 0) ERR(m, INT(p, "pos"), "SYNTAX", "%s is a FUNCTION-ID: for use inside this file, without annotations or markup", name);
     lyn_obj_set_str(p, "kind", kind);
@@ -929,7 +935,9 @@ static void read_program(PS *ps, LynTok first) {
     const LynVal *cron = lyn_obj_get(anns, "Scheduled");
     if (cron) {
         const char *when = lyn_as_str(AT(lyn_obj_get(cron, "_args"), 0), "");
-        if (!lyn_cron_valid(when)) ERR(m, INT(p, "pos"), "ANNOTATION", "@Scheduled(\"%s\") isn't a time. It takes minute, hour, day, month and day of the week, for example @Scheduled(\"30 8 * * 1-5\")", when);
+        m->src.errors = m->warnings; /* the app starts, and its other tasks run */
+        if (!lyn_cron_valid(when)) ERR(m, INT(p, "pos"), "ANNOTATION", "@Scheduled(\"%s\") isn't a time, so it never runs. It takes minute, hour, day, month and day of the week, for example @Scheduled(\"30 8 * * 1-5\")", when);
+        m->src.errors = m->errors;
     }
     if (!BOOL(p, "broken")) read_flow(ps, p);
     else lyn_obj_set(p, "flow", lyn_arr());
@@ -938,7 +946,7 @@ static void read_program(PS *ps, LynTok first) {
     free(name);
 }
 
-static LynModule *module_new(const char *source, const char *path, LynVal *errors) {
+static LynModule *module_new(const char *source, const char *path, LynVal *errors, LynVal *warnings) {
     LynModule *m = calloc(1, sizeof(LynModule));
     m->path = lyn_strdup(path);
     m->ns = lyn_strdup("");
@@ -946,6 +954,7 @@ static LynModule *module_new(const char *source, const char *path, LynVal *error
     m->progs = lyn_arr();
     m->tail = lyn_arr();
     m->errors = errors;
+    m->warnings = warnings;
     lyn_src_init(&m->src, source, m->path, errors);
     PS ps = {.m = m};
     bool lost = false;
@@ -1205,9 +1214,9 @@ static void link_calls(Link *L, LynModule *m, LynVal *p) {
             link_host_call(m, p, c, h);
             const LynVal *a0 = AT(lyn_obj_get(c, "args"), 0);
             if (strncmp(h->name, "LYN-RPC-ARG", 11) == 0 && !strcmp(KIND(a0), "number") && strcmp(KIND(p), "helper") != 0 && !lyn_obj_has(lyn_obj_get(p, "anns"), "Job")) {
-                int want = atoi(m->src.text + INT(a0, "s"));
+                long want = strtol(m->src.text + INT(a0, "s"), NULL, 10);
                 if (want < 1 || (size_t)want > np)
-                    ERR(m, INT(c, "pos"), "CALL", "%s has no value %d: name its values above it, for example *> @Params(id: int, name: string)", STR(p, "name"), want);
+                    ERR(m, INT(c, "pos"), "CALL", "%s has no value %ld: name its values above it, for example *> @Params(id: int, name: string)", STR(p, "name"), want);
             }
             if ((!strcmp(h->name, "LYN-PERM-GRANT-ROLE")) && LEN(lyn_obj_get(c, "args")) == 2) {
                 const LynVal *a1 = AT(lyn_obj_get(c, "args"), 1);
@@ -1281,6 +1290,7 @@ static void rx_id(RX *r, LynVal *n) {
             return;
         }
         lyn_obj_set_str(n, "name", STR(f, "name"));
+        name = STR(n, "name"); /* (the one from before is gone) */
         if (BOOL(f, "occurs") || !strcmp(t, "group")) ERR(r->m, pos, "DATA", "%s is %s: put what you want to show in a field of its own, or as JSON in a PIC X field with IS JSON", name, BOOL(f, "occurs") ? "in a table (OCCURS)" : "a group");
         else if (!strcmp(t, "float") || !strcmp(t, "other") || INT(f, "digits") > 19 || INT(f, "dec") > 9 || BOOL(f, "twice"))
             ERR(r->m, pos, "DATA", "%s can't be shown: %s", name, BOOL(f, "twice") ? "there are two fields with this name" : "MOVE it to a PIC 9 or PIC X field first");
@@ -1836,7 +1846,7 @@ static bool taint(TA *t, LynVal *list, bool live) {
             bool in_live = false;
             for (size_t j = 0; j < LEN(args); j++) {
                 const LynVal *f = lyn_field(t->p, STR(AT(args, j), "name"));
-                if (f && is_live_field(f) && (*sig ? !host_out(sig[j]) : true)) in_live = true;
+                if (f && is_live_field(f) && (!*sig || (j < strlen(sig) && !host_out(sig[j])))) in_live = true;
             }
             /* A CALL that asks the server something gives the value of when the page was drawn. One that only
              * works something out follows the state like any other statement. */
@@ -1867,6 +1877,14 @@ static bool taint(TA *t, LynVal *list, bool live) {
     return any;
 }
 
+/* Where to read on after a token: behind the markup, when it begins some. Markup isn't COBOL: the apostrophe of
+ * "don't" begins no string */
+static size_t after(const LynVal *views, LynTok t) {
+    for (size_t i = 0; i < LEN(views); i++)
+        if (t.start == (size_t)INT(AT(views, i), "pos") && lyn_obj_has(AT(views, i), "end")) return (size_t)INT(AT(views, i), "end");
+    return t.end;
+}
+
 /* Which fields does a helper program change? */
 static void helper_writes(LynModule *m, LynVal *p) {
     if (lyn_obj_has(p, "writes")) return;
@@ -1875,7 +1893,7 @@ static void helper_writes(LynModule *m, LynVal *p) {
     for (size_t s = (size_t)INT(p, "body"), e = (size_t)INT(p, "body_end"); s < e;) {
         LynTok k = lyn_next_token(&m->src, s, e, false);
         if (k.type == LYN_T_EOF) break;
-        s = k.end;
+        s = after(lyn_obj_get(p, "views"), k);
         if (k.type != LYN_T_WORD) continue;
         char *x = lyn_tok_text(&m->src, k);
         for (size_t i = 0; i < LEN(lyn_obj_get(p, "using")); i++) {
@@ -2284,7 +2302,12 @@ static void edit_program(LynModule *m, LynVal *p) {
         for (size_t i = 0; i < lyn_obj_get(p, "paras")->u.o.len; i++) every_end(m, p, lyn_obj_get(lyn_obj_get(p, "paras")->u.o.entries[i].val, "body"), b.data);
         size_t e = (size_t)INT(p, "body_end"), q = (size_t)INT(p, "body");
         bool dot = true;
-        for (;;) { LynTok t = lyn_next_token(&m->src, q, e, false); if (t.type == LYN_T_EOF) break; dot = t.type == LYN_T_DOT; q = t.end; }
+        for (;;) {
+            LynTok t = lyn_next_token(&m->src, q, e, false);
+            if (t.type == LYN_T_EOF) break;
+            dot = t.type == LYN_T_DOT;
+            q = after(views, t);
+        }
         lynbuf_clear(&b);
         lynbuf_appendf(&b, "%s\nLYN-NOTHING-DRAWN.%s\nGOBACK.\n", dot ? "" : ".", code);
         edit(m, e, e, b.data);
@@ -2311,7 +2334,7 @@ static void edit_program(LynModule *m, LynVal *p) {
     size_t at = first_need(p, lyn_obj_get(p, "flow"));
     if (at) {
         lynbuf_init(&b);
-        for (size_t i = 0; i < fields->u.o.len; i++) if (BOOL(fields->u.o.entries[i].val, "derived")) bind_code(&b, fields->u.o.entries[i].val, "@");
+        for (size_t i = 0; i < fields->u.o.len; i++) if (BOOL(fields->u.o.entries[i].val, "derived") && !BOOL(fields->u.o.entries[i].val, "occurs")) bind_code(&b, fields->u.o.entries[i].val, "@");
         if (b.len) { lynbuf_putc(&b, '\n'); edit(m, at, at, b.data + 1); }
         lynbuf_free(&b);
     }
@@ -2423,7 +2446,7 @@ static void describe(LynCompileResult *res) {
             lyn_obj_set(o, "calls", lyn_clone(lyn_obj_get(p, "rpc")));
             lyn_obj_set_bool(o, "is_reactive", BOOL(p, "reactive"));
             LynVal *send = lyn_arr(), *st = lyn_arr();
-            if (BOOL(p, "reactive")) {
+            if (BOOL(p, "reactive") && !LEN(res->errors)) { /* (what was refused can't be written as browser code) */
                 LynVal *code = lyn_emit_component(m, p, NULL, -1, STR(p, "qname"));
                 static const char *const N[] = {"needs_blocks", "needs_context", "needs_server", "needs_live", NULL};
                 copy_keys(o, code, N);
@@ -2546,9 +2569,10 @@ static LynCompileResult **compile_all(const char *const *paths, const char *cons
     for (size_t i = 0; i < n; i++) {
         out[i] = calloc(1, sizeof(LynCompileResult));
         out[i]->errors = lyn_arr();
+        out[i]->warnings = lyn_arr();
         char *file = sources && sources[i] ? NULL : lyn_read_file_alloc(paths[i], NULL);
         const char *text = sources && sources[i] ? sources[i] : file;
-        out[i]->mod = L.mods[i] = module_new(text ? text : "", paths[i], out[i]->errors);
+        out[i]->mod = L.mods[i] = module_new(text ? text : "", paths[i], out[i]->errors, out[i]->warnings);
         if (!text) ERR(L.mods[i], 0, "FILE", "This file can't be read");
         out[i]->parse_errors = LEN(out[i]->errors);
         free(file);
@@ -2580,6 +2604,7 @@ static LynCompileResult **compile_all(const char *const *paths, const char *cons
         if (!LEN(out[i]->errors)) for (size_t j = 0; j < LEN(m->progs); j++) edit_program(m, AT(m->progs, j));
         out[i]->line_map = lyn_arr();
         out[i]->cobol_src = write_cobol(m, out[i]->line_map);
+        out[i]->source = m->src.text;
         describe(out[i]);
         out[i]->ok = LEN(out[i]->errors) == 0;
     }
@@ -2612,6 +2637,7 @@ void lyn_compile_free(LynCompileResult *res) {
     free(res->js_src);
     module_free(res->mod);
     lyn_free(res->errors);
+    lyn_free(res->warnings);
     free(res);
 }
 
@@ -2854,6 +2880,9 @@ LynVal *lyn_component_outline(const LynCompileResult *res) {
 
 /* ================= cobc ================= */
 
+static const char *g_reads_only;
+void lyn_cobc_reads_only(const char *dir) { g_reads_only = dir; }
+
 /* Runs cobc without a shell in between; everything it says goes to out */
 bool lyn_run_cobc(char *const argv[], LynBuf *out) {
     int fd[2];
@@ -2866,6 +2895,11 @@ bool lyn_run_cobc(char *const argv[], LynBuf *out) {
         dup2(fd[1], 2);
         close(fd[0]);
         close(fd[1]);
+        char why[300] = "";
+        if (g_reads_only && !lyn_sandbox_compiler(g_reads_only, argv[0], why, sizeof(why))) {
+            fprintf(stderr, "%s isn't started, because nothing confines it: %s\n", argv[0], why);
+            _exit(127);
+        }
         execvp(argv[0], argv);
         fprintf(stderr, "%s can't be started. Install GnuCOBOL 3.1.2 or later\n", argv[0]);
         _exit(127);

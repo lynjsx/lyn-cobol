@@ -759,7 +759,7 @@ static Drawn draw(Ev *e, Local *l, const LynVal *n, LynBuf *b) {
         else {
             lynbuf_putc(b, '>');
             if (inner && html) lynbuf_puts(b, inner);
-            else if (inner) { if (*inner == '\n') lynbuf_putc(b, '\n'); put_text(inner, b); }
+            else if (inner) { if (*inner == '\n' || *inner == '\r') lynbuf_putc(b, '\n'); put_text(inner, b); } /* browsers leave out the first line break */
             else if (in.data) lynbuf_append(b, in.data, in.len);
             lynbuf_appendf(b, "</%s>", tag);
         }
@@ -890,7 +890,7 @@ static void state_script(LynReqCtx *rc, const LynVal *comp, const LynVal *code, 
         if (strcmp(STR(f, "kind"), "live") != 0) continue;
         LynVal *m = lyn_obj();
         lyn_obj_set_str(m, "channel", STR(f, "key"));
-        lyn_obj_set_int(m, "cursor", rc->app->live.cursor);
+        lyn_obj_set_int(m, "cursor", rc->live_from); /* what is sent while the page reads its values comes after it */
         lyn_obj_set(live, STR(f, "js"), m);
     }
     for (size_t i = 0; use && i < use->u.o.len; i++) {

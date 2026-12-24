@@ -5,7 +5,7 @@ lyncb ui:list
 lyncb ui:add DataTable
 ```
 
-`ui:add` copies the component to `src/components`. From then on it is your file: change what you like.
+`ui:add` copies the component to `ui/components` (lyn.json's `components`). From then on it is your file: change what you like.
 
 | | |
 |---|---|

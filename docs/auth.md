@@ -5,11 +5,11 @@
 Name it in `lyn.json`, so that every request looks the account up again:
 
 ```json
-{ "name": "Club", "database": "data/club.sqlite", "auth": { "table": "users" } }
+{ "name": "Club", "database": "database/app.sqlite", "auth": { "table": "users" } }
 ```
 
 ```cobol
-*> src/Users.lyncb
+*> ui/Users.lyncb
 *> @Init
        IDENTIFICATION DIVISION.
        PROGRAM-ID. CLUB-USERS.
@@ -38,7 +38,7 @@ Name it in `lyn.json`, so that every request looks the account up again:
 ## The sign-in page
 
 ```cobol
-*> src/pages/Login.lyncb
+*> ui/pages/Login.lyncb
        IDENTIFICATION DIVISION.
        PROGRAM-ID. Login.
 
@@ -107,7 +107,7 @@ Name it in `lyn.json`, so that every request looks the account up again:
 ## Who is it?
 
 ```cobol
-*> src/pages/Me.lyncb
+*> ui/pages/Me.lyncb
 *> @Auth
        IDENTIFICATION DIVISION.
        PROGRAM-ID. Me.
@@ -187,6 +187,7 @@ second field first: 0 is a guest.
 
 - `members.*` is every permission that starts with `members.`, and `*` is all of them.
 - The first value of `LYN-PERM-ASSIGN` is the account's `id`, as text.
+- While the tables with the permissions can't be read nobody has any: the server's log says why.
 - `permission="..."` on a tag leaves it out of the page. The function still needs its own guard.
 
 ## A new password

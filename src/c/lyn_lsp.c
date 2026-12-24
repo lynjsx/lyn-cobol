@@ -26,7 +26,8 @@ static char *path_of_uri(const char *uri) {
     return out;
 }
 
-/* The src folder of the app that the file is in: the nearest folder above it with a lyn.json */
+/* The source folder of the app that the file is in (ui/, or lyn.json's "sources"): the nearest folder above it
+ * with a lyn.json */
 static char *src_of_app(const char *file) {
     char *dir = lyn_strdup(file), *cut;
     while ((cut = strrchr(dir, '/')) != NULL && cut != dir) {
@@ -35,10 +36,18 @@ static char *src_of_app(const char *file) {
         char *p = malloc(n);
         snprintf(p, n, "%s/lyn.json", dir);
         bool here = access(p, F_OK) == 0;
-        snprintf(p, n, "%s/src", dir);
-        bool in = here && strncmp(file, p, strlen(p)) == 0 && file[strlen(p)] == '/';
-        if (here) { free(dir); if (in) return p; free(p); return NULL; }
         free(p);
+        if (!here) continue;
+        LynPaths *pp = malloc(sizeof(LynPaths));
+        lyn_paths_resolve(dir, NULL, pp, false);
+        char *found = NULL;
+        for (size_t i = 0; i < pp->nsources && !found; i++) {
+            size_t l = strlen(pp->sources[i]);
+            if (strncmp(file, pp->sources[i], l) == 0 && file[l] == '/') found = lyn_strdup(pp->sources[i]);
+        }
+        free(pp);
+        free(dir);
+        return found;
     }
     free(dir);
     return NULL;
@@ -70,6 +79,17 @@ static int64_t word_end(const char *text, int64_t line, int64_t col) {
     return e > i ? e : i + 1;
 }
 
+/* The errors, then the warnings, which say of themselves that they are */
+static LynVal *said_of(const LynCompileResult *r) {
+    LynVal *out = lyn_clone(r->errors);
+    for (size_t i = 0; i < lyn_arr_len(r->warnings); i++) {
+        LynVal *w = lyn_clone(lyn_arr_get(r->warnings, i));
+        lyn_obj_set_int(w, "severity", 2);
+        lyn_arr_push(out, w);
+    }
+    return out;
+}
+
 static LynVal *mk_diagnostics_notification(const char *uri, const char *text) {
     char *file = path_of_uri(uri), *src = file ? src_of_app(file) : NULL;
     LynVal *paths = lyn_arr(), *errors = NULL;
@@ -82,12 +102,12 @@ static LynVal *mk_diagnostics_notification(const char *uri, const char *text) {
         for (size_t i = 0; i < n; i++) names[i] = lyn_as_str(lyn_arr_get(paths, i), "");
         texts[mine] = text;
         LynCompileResult **all = lyn_compile_files(names, texts, n);
-        errors = lyn_clone(all[mine]->errors);
+        errors = said_of(all[mine]);
         for (size_t i = 0; i < n; i++) lyn_compile_free(all[i]);
         free(all); free(names); free(texts);
     } else {
         LynCompileResult *cr = lyn_compile_source(text, file ? file : uri);
-        errors = lyn_clone(cr->errors);
+        errors = said_of(cr);
         lyn_compile_free(cr);
     }
     LynVal *diags = lyn_arr();
@@ -100,7 +120,7 @@ static LynVal *mk_diagnostics_notification(const char *uri, const char *text) {
         lyn_obj_set(rng, "start", position(text, ln, col));
         lyn_obj_set(rng, "end", position(text, ln, word_end(text, ln, col)));
         lyn_obj_set(d, "range", rng);
-        lyn_obj_set_int(d, "severity", 1); /* Error */
+        lyn_obj_set_int(d, "severity", lyn_obj_get_int(e, "severity", 1));
         lyn_obj_set_str(d, "source", "lyn-cobol");
         lyn_obj_set_str(d, "code", lyn_obj_get_str(e, "code", "LYNCB"));
         lyn_obj_set_str(d, "message", lyn_obj_get_str(e, "message", "Syntax error"));
@@ -225,7 +245,7 @@ LynVal *lyn_lsp_handle_message(const LynVal *msg, LynVal **notification_out) {
         LynVal *res = lyn_obj();
         LynVal *cnt = lyn_obj();
         lyn_obj_set_str(cnt, "kind", "markdown");
-        lyn_obj_set_str(cnt, "value", "**Lyn COBOL (`.lyncb`)** — Real GnuCOBOL 3.2 + Fine-Grained Reactive Full-Stack Framework");
+        lyn_obj_set_str(cnt, "value", "**Lyn COBOL (`.lyncb`, `.lcob`)** — Real GnuCOBOL 3.2 + Fine-Grained Reactive Full-Stack Framework");
         lyn_obj_set(res, "contents", cnt);
         lyn_obj_set(resp, "result", res);
         return resp;
@@ -238,7 +258,14 @@ LynVal *lyn_lsp_handle_message(const LynVal *msg, LynVal **notification_out) {
         lyn_obj_set(resp, "result", lyn_null());
         return resp;
     }
-    return NULL;
+    if (!id || !*method) return NULL; /* a notification, or an answer of the editor's */
+    LynVal *resp = lyn_obj(), *error = lyn_obj(); /* every question gets an answer: the editor waits for one */
+    lyn_obj_set_str(resp, "jsonrpc", "2.0");
+    lyn_obj_set(resp, "id", lyn_clone(id));
+    lyn_obj_set_int(error, "code", -32601);
+    lyn_obj_set_str(error, "message", "lyncb lsp doesn't do this");
+    lyn_obj_set(resp, "error", error);
+    return resp;
 }
 
 static void lsp_send(const LynVal *obj) {

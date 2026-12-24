@@ -50,7 +50,7 @@ In a job a mail that fails is tried again, and no visitor waits for the mail ser
 
 | `MAIL_DRIVER` | |
 |---|---|
-| `log` | the file `data/mail.log`; the default in development |
+| `log` | the file `.lyn-cache/mail.log`; the default in development |
 | `smtp` | a relay |
 | `none` | nowhere, and `WS-SENT` is 0; the default in production |
 
@@ -64,4 +64,8 @@ SMTP_PORT=25
 There is no TLS and no sign-in to the mail server. Use a relay on this computer or network, such as Postfix, that sends
 it on.
 
-Mails are plain text. An address or subject with a line break in it is refused.
+Mails are plain text. An address is `ann@example.com` or `Ann <ann@example.com>`, with the name in quotes when it has a
+comma or a `<` in it. An address or subject with a line break in it is refused. The spaces at the end of a field aren't
+part of the mail.
+
+While you develop, [Studio](studio.md#activity) shows the last mails under **Activity**, also those that failed.

@@ -105,7 +105,7 @@ Dates are text, `2026-12-30`, in the time zone of the server. So `<`, `>` and `O
 Count in cents, or let `COMP-3` keep the decimals. Both are exact:
 
 ```cobol
-*> src/pages/Invoice.lyncb
+*> ui/pages/Invoice.lyncb
        IDENTIFICATION DIVISION.
        PROGRAM-ID. Invoice.
 

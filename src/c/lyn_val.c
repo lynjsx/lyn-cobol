@@ -49,6 +49,12 @@ void lyn_cobol_lock(void) {
 
 void lyn_cobol_unlock(void) { pthread_mutex_unlock(&g_cobol_mu); }
 
+/* A recursive lock refuses (EPERM) to be let go by a thread that doesn't hold it */
+bool lyn_cobol_let_go(void) {
+    pthread_once(&g_cobol_once, cobol_mu_init);
+    return pthread_mutex_unlock(&g_cobol_mu) == 0;
+}
+
 static int cobol_enter(int nparams) {
     lyn_cobol_lock();
     cob_global *g = cob_get_global_ptr();
@@ -277,8 +283,8 @@ void lynbuf_putc(LynBuf *b, char c) {
 }
 
 void lynbuf_append(LynBuf *b, const char *s, size_t len) {
-    if (!s || len == 0) return;
-    lynbuf_reserve(b, len);
+    if (!s || (len == 0 && b->data)) return;
+    lynbuf_reserve(b, len); /* also for "": then there is text, an empty one */
     memcpy(b->data + b->len, s, len);
     b->len += len;
     b->data[b->len] = '\0';
@@ -493,7 +499,9 @@ int64_t lyn_to_int(const LynVal *v) {
     if (!v) return 0;
     switch (v->type) {
         case LYN_INT:    return v->u.i;
-        case LYN_DOUBLE: return (int64_t)v->u.d;
+        case LYN_DOUBLE: /* what no int64_t holds would be undefined */
+            if (isnan(v->u.d)) return 0;
+            return v->u.d >= 9223372036854775807.0 ? INT64_MAX : v->u.d <= -9223372036854775808.0 ? INT64_MIN : (int64_t)v->u.d;
         case LYN_BOOL:   return v->u.b ? 1 : 0;
         case LYN_STR:    return strtoll(v->u.s.ptr, NULL, 10);
         default:         return 0;
@@ -811,6 +819,7 @@ static char *jparse_string_raw(JsonParser *p, size_t *out_len) {
                             cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
                         }
                     }
+                    if (cp >= 0xD800 && cp <= 0xDFFF) { lynbuf_free(&b); jerr(p, "half a surrogate pair"); return NULL; } /* no character, so no UTF-8 */
                     append_utf8(&b, cp);
                     break;
                 }
@@ -983,6 +992,24 @@ LynVal *lyn_json_parse(const char *json, char *err_buf, size_t err_cap) {
     return lyn_json_parse_ex(json, json ? strlen(json) : 0, LYN_JSON_MAX_SIZE, LYN_JSON_MAX_DEPTH, err_buf, err_cap);
 }
 
+/* The length of the UTF-8 sequence at s (1..4), or 0 when the bytes there aren't one */
+static size_t utf8_len(const unsigned char *s, size_t n) {
+    unsigned char c = s[0];
+    size_t k = c >= 0xC2 && c <= 0xDF ? 2 : c >= 0xE0 && c <= 0xEF ? 3 : c >= 0xF0 && c <= 0xF4 ? 4 : 0;
+    if (!k || k > n) return 0;
+    unsigned char lo = 0x80, hi = 0xBF; /* no overlong forms, no surrogates, nothing above U+10FFFF */
+    if (c == 0xE0) lo = 0xA0;
+    else if (c == 0xED) hi = 0x9F;
+    else if (c == 0xF0) lo = 0x90;
+    else if (c == 0xF4) hi = 0x8F;
+    if (s[1] < lo || s[1] > hi) return 0;
+    for (size_t i = 2; i < k; i++)
+        if (s[i] < 0x80 || s[i] > 0xBF) return 0;
+    return k;
+}
+
+/* Bytes that aren't UTF-8 (a field cut in the middle of a character, Latin-1 text in the database)
+ * become U+FFFD, so that the answer is always valid JSON */
 static void json_write_str(const char *s, size_t len, LynBuf *out, bool html_safe) {
     lynbuf_putc(out, '"');
     for (size_t i = 0; i < len; i++) {
@@ -1001,8 +1028,12 @@ static void json_write_str(const char *s, size_t len, LynBuf *out, bool html_saf
             default:
                 if (c < 0x20) {
                     lynbuf_appendf(out, "\\u%04x", (unsigned)c);
-                } else {
+                } else if (c < 0x80) {
                     lynbuf_putc(out, (char)c);
+                } else {
+                    size_t k = utf8_len((const unsigned char *)s + i, len - i);
+                    if (k) { lynbuf_append(out, s + i, k); i += k - 1; }
+                    else lynbuf_puts(out, "\\ufffd");
                 }
         }
     }
@@ -1173,7 +1204,9 @@ char *lyn_read_file_alloc(const char *path, size_t *out_len) {
     if (!buf) { fclose(f); return NULL; }
     size_t n = fread(buf, 1, (size_t)sz, f);
     buf[n] = '\0';
+    bool failed = ferror(f) != 0; /* a folder (macOS opens it), a disk that fails: not an empty file, nor half of one */
     fclose(f);
+    if (failed) { free(buf); return NULL; }
     if (out_len) *out_len = n;
     return buf;
 }

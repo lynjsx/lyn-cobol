@@ -17,12 +17,15 @@
 #include "lyn_worker.h"
 
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <libcob.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 /* The demos run in a copy, so a server that uses examples/ meanwhile keeps its database */
@@ -254,6 +257,25 @@ static void test_db_auth_rbac(void) {
     };
     CHECK(lyn_migrator_run(db, migs, 1) == 1, "Migrator applies 001_items");
     CHECK(lyn_migrator_run(db, migs, 1) == 0, "Migrator idempotent on second run");
+    /* back: the last batch only, the newest first; one that can't go back stays applied */
+    LynMigration three[] = {migs[0], {"002_tags", "CREATE TABLE tags (item INTEGER);", "DROP TABLE tags;"}, {"003_tag_of", "CREATE VIEW tag_of AS SELECT item FROM tags; CREATE TABLE marks (tag INTEGER);", "SELECT item FROM tag_of; DROP VIEW tag_of; DROP TABLE marks;"}};
+    CHECK(lyn_migrator_run(db, three, 3) == 2 && lyn_migrator_rollback(db, three, 3), "Two more, and back again");
+    LynVal *st = lyn_migrator_status(db, three, 3), *left = lyn_db_query(db, "SELECT name FROM sqlite_master WHERE name IN ('items', 'tags', 'tag_of', 'marks')", NULL);
+    CHECK(lyn_obj_get_bool(lyn_arr_get(st, 0), "applied", false) && !lyn_obj_get_bool(lyn_arr_get(st, 1), "applied", true) && !lyn_obj_get_bool(lyn_arr_get(st, 2), "applied", true), "The batch before stays");
+    CHECK(lyn_arr_len(left) == 1 && strcmp(lyn_obj_get_str(lyn_arr_get(left, 0), "name", ""), "items") == 0, "And nothing of the last one is left");
+    lyn_free(st); lyn_free(left);
+    three[2].down_sql = "DROP TABLE not_there;";
+    db->quiet = true;
+    CHECK(lyn_migrator_run(db, three, 3) == 2 && !lyn_migrator_rollback(db, three, 3) && strstr(db->last_err, "not_there"), "A part that fails: it says so");
+    db->quiet = false;
+    st = lyn_migrator_status(db, three, 3);
+    CHECK(lyn_obj_get_bool(lyn_arr_get(st, 2), "applied", false) && lyn_obj_get_bool(lyn_arr_get(st, 1), "applied", false), "And it still counts as applied");
+    lyn_free(st);
+    three[2].down_sql = NULL; /* nothing to undo */
+    CHECK(lyn_migrator_rollback(db, three, 3) && lyn_migrator_run(db, three, 1) == 0, "One without a way back is only forgotten");
+    LynDb *empty = lyn_db_open(":memory:");
+    CHECK(lyn_migrator_rollback(empty, three, 3), "Nothing to go back to");
+    lyn_db_close(empty);
 
     LynModelSchema closed_schema = { "items", "id", NULL, NULL };
     LynVal *a1 = lyn_obj(); lyn_obj_set_str(a1, "name", "x"); lyn_obj_set_int(a1, "is_admin", 1);
@@ -288,7 +310,51 @@ static void test_db_auth_rbac(void) {
     unlink(rev_file);
     lyn_token_revoke(rev_file, lyn_obj_get_str(okc, "jti", ""), 0);
     CHECK(lyn_token_verify("secret-key-at-least-32-bytes-long!!", tok, "access", "api.lyn", rev_file, terr, sizeof(terr)) == NULL, "H-17 rejects revoked token");
+    /* A list that is damaged, or that this user may not read, doesn't make it good again; nor is it replaced */
+    static const char *const DAMAGE[] = {"", "{\"", "[]"};
+    for (int i = 0; i < 4; i++) {
+        if (i < 3) lyn_write_file_atomic(rev_file, DAMAGE[i], strlen(DAMAGE[i]), 0600);
+        else if (geteuid() == 0 || chmod(rev_file, 0) != 0) break;
+        CHECK(lyn_token_verify("secret-key-at-least-32-bytes-long!!", tok, "access", "api.lyn", rev_file, terr, sizeof(terr)) == NULL && strcmp(terr, "token revoked") == 0, "a list of revoked tokens that can't be read");
+        CHECK(!lyn_token_revoke(rev_file, "another", 0), "it says that nothing was written");
+    }
     unlink(rev_file);
+    LynVal *good = lyn_token_verify("secret-key-at-least-32-bytes-long!!", tok, "access", "api.lyn", rev_file, terr, sizeof(terr));
+    CHECK(good != NULL, "without a list nothing is revoked");
+    lyn_free(good);
+    /* Processes that revoke at the same time: every token is in the list */
+    pid_t revokers[4];
+    for (int p = 0; p < 4; p++) {
+        if ((revokers[p] = fork()) == 0) {
+            bool all = true;
+            for (int i = 0; i < 50; i++) { char jti[32]; snprintf(jti, sizeof(jti), "p%d-%d", p, i); all = lyn_token_revoke(rev_file, jti, 0) && all; }
+            _exit(all ? 0 : 1);
+        }
+    }
+    int told = 0, listed = 0;
+    for (int p = 0; p < 4; p++) { int st = 1; waitpid(revokers[p], &st, 0); if (st == 0) told++; }
+    for (int p = 0; p < 4; p++) for (int i = 0; i < 50; i++) { char jti[32]; snprintf(jti, sizeof(jti), "p%d-%d", p, i); if (lyn_token_is_revoked(rev_file, jti)) listed++; }
+    CHECK(told == 4, "four processes that revoke at once say that it was written");
+    CHECK(listed == 200, "all 200 tokens that four processes revoked at once are in the list");
+    CHECK(!lyn_token_is_revoked(rev_file, "p4-0"), "and no other");
+    /* One that waits for the lock goes on when it is free; one that ended has given it back */
+    char lock_file[64]; snprintf(lock_file, sizeof(lock_file), "%s.lock", rev_file);
+    int ready[2]; char c = 0;
+    if (pipe(ready) == 0 && (revokers[0] = fork()) == 0) {
+        int fd = open(lock_file, O_RDWR);
+        if (fd < 0 || flock(fd, LOCK_EX) != 0 || write(ready[1], "1", 1) != 1) _exit(1);
+        usleep(200000);
+        _exit(0); /* (without giving it back itself) */
+    }
+    close(ready[1]);
+    CHECK(read(ready[0], &c, 1) == 1 && lyn_token_revoke(rev_file, "waited", 0) && lyn_token_is_revoked(rev_file, "waited") && lyn_token_is_revoked(rev_file, "p3-49"), "a list that another process has locked is waited for");
+    waitpid(revokers[0], NULL, 0); close(ready[0]);
+    unlink(rev_file); unlink(lock_file);
+    /* Where no lock can be made, nothing is said to be written */
+    if (mkdir(lock_file, 0700) == 0) {
+        CHECK(!lyn_token_revoke(rev_file, "x", 0) && access(rev_file, F_OK) != 0, "no lock, no change");
+        rmdir(lock_file);
+    }
     lyn_free(okc); lyn_free(cl); free(tok);
 
     /* H-18 OAuth 2.0 PKCE S256 */
@@ -413,6 +479,109 @@ static void test_batteries(void) {
 /* =========================================================================
  * 5. .lyncb Compiler (H-03, H-14 sendOnly, 0-byte static JS, GnuCOBOL syntax) & LSP
  * ========================================================================= */
+/* What the compiler says first about a program with this code and this markup (on line 12 when there is no code), as "line: text"; "" when nothing is wrong */
+static const char *first_error(const char *code, const char *markup) {
+    static char out[600];
+    LynBuf b;
+    lynbuf_init(&b);
+    lynbuf_appendf(&b, "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. X.\n       DATA DIVISION.\n       WORKING-STORAGE SECTION.\n       01 WS-T.\n          05 WS-E            PIC X(9)    OCCURS 5 TIMES.\n"
+        "       01 WS-S               PIC X(30)   VALUE \"abc\" IS STATE.\n       01 WS-J               PIC X(200)  VALUE \"[]\" IS STATE IS JSON.\n       01 WS-N               PIC 9(4)    VALUE 1 IS STATE.\n"
+        "       PROCEDURE DIVISION.\n%s           RETURN (\n               <p>%s</p>\n           ).\n", code, markup);
+    LynCompileResult *r = lyn_compile_source(b.data, "ui/X.lyncb");
+    const LynVal *e = lyn_arr_get(r->errors, 0);
+    out[0] = '\0';
+    if (e) snprintf(out, sizeof(out), "%lld: %s", (long long)lyn_obj_get_int(e, "line", 0), lyn_obj_get_str(e, "message", ""));
+    if (r->ok == (e != NULL)) snprintf(out, sizeof(out), "refused without a reason, or accepted with one");
+    lyn_compile_free(r);
+    lynbuf_free(&b);
+    return out;
+}
+
+/* What isn't allowed is told with its line, and nothing makes the compiler go round in circles or use up its stack: each of these did, or read what was freed */
+static void test_compiler_mistakes(void) {
+    static const char TABLES[] = "tables don't work in markup. Put the value in a field of its own, or use JSON in a PIC X field with IS JSON";
+    static const struct { const char *code, *before, *again; int times; const char *after, *want; } M[] = {
+        {"", "{ws-e}", "", 0, "", "12: WS-E is in a table (OCCURS): put what you want to show in a field of its own, or as JSON in a PIC X field with IS JSON"},
+        {"", "{Ws-T}", "", 0, "", "12: WS-T is a group: put what you want to show in a field of its own, or as JSON in a PIC X field with IS JSON"},
+        {"", "{WS-E(1)}", "", 0, "", "12: WS-E(...): "}, {"", "{WS-S(1:3)}", "", 0, "", "12: Expected ) after the values"},
+        /* a value isn't a function */
+        {"", "{WS-J[0](1)}", "", 0, "", "12: This can't be called"}, {"", "{WS-J.a(1)(2)}", "", 0, "", "12: This can't be called"}, {"", "{(WS-N + 1)(2)}", "", 0, "", "12: This can't be called"},
+        {"", "{FUNCTION TRIM(WS-S)(1)}", "", 0, "", "12: This can't be called"}, {"", "{FUNCTION UPPER-CASE(WS-S)(1:2)}", "", 0, "", "12: Expected ) after the values"}, {"", "{(WS-N = 1 ? WS-J : WS-S)(1)}", "", 0, "", "12: This can't be called"},
+        {"", "{WS-J.map((x) => <b>{x[0](1)}</b>)}", "", 0, "", "12: This can't be called"}, {"", "{Object.keys(WS-J)(1)}", "", 0, "", "12: This can't be called"}, {"", "{\"a\"(1)}", "", 0, "", "12: This can't be called"},
+        /* more values than the program takes, and one of them follows the state */
+        {"           CALL \"LYN-DB-ONE\" USING \"SELECT 1\" \"[]\" WS-S WS-S WS-S WS-S WS-S WS-S\n", "{WS-S}", "", 0, "", "11: LYN-DB-ONE takes 3 values, and here are 8"},
+        {"           CALL \"LYN-RPC-ARG-STR\" USING 4294967297 WS-S\n", "{WS-S}", "", 0, "", "11: X has no value 4294967297: name its values above it, for example *> @Params(id: int, name: string)"},
+        /* long and deep: so far, and no further */
+        {"", "{", "WS-N + ", 400, "1}", ""}, {"", "{", "WS-N + ", 600, "1}", "12: This is too long: put a part of it in a field of its own"},
+        {"", "{WS-J", ".a", 400, "}", ""}, {"", "{WS-J", "[0]", 60000, "}", "12: This is too long: put a part of it in a field of its own"},
+        {"", "{", "WS-N = 1 ? ", 60000, "1}", "12: This is nested too deep"}, {"", "{", "(", 60000, "1}", "12: This is nested too deep"},
+    };
+    for (size_t i = 0; i < sizeof(M) / sizeof(*M); i++) {
+        LynBuf b;
+        lynbuf_init(&b);
+        lynbuf_puts(&b, M[i].before);
+        for (int k = 0; k < M[i].times; k++) lynbuf_puts(&b, M[i].again);
+        lynbuf_puts(&b, M[i].after);
+        const char *got = first_error(M[i].code, b.data);
+        bool same = strcmp(M[i].want, "12: WS-E(...): ") == 0 ? strncmp(got, M[i].want, 15) == 0 && strcmp(got + 15, TABLES) == 0 : strcmp(got, M[i].want) == 0;
+        if (!same) fprintf(stderr, "  %.60s... %d times: \"%s\"\n", b.data, M[i].times, got);
+        CHECK(same, M[i].times ? M[i].again : M[i].before);
+        lynbuf_free(&b);
+    }
+    static const struct { const char *first, *last; } NEST[] = {{"           IF WS-N = 1\n", "           END-IF\n"}, {"           PERFORM UNTIL WS-N = 1\n", "           END-PERFORM\n"}, {"           EVALUATE WS-N WHEN 1\n", "           END-EVALUATE\n"}};
+    for (size_t i = 0; i < sizeof(NEST) / sizeof(*NEST); i++) for (int deep = 200; deep <= 60000; deep = deep == 200 ? 201 : deep == 201 ? 60000 : 60001) {
+        LynBuf b;
+        lynbuf_init(&b);
+        for (int k = 0; k < deep; k++) lynbuf_puts(&b, NEST[i].first);
+        lynbuf_puts(&b, "           CONTINUE\n");
+        for (int k = 0; k < deep; k++) lynbuf_puts(&b, NEST[i].last);
+        const char *got = first_error(b.data, "{WS-N}");
+        bool same = strcmp(got, deep == 200 ? "" : "211: These statements are nested more than 200 deep: put the inner ones in a paragraph of their own") == 0;
+        if (!same) fprintf(stderr, "  %d times: \"%s\"\n", deep, got);
+        CHECK(same, NEST[i].first);
+        lynbuf_free(&b);
+    }
+}
+
+/* Every statement that the compiler takes over as it is keeps its line in the map, over all the example apps: a wrong line
+ * in the map is a wrong line in each error of cobc and of a running program */
+static void test_line_maps(void) {
+    static const char *const VERBS[] = {"MOVE ", "ADD ", "SUBTRACT ", "COMPUTE ", "IF ", "EVALUATE ", "PERFORM ", "CALL ", "DISPLAY ", "STRING ", "UNSTRING ", "SET ", "INITIALIZE ", "GOBACK", NULL};
+    LynVal *list = lyn_arr();
+    size_t seen = 0, wrong = 0, short_maps = 0;
+    lyn_source_files("examples", list);
+    size_t n = lyn_arr_len(list);
+    for (size_t f = 0; f < n; f++) {
+        const char *path = lyn_as_str(lyn_arr_get(list, f), "");
+        LynCompileResult *r = lyn_compile_file(path);
+        char *text = lyn_read_file_alloc(path, NULL);
+        const char **at = calloc(strlen(text) + 2, sizeof(char *));
+        size_t lines = 0, g = 0;
+        at[lines++] = text;
+        for (char *p = text; *p; p++) if (*p == '\n') at[lines++] = p + 1;
+        for (const char *l = r->cobol_src; *l; g++) {
+            const char *e = strchr(l, '\n');
+            size_t len = e ? (size_t)(e - l) : strlen(l), i = 0;
+            while (i < len && l[i] == ' ') i++;
+            bool verb = false, there = false;
+            for (int v = 0; VERBS[v]; v++) verb = verb || (len - i >= strlen(VERBS[v]) && !strncmp(l + i, VERBS[v], strlen(VERBS[v])));
+            for (size_t s = 0; verb && !there && s < lines; s++) there = !strncmp(at[s], l, len) && (at[s][len] == '\n' || !at[s][len]);
+            if (there && i > 6) { /* (what the compiler adds begins at the margin) */
+                int64_t line = lyn_obj_get_int(lyn_arr_get(r->line_map, g), "line", 0);
+                bool ok = line > 0 && (size_t)line <= lines && !strncmp(at[line - 1], l, len); /* (what follows may stand on a line of its own now) */
+                if (!ok && wrong++ < 5) fprintf(stderr, "  %s: line %zu of the COBOL is said to be %lld: %.*s\n", path, g + 1, (long long)line, (int)len, l);
+                seen++;
+            }
+            l += len + (e ? 1 : 0);
+        }
+        if (lyn_arr_len(r->line_map) < g) short_maps++;
+        free(at); free(text); lyn_compile_free(r);
+    }
+    lyn_free(list);
+    CHECK(seen > 400 && wrong == 0 && short_maps == 0, "each statement keeps its line");
+    if (seen <= 400 || wrong || short_maps) fprintf(stderr, "  %zu statements, %zu wrong, %zu maps too short\n", seen, wrong, short_maps);
+}
+
 static void test_compiler_and_lsp(void) {
     printf("[5] .lyncb Compiler (Valid COBOL + JSX, H-03, H-14 sendOnly, 0-byte static JS, cobc) & LSP 3.17...\n");
     LynCompileResult *r1 = lyn_compile_source(
@@ -441,6 +610,7 @@ static void test_compiler_and_lsp(void) {
         "       END PROGRAM BAD3.\n", "bad3.lyncb");
     CHECK(!r3->ok && strcmp(lyn_obj_get_str(lyn_arr_get(r3->errors, 0), "code", ""), "H-03") == 0, "H-03 rejects html={} with children");
     lyn_compile_free(r3);
+    test_compiler_mistakes();
 
     /* User's exact approved COBOL + JSX TICKETS component */
     LynCompileResult *rt = lyn_compile_source(
@@ -470,6 +640,20 @@ static void test_compiler_and_lsp(void) {
           "TICKETS transpiled .cob passes real GnuCOBOL cobc -fsyntax-only -free");
     lyn_compile_free(rt);
 
+    /* what a CALL gives back is no input of it: the server's value stays the server's, though other code changes it in the browser */
+    LynCompileResult *rp = lyn_compile_source(
+        "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. PICKED.\n       DATA DIVISION.\n       WORKING-STORAGE SECTION.\n"
+        "       01 WS-ROW         PIC X(40) VALUE \"{\"\"n\"\":\"\"none\"\"}\" IS JSON.\n"
+        "       01 WS-PICK        PIC 9(4) VALUE 0 IS STATE.\n"
+        "       01 WS-OUT         PIC X(20) VALUE SPACES.\n"
+        "       PROCEDURE DIVISION.\n       RENDER-COMPONENT.\n"
+        "           CALL \"LYN-JSON-FIELD\" USING WS-ROW \"n\" WS-OUT\n"
+        "           IF WS-PICK > 0\n               MOVE WS-PICK TO WS-OUT\n           END-IF\n"
+        "           RETURN (<button onClick={ADD 1 TO WS-PICK}>{WS-OUT}</button>).\n"
+        "       END PROGRAM PICKED.\n", "Picked.lyncb");
+    CHECK(rp->ok && strstr(rp->js_src, "WS_OUT:$p[\"@WS_OUT\"]") && !strstr(rp->js_src, "WS_ROW"), "The browser starts from the value that the server read out of WS-ROW");
+    lyn_compile_free(rp);
+
     /* Static COBOL component = 0 bytes JS! */
     LynCompileResult *rs = lyn_compile_source(
         "       IDENTIFICATION DIVISION.\n"
@@ -483,7 +667,7 @@ static void test_compiler_and_lsp(void) {
     lyn_compile_free(rs);
 
     /* H-14 Minimal state projection (sendOnly) */
-    LynCompileResult *rp = lyn_compile_source(
+    LynCompileResult *rk = lyn_compile_source(
         "       IDENTIFICATION DIVISION.\n"
         "       PROGRAM-ID. PROJ.\n"
         "       DATA DIVISION.\n"
@@ -495,16 +679,25 @@ static void test_compiler_and_lsp(void) {
         "       PROCEDURE DIVISION.\n"
         "           RETURN (<button onClick={ADD 1 TO WS-COUNT}>{WS-COUNT} {WS-PUB-PROP}</button>).\n"
         "       END PROGRAM PROJ.\n", "Proj.lyncb");
-    CHECK(rp->ok, "Reactive COBOL component compiles");
-    LynVal *comp = lyn_arr_get(lyn_obj_get(rp->ast, "components"), 0);
+    CHECK(rk->ok, "Reactive COBOL component compiles");
+    LynVal *comp = lyn_arr_get(lyn_obj_get(rk->ast, "components"), 0);
     LynVal *ss = lyn_obj_get(comp, "send_state");
     LynVal *sp = lyn_obj_get(comp, "send_props");
     CHECK(lyn_arr_len(ss) == 1 && strcmp(lyn_as_str(lyn_arr_get(ss, 0), ""), "WS-COUNT") == 0, "H-14 projects ONLY used state WS-COUNT");
     CHECK(lyn_arr_len(sp) == 1 && strcmp(lyn_as_str(lyn_arr_get(sp, 0), ""), "WS-PUB-PROP") == 0, "H-14 projects ONLY used prop WS-PUB-PROP");
-    lyn_compile_free(rp);
+    lyn_compile_free(rk);
 
     /* LSP 3.17 */
     LynVal *init_req = lyn_json_parse("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}", NULL, 0);
+    /* A question it doesn't know gets an answer too, a notification and an answer none */
+    LynVal *outline = lyn_json_parse("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"textDocument/documentSymbol\",\"params\":{}}", NULL, 0), *refused = lyn_lsp_handle_message(outline, NULL);
+    CHECK(refused && lyn_obj_get_int(lyn_obj_get(refused, "error"), "code", 0) == -32601 && lyn_obj_get_int(refused, "id", 0) == 9, "a question the language server does not know gets an answer");
+    lyn_free(refused);
+    lyn_free(outline);
+    LynVal *note = lyn_json_parse("{\"jsonrpc\":\"2.0\",\"method\":\"$/setTrace\"}", NULL, 0), *answer = lyn_json_parse("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":null}", NULL, 0);
+    CHECK(!lyn_lsp_handle_message(note, NULL) && !lyn_lsp_handle_message(answer, NULL), "a notification and an answer get none");
+    lyn_free(note);
+    lyn_free(answer);
     LynVal *init_res = lyn_lsp_handle_message(init_req, NULL);
     CHECK(init_res != NULL && strcmp(lyn_obj_get_str(lyn_obj_get(lyn_obj_get(init_res, "result"), "serverInfo"), "name", ""), "lyn-cobol-lsp") == 0, "LSP 3.17 initialize");
     lyn_free(init_req); lyn_free(init_res);
@@ -738,7 +931,8 @@ static void test_demo_site(void) {
     q = mk_req("GET", "/_lyn/studio", NULL, NULL, NULL, NULL, "127.0.0.1");
     lyn_http_handle(app, q, &r);
     CHECK(r.status == 200 && strstr(r.body, "data-tab=\"graph\"") != NULL && strstr(r.body, "window.LynGraph = { mount, layout };") != NULL &&
-          strstr(r.body, "/_lyn/studio/api/graph") != NULL, "Studio has the Components tab and the graph view");
+          strstr(r.body, "const API = '/_lyn/studio/api/';") != NULL && strstr(r.body, "__STUDIO_GRAPH_JS__") == NULL,
+          "Studio has the Components tab and the graph view");
     lyn_http_resp_free(&r); lyn_free(q);
     q = mk_req("GET", "/_lyn/studio/api/graph", NULL, NULL, NULL, NULL, "127.0.0.1");
     lyn_http_handle(app, q, &r);
@@ -810,7 +1004,16 @@ static void test_local_visitor(void) {
         {"127.0.0.1", {"Forwarded", "for=\"127.0.0.1\"203.0.113.9"}, false}, {"127.0.0.1", {"Forwarded", "for=127.0.0.1 for=203.0.113.9"}, false}, {"127.0.0.1", {"Forwarded", "for=\",\""}, false},
         {"127.0.0.1", {"Forwarded", "by=\"x, for=203.0.113.9"}, false}, {"127.0.0.1", {"Forwarded", "proto=http;for=\"\" 203.0.113.9"}, false},
         {"127.0.0.1", {"Forwarded", "for=\"[::1]:4711\";proto=http"}, true}, {"127.0.0.1", {"Forwarded", "for = \"127.0.0.1\" ; proto=http , for=127.0.0.1 ;by=203.0.113.1"}, true},
-        {"127.0.0.1", {"Forwarded", "xfor=203.0.113.7;for=;by"}, true},
+        {"127.0.0.1", {"Forwarded", "xfor=203.0.113.7;by=\"203.0.113.1\";for=\"127.0.0.\\1\""}, true},
+        /* read from its first letter to its last: a visitor's part could hide what the proxy added behind it */
+        {"127.0.0.1", {"Forwarded", "for="}, false}, {"127.0.0.1", {"Forwarded", "for=127.0.0.1;by"}, false}, {"127.0.0.1", {"Forwarded", "for=127.0.0.1 x"}, false},
+        {"127.0.0.1", {"Forwarded", "proto=https for=203.0.113.7"}, false}, {"127.0.0.1", {"Forwarded", "for=\"127.0.0.1\\"}, false}, {"127.0.0.1", {"Forwarded", "=127.0.0.1"}, false},
+        {"127.0.0.1", {"Forwarded", "for=127.0.0.1;;, ,proto=http"}, true}, {"127.0.0.1", {"Forwarded", "for=127.0.0.1;host=abc.example-tunnel.dev"}, false},
+        {"127.0.0.1", {"Forwarded", "for=127.0.0.1;host=\"localhost:8080\""}, true}, {"127.0.0.1", {"Host", "dev.test", "Forwarded", "for=127.0.0.1;Host=DEV.test:443"}, true},
+        {"127.0.0.1", {"X-Forwarded-For", "127.0.0.010"}, false}, {"127.0.0.1", {"X-Forwarded-For", "::ffff:127.0.0.01"}, false},
+        {"127.0.0.1", {"X-Forwarded-For", "::ffff:192.0.2.7"}, false}, {"::ffff:192.0.2.7", {NULL}, false}, {"::ffff:126.0.0.1", {NULL}, false}, {"::ffff:128.0.0.1", {NULL}, false}, {"::ffff:127.0.0.1", {NULL}, true},
+        /* two lines that a server made one of */
+        {"127.0.0.1", {"note X-Note", "x"}, false}, {"127.0.0.1", {"note X-Forwarded-For", "127.0.0.1"}, false}, {"127.0.0.1", {"note X-Note", " "}, true},
         /* the name the visitor used */
         {"127.0.0.1", {"X-Forwarded-Host", "abc.example-tunnel.dev"}, false}, {"127.0.0.1", {"X-Forwarded-Host", "localhost, abc.example-tunnel.dev"}, false},
         {"127.0.0.1", {"X-Forwarded-Host", "\"abc.example-tunnel.dev\""}, false}, {"127.0.0.1", {"X-Forwarded-Host", " , app.localhost, [::1]:80"}, true},
@@ -826,10 +1029,20 @@ static void test_local_visitor(void) {
         CHECK(lyn_local_visitor(q) == V[i].local, what);
         lyn_free(q);
     }
-    static const char *const HERE[] = {"localhost", "LOCALHOST:8080", "app.localhost", "127.0.0.1", "127.8.9.10:80", "[::1]", "[::1]:80", "::1", NULL};
-    static const char *const NOT[] = {"", ":80", "[]", "[::1", "evil.example", "localhost.evil.example", "evillocalhost", ".localhost", "127.evil.example", "127.0.0.1.evil.example", "192.168.1.5", "0.0.0.0", "localhost:80x", NULL};
+    static const char *const HERE[] = {"localhost", "LOCALHOST:8080", "app.localhost", "127.0.0.1", "127.8.9.10:80", "[::1]", "[::1]:80", "localhost:65535", "::1", NULL};
+    static const char *const NOT[] = {"", ":80", "[]", "[::1", "evil.example", "localhost.evil.example", "evillocalhost", ".localhost", "127.evil.example", "127.0.0.1.evil.example", "192.168.1.5", "0.0.0.0", "localhost:80x", "localhost:123456", "localhost:", "localhost:80@evil.example", "[::1].evil.example", "[localhost]", "evil@x.localhost", "a b.localhost", "127.0.0.010", NULL};
     for (int i = 0; HERE[i]; i++) CHECK(lyn_is_local_host(HERE[i]), HERE[i]);
     for (int i = 0; NOT[i]; i++) CHECK(!lyn_is_local_host(NOT[i]), NOT[i]);
+    /* The name that LYN_STUDIO_HOSTS and LYN_ADMIN_HOSTS are compared with */
+    static const char *const NAMES[][2] = {{"Dev.TEST:80", "dev.test"}, {" dev.test. ", "dev.test"}, {"[::1]:80", "::1"}, {"::1", "::1"}, {"localhost:80@evil.example", "localhost:80@evil.example"},
+                                           {"[::1].evil.example", "[::1].evil.example"}, {"", ""}, {NULL, ""}};
+    for (size_t i = 0; i < sizeof(NAMES) / sizeof(NAMES[0]); i++) {
+        char name[64];
+        lyn_host_name(NAMES[i][0], name, sizeof(name));
+        CHECK(strcmp(name, NAMES[i][1]) == 0, name);
+        lyn_host_name(NAMES[i][0], name, 5);
+        CHECK(strcmp(name, strlen(NAMES[i][1]) < 5 ? NAMES[i][1] : "") == 0, "a name with no room for it is none");
+    }
     CHECK(!lyn_is_local_host(NULL) && !lyn_is_loopback(NULL) && lyn_is_loopback(" 127.0.0.1\t"), "no name, no address, and spaces around one");
 
     /* The refusal names the first header in a fixed order, 100 characters of it, printable ASCII */
@@ -879,12 +1092,20 @@ static const char *user_of(LynApp *app, const char *cookie, const char *peer, co
     return name;
 }
 
-/* A session as another version or the app itself would make it */
-static char *session_with(LynApp *app, const char *user_json, bool login) {
+/* A click on the account "admin" */
+static LynVal *dev_login(const char *const *h) {
+    LynVal *q = mk_req("POST", "/_lyn/admin/api/dev-login", NULL, "{\"id\":\"admin\"}", "application/json", NULL, "127.0.0.1");
+    for (; h && *h; h += 2) lyn_obj_set_str(lyn_obj_get(q, "headers"), h[0], h[1]);
+    return q;
+}
+
+/* A session as another version or the app itself would make it; quick: with the mark of 0.2.1 */
+static char *session_with(LynApp *app, const char *user_json, bool login, bool quick) {
     LynVal *q = visit("GET", "/", NULL, "127.0.0.1", NULL), *u = lyn_json_parse(user_json, NULL, 0);
     LynReqCtx rc;
     lyn_req_init(&rc, app, q);
     if (login) lyn_req_login(&rc, u); else lyn_session_set(&rc.session, "_user", lyn_clone(u));
+    if (quick) lyn_session_set(&rc.session, "_quick", lyn_bool(true));
     char *set = lyn_session_cookie_header(&rc.session), *semi = strchr(set, ';');
     if (semi) *semi = '\0';
     lyn_req_free(&rc);
@@ -894,67 +1115,68 @@ static char *session_with(LynApp *app, const char *user_json, bool login) {
 
 static void test_quick_sign_in(void) {
     printf("[6c] The console's quick sign-in, and its sessions...\n");
-    LynVal *errs = NULL;
-    LynApp *app = lyn_app_load(DEMOS "/site", &errs);
-    CHECK(app != NULL, "examples/site loads");
-    lyn_free(errs);
+    LynApp *app = lyn_app_load(DEMOS "/kanban", NULL);
+    CHECK(app != NULL, "examples/kanban loads");
     if (!app) return;
+    lyn_db_exec(app->db, "CREATE TABLE people (id TEXT PRIMARY KEY, name TEXT, role TEXT)", NULL);
+    lyn_db_exec(app->db, "INSERT INTO people VALUES ('admin', 'Root', 'admin'), ('7', 'Ann', 'member')", NULL);
+    if (!lyn_obj_get(app->config, "auth")) lyn_obj_set(app->config, "auth", lyn_obj());
+    lyn_obj_set_str(lyn_obj_get(app->config, "auth"), "table", "people");
     static const char *const X[] = {"X-Lyn-Admin", "1", NULL}, *const TUNNEL[] = {"X-Lyn-Admin", "1", "CF-Connecting-IP", "203.0.113.7", NULL};
     static const char *const NAME[] = {"Host", "dev.test", NULL}, *const PROXY[] = {"X-Forwarded-For", "127.0.0.1", "Host", "app.localhost:8080", NULL};
-    const char *DEV = "/_lyn/admin/api/dev-login";
-    char *cookie = NULL, *none = NULL, body[600];
-    CHECK(answer_to(app, visit("POST", DEV, NULL, "127.0.0.1", X), &cookie, body, sizeof(body)) == 200 && *cookie, body);
-    CHECK(answer_to(app, visit("POST", DEV, NULL, "127.0.0.1", TUNNEL), &none, body, sizeof(body)) == 403 && !*none && strstr(body, "Cf-Connecting-Ip: 203.0.113.7") && strstr(body, "open it at localhost"), body);
+    char *cookie = NULL, *none = NULL, body[1200];
+#define QUICK(headers, out) answer_to(app, dev_login(headers), out, body, sizeof(body))
+#define SIGNED_IN(headers, from) strcmp(user_of(app, cookie, from, headers), "Root") == 0
+    CHECK(QUICK(X, &cookie) == 200 && *cookie, body);
+    CHECK(QUICK(TUNNEL, &none) == 403 && !*none, body);
     free(none);
     CHECK(answer_to(app, visit("GET", "/_lyn/admin", NULL, "127.0.0.1", TUNNEL), NULL, body, sizeof(body)) == 403 && strstr(body, "Cf-Connecting-Ip: 203.0.113.7"), body);
-    CHECK(answer_to(app, visit("GET", "/_lyn/admin", NULL, "10.0.0.5", NULL), NULL, body, sizeof(body)) == 403 && strstr(body, "on this computer: only for this computer"), body);
 
     /* Its session works here, and nowhere else */
-    CHECK(strcmp(user_of(app, cookie, "127.0.0.1", NULL), "Dev Admin") == 0 && strcmp(user_of(app, cookie, "127.0.0.1", PROXY), "Dev Admin") == 0, "the quick session at this computer");
+    CHECK(SIGNED_IN(NULL, "127.0.0.1") && SIGNED_IN(PROXY, "127.0.0.1"), "the quick session at this computer");
     CHECK(!*user_of(app, cookie, "10.0.0.5", NULL) && !*user_of(app, cookie, "127.0.0.1", TUNNEL) && !*user_of(app, cookie, "127.0.0.1", NAME), "is nobody's from elsewhere");
-    CHECK(answer_to(app, visit("GET", "/_lyn/admin", cookie, "127.0.0.1", TUNNEL), NULL, NULL, 0) == 403, "and opens no console through a tunnel");
-    CHECK(strcmp(user_of(app, cookie, "127.0.0.1", NULL), "Dev Admin") == 0, "which doesn't end it");
+    CHECK(SIGNED_IN(NULL, "127.0.0.1"), "which doesn't end it");
 
-    /* It ends when something else decides who gets in */
-    static const char *const SET[] = {"LYN_ADMIN_PASSWORD", "LYN_ADMIN_TOKEN", NULL};
+    /* It ends when something else decides who gets in, also when that is too short to sign in with */
+    static const char *const SET[] = {"LYN_ADMIN_PASSWORD", "LYN_ADMIN_PASSWORD_HASH", "LYN_ADMIN_TOKEN", NULL};
     for (int i = 0; SET[i]; i++) {
         setenv(SET[i], "x", 1);
         CHECK(!*user_of(app, cookie, "127.0.0.1", NULL), SET[i]);
-        CHECK(answer_to(app, visit("POST", DEV, NULL, "127.0.0.1", X), &none, body, sizeof(body)) == 409 && !*none && strstr(body, SET[i]), body);
+        CHECK(QUICK(X, &none) == 403 && !*none, body);
         free(none);
         unsetenv(SET[i]);
         CHECK(!*user_of(app, cookie, "127.0.0.1", NULL), "the session doesn't come back");
         free(cookie);
-        answer_to(app, visit("POST", DEV, NULL, "127.0.0.1", X), &cookie, NULL, 0);
-        CHECK(strcmp(user_of(app, cookie, "127.0.0.1", NULL), "Dev Admin") == 0, "a new one");
+        QUICK(X, &cookie);
+        CHECK(SIGNED_IN(NULL, "127.0.0.1"), "a new one");
     }
+    lyn_obj_set(app->config, "admin", lyn_json_parse("{\"ability\":\"admin\"}", NULL, 0));
+    CHECK(!*user_of(app, cookie, "127.0.0.1", NULL) && QUICK(X, NULL) == 403, "an ability decides too");
+    lyn_obj_set(app->config, "admin", lyn_obj());
+    free(cookie);
+    QUICK(X, &cookie);
     app->env.is_prod = true;
     CHECK(!*user_of(app, cookie, "127.0.0.1", NULL), "nor does it count in production");
     app->env.is_prod = false;
     free(cookie);
 
-    /* Sessions of 0.2.0 don't say how they were made; one the app makes for the same account does */
-    cookie = session_with(app, "{\"id\":\"admin\",\"name\":\"Dev Admin\",\"role\":\"admin\"}", false);
-    CHECK(answer_to(app, visit("GET", "/", cookie, "127.0.0.1", NULL), &none, NULL, 0) == 200 && *none && !*user_of(app, none, "127.0.0.1", NULL), "an older quick session ends, with a new cookie");
-    CHECK(!*user_of(app, cookie, "127.0.0.1", NULL), "the old cookie is worth nothing");
-    free(none); free(cookie);
-    cookie = session_with(app, "{\"id\":\"7\",\"name\":\"Ann\",\"role\":\"admin\"}", false);
+    /* Version 0.2.1 marked its quick sessions with true, 0.2.0 not at all, and both made up the account */
+    lyn_obj_set_str(lyn_obj_get(app->config, "auth"), "table", "");
+    const char *MADE_UP = "{\"id\":\"admin\",\"name\":\"Dev Admin\",\"role\":\"admin\"}";
+    for (int marked = 0; marked < 2; marked++) {
+        cookie = session_with(app, MADE_UP, false, marked);
+        CHECK(answer_to(app, visit("GET", "/", cookie, "127.0.0.1", NULL), &none, NULL, 0) == 200 && *none && !*user_of(app, none, "127.0.0.1", NULL), "an older quick session ends, with a new cookie");
+        CHECK(!*user_of(app, cookie, "127.0.0.1", NULL), "the old cookie is worth nothing");
+        free(none); free(cookie);
+    }
+    cookie = session_with(app, "{\"id\":\"7\",\"name\":\"Ann\",\"role\":\"admin\"}", false, false);
     CHECK(strcmp(user_of(app, cookie, "203.0.113.7", NULL), "Ann") == 0, "an older session of the app stays");
     free(cookie);
-    cookie = session_with(app, "{\"id\":\"admin\",\"name\":\"Dev Admin\",\"role\":\"admin\"}", true);
+    cookie = session_with(app, MADE_UP, true, false);
     CHECK(strcmp(user_of(app, cookie, "203.0.113.7", TUNNEL), "Dev Admin") == 0, "the app's own account of that name signs in from anywhere");
     free(cookie);
-    lyn_app_free(app);
-
-    /* An account that is called admin isn't open to it either */
-    app = lyn_app_load(DEMOS "/kanban", NULL);
-    CHECK(app != NULL, "examples/kanban loads");
-    if (!app) return;
-    lyn_db_exec(app->db, "CREATE TABLE people (id TEXT PRIMARY KEY, name TEXT, role TEXT)", NULL);
-    lyn_db_exec(app->db, "INSERT INTO people VALUES ('admin', 'Root', 'admin')", NULL);
-    lyn_obj_set_str(lyn_obj_get(app->config, "auth"), "table", "people");
-    CHECK(answer_to(app, visit("POST", DEV, NULL, "127.0.0.1", X), &none, body, sizeof(body)) == 409 && !*none, body);
-    free(none);
+#undef QUICK
+#undef SIGNED_IN
     lyn_app_free(app);
 }
 
@@ -1018,13 +1240,32 @@ static void test_demo_kanban(void) {
     lyn_http_resp_free(&r); lyn_free(q);
 
     /* All kanban pages & Admin API */
-    const char *kpages[] = {"/sprints", "/team", "/insights", "/jobs", "/login", "/_lyn/admin", "/_lyn/admin/api/schema", NULL};
+    const char *kpages[] = {"/sprints", "/team", "/insights", "/jobs", "/login", "/_lyn/admin", NULL};
     for (int i = 0; kpages[i]; i++) {
         q = mk_req("GET", kpages[i], NULL, NULL, NULL, admin_cookie, "127.0.0.1");
         lyn_http_handle(app, q, &r);
         CHECK(r.status == 200, kpages[i]);
         lyn_http_resp_free(&r); lyn_free(q);
     }
+    /* The app has accounts: the console asks for an administrator's sign-in, here the quick one of development */
+    q = mk_req("GET", "/_lyn/admin/api/schema", NULL, NULL, NULL, admin_cookie, "127.0.0.1");
+    lyn_obj_set_str(lyn_obj_get(q, "headers"), "X-Lyn-Admin", "1");
+    lyn_http_handle(app, q, &r);
+    CHECK(r.status == 401, "kanban Admin schema waits for the console's sign-in");
+    lyn_http_resp_free(&r); lyn_free(q);
+    q = mk_req("POST", "/_lyn/admin/api/dev-login", NULL, "{\"id\":1}", "application/json", NULL, "127.0.0.1");
+    lyn_obj_set_str(lyn_obj_get(q, "headers"), "X-Lyn-Admin", "1");
+    lyn_http_handle(app, q, &r);
+    CHECK(r.status == 200 && strstr(r.body, "Maya Lin") != NULL, "kanban Admin quick sign-in as Maya Lin");
+    char *console_cookie = extract_session_cookie(&r);
+    lyn_http_resp_free(&r); lyn_free(q);
+    q = mk_req("GET", "/_lyn/admin/api/schema", NULL, NULL, NULL, console_cookie, "127.0.0.1");
+    lyn_obj_set_str(lyn_obj_get(q, "headers"), "X-Lyn-Admin", "1");
+    lyn_http_handle(app, q, &r);
+    CHECK(r.status == 200 && strstr(r.body, "\"title\":\"Workspace Health\"") != NULL && strstr(r.body, "\"title\":\"Team Directory\"") != NULL &&
+          strstr(r.body, "\"loggedIn\":true") != NULL, "kanban Admin schema lists the @Admin programs");
+    lyn_http_resp_free(&r); lyn_free(q);
+    free(console_cookie);
 
     free(admin_cookie); free(member_cookie);
     lyn_app_free(app);
@@ -1178,13 +1419,14 @@ static void test_demo_coop(void) {
 int main(void) {
     cob_init(0, NULL);
     lyn_mkdir_p("build/tmp");
-    if (system("rm -rf " DEMOS " && cp -R examples " DEMOS " && rm -rf " DEMOS "/*/data " DEMOS "/*/.lyn-cache") != 0) { fprintf(stderr, "can't copy the demos\n"); return 1; }
+    if (system("rm -rf " DEMOS " && cp -R examples " DEMOS " && rm -rf " DEMOS "/*/data " DEMOS "/*/storage " DEMOS "/*/.lyn-cache " DEMOS "/*/database/*.sqlite*") != 0) { fprintf(stderr, "can't copy the demos\n"); return 1; }
 
     test_cobol_subprograms();
     test_json_and_crypto();
     test_db_auth_rbac();
     test_batteries();
     test_compiler_and_lsp();
+    test_line_maps();
     test_component_graph();
     test_demo_site();
     test_local_visitor();

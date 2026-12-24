@@ -48,6 +48,8 @@ bool lyn_http_is_cross_site(const LynVal *req);
 
 /* May this request use the development tools? why (may be NULL) says why not */
 bool lyn_http_dev_allowed(const LynApp *app, const LynVal *req, char *why, size_t cap);
+/* The answer to a request in whose middle a program of the app ended the process (LynAtEnd); what says where and why */
+void lyn_http_cut_off(LynApp *app, const LynVal *req, const char *what, LynHttpResponse *resp);
 
 /* Event streams: what is new since *since, as "data: ..." lines; false ends the stream */
 bool lyn_http_stream_next(LynApp *app, const LynHttpResponse *resp, int64_t *since, LynBuf *out);
@@ -58,15 +60,24 @@ typedef struct LynServer LynServer;
 
 /* The address that connected; false when the system no longer knows it: the connection is over already */
 bool       lyn_server_peer(const struct sockaddr_in *from, socklen_t len, char *out, size_t cap);
+/* macOS: does another program listen on this port at all addresses? One at 127.0.0.1 is let in beside it, and gets only
+ * a part of what is asked */
+bool       lyn_server_port_is_shared(const char *host, int port);
 /* A listening socket, or -1 with the reason in err */
 int        lyn_server_listen(const char *host, int port, int *actual_port_out, char *err, size_t err_cap);
 LynServer *lyn_server_start_fd(LynApp *app, int listen_fd);
+/* The whole answer for who has to ask again: the worker ended, or none runs. Gives its length (always under 512) */
+size_t     lyn_server_come_back(char *out, size_t cap, long long seconds, bool head);
 LynServer *lyn_server_start(LynApp *app, const char *host, int port, int *actual_port_out);
 void       lyn_server_wait(LynServer *srv);
 void       lyn_server_stop(LynServer *srv);
+/* A program outside a request ends this process: visitors who wait for an answer read that they should come back */
+void       lyn_server_cut_off(void *srv, const char *what);
 
 /* Forward hooks implemented in lyn_admin.c and lyn_studio.c */
 bool lyn_admin_handle(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp);
+/* How many items the Admin Console lists */
+size_t lyn_admin_count(const LynApp *app);
 bool lyn_studio_handle(LynApp *app, LynReqCtx *rc, LynHttpResponse *resp);
 
 #ifdef __cplusplus

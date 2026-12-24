@@ -143,4 +143,12 @@ bool  lyn_mkdir_p(const char *dir);
 }
 #endif
 
+/* make coverage: writes down which lines ran, before a process ends without exit() or may write no file any more */
+#ifdef LYN_COVERAGE
+void __gcov_dump(void);
+#define LYN_COUNTED() __gcov_dump()
+#else
+#define LYN_COUNTED() ((void)0)
+#endif
+
 #endif /* LYN_VAL_H */

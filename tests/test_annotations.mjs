@@ -1,8 +1,8 @@
 // Every way somebody would write @Auth, @Permission, @RateLimit … either counts or is an error: never a comment that
 // looks like a guard and does nothing.   node tests/test_annotations.mjs
-import { app, ask, check, done, program, run, same, serve } from './lib.mjs';
+import { app, ask, check, done, program, run, same, serve, ports } from './lib.mjs';
 
-const PORT = Number(process.env.LYN_TEST_PORT || 4990);
+const PORT = await ports();
 const page = (name, above = '', { data = '', inside = '', after = '', markup = '' } = {}) =>
   `${program(name, `${data}       01 WS-N PIC 9(3) VALUE 1.`, `${inside}           RETURN ( <p>SECRET {WS-N}${markup}</p> ).`, above)}${after}`;
 

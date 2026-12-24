@@ -21,4 +21,14 @@ bool lyn_is_loopback(const char *address);
 /* A Host that names this computer: localhost, *.localhost or a loopback address, with any port */
 bool lyn_is_local_host(const char *host);
 
+/* No Host (a program here), or one that names this computer: not merely an allowed name, which may be a tunnel's */
+bool lyn_asks_for_this_computer(const LynVal *req);
+
+/* The Host's name in small letters, without its port and the brackets of an IPv6 address. "" when there is none or it is
+ * cap bytes or longer; what is more than a name and a port stays as it is (localhost:80@evil.example), and is nobody's */
+void lyn_host_name(const char *host, char *out, size_t cap);
+
+/* For a refusal: ". This request is from another computer ... (Name: value) ...", or "" */
+void lyn_local_reason(const LynVal *req, char *out, size_t cap);
+
 #endif /* LYN_VISITOR_H */

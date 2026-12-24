@@ -1,6 +1,7 @@
 #ifndef LYN_COBOL_ABI_H
 #define LYN_COBOL_ABI_H
 
+#include <stdbool.h>
 #include <stdint.h>
 #include <stddef.h>
 
@@ -29,6 +30,8 @@ void lyn_cob_fmt_money(int64_t cents, char *buf, size_t cap);
 /* The one lock around everything that runs COBOL (recursive) */
 void lyn_cobol_lock(void);
 void lyn_cobol_unlock(void);
+/* Lets go of it if this thread holds it (one level): true then, and the caller takes it again with lyn_cobol_lock */
+bool lyn_cobol_let_go(void);
 
 /* Plain byte checks (C, no lock, whole value) */
 int  lyn_html_needs_escape(const char *s, size_t len);

@@ -1,9 +1,14 @@
 {
-  "name": "BayaniCoop",
-  "database": "data/coop.sqlite",
-  "sessionCookie": "bayanicoop_session",
-  "port": 8084,
-  "auth": {
-    "table": "members"
-  }
+    "name": "BayaniCoop",
+    "sources": ["ui"],
+    "pages": "ui/pages",
+    "components": "ui/components",
+    "public": "public",
+    "cache": ".lyn-cache",
+    "navigation": "mpa",
+    "database": "database/app.sqlite",
+    "migrations": "database/migrations",
+    "port": 8084,
+    "sessionCookie": "bayanicoop_session",
+    "auth": {"table": "members"}
 }

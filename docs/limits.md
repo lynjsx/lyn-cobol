@@ -17,6 +17,8 @@ Files in `public/` and `/_lyn/health` don't wait.
 | calls in one batch from the browser | 100 |
 | live channels in one request | 32 |
 | a line of COBOL | 512 characters |
+| `IF`, `PERFORM` and `EVALUATE` in one another | 200 deep |
+| one expression in markup | 500 operators in a row, 400 brackets or `? :` in one another |
 
 ## Fields have a size
 
@@ -25,6 +27,10 @@ An answer from the database, or a piece of JSON, that is longer than its field l
 ```text
 [lyn] LYN-DB-QUERY: the answer is 9120 characters and the field has room for 8000; it is left empty.
 ```
+
+A list or object that grows past its field with [`LYN-JSON-ADD` or `LYN-JSON-SET`](json-dates-money.md#build-json) isn't
+JSON any more: what you add after that is left out, and a statement or a job with these values doesn't run
+(`RETURN-CODE` is -1, or the job's number).
 
 Text from a visitor is cut at the end of the field, never in the middle of a character.
 
@@ -38,7 +44,7 @@ Text from a visitor is cut at the end of the field, never in the middle of a cha
 - mail over TLS, HTML mail
 - sign-in with other sites, second factors
 - databases other than SQLite
-- migrations, and job priorities and delays, from COBOL
+- job priorities and delays, from COBOL
 - several servers that share live channels or the schedule
 
 ## Not in markup

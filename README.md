@@ -59,8 +59,10 @@ make                              # bin/lyncb
 ./bin/lyncb serve my-app          # http://127.0.0.1:8080
 ```
 
+Source files end in `.lyncb` or `.lcob`; [both mean the same](docs/project-structure.md#file-extensions).
+
 `lyncb check my-app` reports mistakes with file and line. `make test` runs all tests; it needs Node 22 or later, the
-`sqlite3` command, and Chrome for the browser tests.
+`sqlite3` command, `npm ci --ignore-scripts` in `tests/pages` once, and Chrome for the browser tests.
 
 ## Demos
 
@@ -75,7 +77,8 @@ They have sign-in buttons for made-up people: don't put them on the internet as 
 
 ## More
 
-[**All guides**](docs/README.md): [Getting started](docs/getting-started.md) · [Pages](docs/pages.md) ·
+[**All guides**](docs/README.md): [Getting started](docs/getting-started.md) ·
+[Project structure](docs/project-structure.md) · [Pages](docs/pages.md) ·
 [Components](docs/components.md) · [Forms](docs/forms.md) · [Server functions](docs/server-functions.md) ·
 [Database](docs/database.md) · [Signing in](docs/auth.md) · [Jobs](docs/queue-and-schedule.md) ·
 [Every call](docs/reference.md) · [Running it for visitors](docs/deploying.md) ·

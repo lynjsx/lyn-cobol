@@ -2,12 +2,27 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const LYNCB = process.env.LYNCB || path.join(ROOT, 'bin/lyncb');
 export const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+/** The first of n ports in a row that are free, on every address of this computer: another checkout, or anything else that runs
+ *  here, may use any fixed one. LYN_TEST_PORT names the first one instead. */
+export async function ports(n = 10) {
+  if (process.env.LYN_TEST_PORT) return Number(process.env.LYN_TEST_PORT);
+  const free = (port, host) => new Promise(r => { const l = net.createServer().once('error', () => r(false)).listen({ port, host, exclusive: true }, () => l.close(() => r(true))); });
+  for (let i = 0; i < 200; i++) {
+    const first = 20000 + Math.floor(Math.random() * 25000); // below the ones that systems hand out
+    let all = true;
+    for (let k = 0; k < n && all; k++) all = await free(first + k, '127.0.0.1') && await free(first + k, '0.0.0.0');
+    if (all) return first;
+  }
+  throw new Error('no free ports');
+}
 
 /** Writes an app into build/tmp/<name>: { 'src/pages/Index.lyncb': '...' } */
 export function app(name, files, config = {}) {
@@ -22,11 +37,14 @@ export function app(name, files, config = {}) {
 
 export function run(args, options = {}) {
   return new Promise(done => {
-    const p = spawn(options.bin || LYNCB, args, { cwd: options.cwd || ROOT, env: { ...process.env, ...options.env } });
+    const p = spawn(options.bin || LYNCB, args, { cwd: options.cwd || ROOT, env: { ...process.env, ...options.env }, stdio: ['ignore', 'pipe', 'pipe'] });
     let out = '';
+    running.add(p);
+    const late = setTimeout(() => { out += '\n(stopped: it took too long)'; p.kill(); }, options.timeout || 180000);
     p.stdout.on('data', d => out += d);
     p.stderr.on('data', d => out += d);
-    p.on('close', code => done({ code, out }));
+    p.on('error', e => out += e.message);
+    p.on('close', code => { clearTimeout(late); running.delete(p); done({ code, out }); });
   });
 }
 
@@ -44,6 +62,7 @@ ${body}
 // A test that stops half-way leaves no server and no Chrome on their ports for the next one
 const running = new Set();
 process.on('exit', () => running.forEach(p => p.kill()));
+for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(sig, () => process.exit(1));
 
 export async function serve(dir, port, options = {}) {
   const p = spawn(options.bin || LYNCB, ['serve', dir, '--port', String(port), ...(options.args || [])], { cwd: options.cwd || ROOT, env: { ...process.env, ...options.env } });
@@ -53,7 +72,8 @@ export async function serve(dir, port, options = {}) {
   p.stderr.on('data', d => s.log += d);
   const closed = new Promise(r => p.on('close', code => { s.ended = code; running.delete(p); r(); }));
   s.stop = async () => { if (s.ended === null) p.kill('SIGTERM'); await closed; };
-  for (let i = 0; i < 400; i++) {
+  const deadline = Date.now() + 180000; // the first start compiles the app
+  while (Date.now() < deadline) {
     if (s.ended !== null) throw new Error(`the server of ${dir} ended with ${s.ended}:\n${s.log}`);
     // "Listening" too: the answer could come from another server on that port
     if (s.log.includes('Listening on')) try { await ask(s, '/_lyn/health'); return s; } catch { /* not yet */ }
@@ -63,10 +83,27 @@ export async function serve(dir, port, options = {}) {
   throw new Error(`the server of ${dir} doesn't answer:\n${s.log}`);
 }
 
-/** A request with any header, also Host, which fetch() doesn't let through */
-export function ask(s, url, { method = 'GET', headers = {}, body } = {}) {
+/** GitHub as a test says it: a program named curl, in front of the real one, gives the answers of tell({ url: [status, text] });
+ *  every other URL is a 404, and status 0 is no answer. env is for the server */
+export function hub(name) {
+  const bin = path.join(ROOT, 'build/tmp', `${name}-bin`), answers = `${bin}.json`;
+  const tell = world => fs.writeFileSync(answers, JSON.stringify(world));
+  fs.mkdirSync(bin, { recursive: true });
+  tell({});
+  fs.writeFileSync(path.join(bin, 'curl'), `#!${process.execPath}
+const url = process.argv[process.argv.length - 1], world = JSON.parse(require('fs').readFileSync(${JSON.stringify(answers)}));
+const [status, text, ms = 0] = world[url] ?? [404, '{"message":"Not Found"}'];
+if (status === 0) process.exit(7);
+setTimeout(() => process.stdout.write(text + '\\n' + status), ms);
+`, { mode: 0o755 });
+  return { tell, env: { PATH: `${bin}:${process.env.PATH}` } };
+}
+
+/** A request with any header, also Host, which fetch() doesn't let through; from: the address of this computer that it comes from */
+export function ask(s, url, { method = 'GET', headers = {}, body, from = '127.0.0.1', timeout = 30000 } = {}) {
   return new Promise((done, fail) => {
-    const r = http.request({ host: '127.0.0.1', port: s.port, path: url, method, headers, agent: false, timeout: 30000 }, res => {
+    if (body !== undefined && !Object.keys(headers).some(k => /^(content-length|transfer-encoding)$/i.test(k))) headers = { ...headers, 'Content-Length': Buffer.byteLength(body) };
+    const r = http.request({ host: from, port: s.port, path: url, method, headers, agent: false, timeout }, res => {
       if (/event-stream/.test(res.headers['content-type'])) { done({ status: res.statusCode, headers: res.headers, text: '', cookie: '' }); r.destroy(); return; } // it wouldn't end
       const parts = [];
       res.on('data', d => parts.push(d));
@@ -77,7 +114,7 @@ export function ask(s, url, { method = 'GET', headers = {}, body } = {}) {
       });
     });
     r.on('error', fail);
-    r.on('timeout', () => r.destroy(new Error('no answer within 30 s')));
+    r.on('timeout', () => r.destroy(new Error(`no answer within ${timeout / 1000} s`)));
     r.end(body);
   });
 }
@@ -91,7 +128,7 @@ const CHROME = [process.env.CHROME, '/Applications/Google Chrome.app/Contents/Ma
 
 /** A headless Chrome, or null when there is none on this computer */
 export async function chrome(port) {
-  if (!CHROME) return null;
+  if (!CHROME || process.env.LYN_NO_BROWSER) return null;
   const dir = fs.mkdtempSync(path.join(ROOT, 'build/tmp/chrome-'));
   const p = spawn(CHROME, ['--headless=new', `--remote-debugging-port=${port}`, `--user-data-dir=${dir}`, '--no-first-run', '--disable-gpu', '--disable-background-networking', '--disable-background-timer-throttling', '--disable-renderer-backgrounding', 'about:blank'], { stdio: 'ignore' });
   running.add(p);
@@ -125,8 +162,15 @@ export async function chrome(port) {
       return {
         errors, js,
         async go(url) { const l = new Promise(r => loads.push(r)); await send('Page.navigate', { url }); await l; },
-        /** Waits until the expression is true */
-        async until(e, what = e) { for (let i = 0; i < 200; i++) { if (await js(e)) return; await sleep(25); } throw new Error(`never came true: ${what}`); },
+        /** Waits until the expression is true (while a page is being left or loaded, document.body may be null for a moment) */
+        async until(e, what = e) {
+          let last = '';
+          for (let i = 0; i < 200; i++) {
+            try { if (await js(e)) return; } catch (err) { last = ` (${err.message})`; }
+            await sleep(25);
+          }
+          throw new Error(`never came true: ${what}${last}`);
+        },
       };
     },
     async close() {

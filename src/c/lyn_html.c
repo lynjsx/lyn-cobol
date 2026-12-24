@@ -148,7 +148,7 @@ void lyn_page_add_head(LynPage *p, const char *html) {
 
 bool lyn_page_set_header(LynPage *p, const char *name, const char *value) {
     if (!name || !value) return false;
-    /* H-08: Reject CR/LF/NUL via compiled GnuCOBOL LYN-CHECK-CRLF */
+    /* H-08: Reject CR/LF/NUL in names and values */
     if (lyn_has_crlf(name, strlen(name)) || lyn_has_crlf(value, strlen(value))) {
         return false;
     }
@@ -164,12 +164,19 @@ void lyn_page_add_cookie(LynPage *p, const char *set_cookie_hdr) {
 
 bool lyn_page_redirect(LynPage *p, const char *url, int status, bool allow_external) {
     if (!url || !*url) return false;
-    /* H-08 + H-09: Validated by compiled GnuCOBOL LYN-CHECK-REDIRECT */
+    /* H-08 + H-09: only an address of this app, without line breaks */
     if (!lyn_redirect_is_safe(url, strlen(url), allow_external ? 1 : 0)) {
         return false;
     }
+    /* A header has ASCII alone: /č goes out as /%C4%8D, so that nobody on the way reads other characters in it */
+    LynBuf b;
+    lynbuf_init(&b);
+    for (const char *c = url; *c; c++) {
+        if ((unsigned char)*c >= 0x80 || *c == ' ') lynbuf_appendf(&b, "%%%02X", (unsigned char)*c);
+        else lynbuf_putc(&b, *c);
+    }
     free(p->redirect_url);
-    p->redirect_url = lyn_strdup(url);
+    p->redirect_url = lynbuf_steal(&b);
     p->status = (status >= 300 && status < 400) ? status : 302;
     return true;
 }

@@ -37,5 +37,5 @@ Install from VSIX". Plugins for the other editors are in the same repository.
 
 ## While you work
 
-`lyncb serve` compiles again when a file in `src`, `lyn.json` or `.env` changes, and the browser loads the new page.
+`lyncb serve` compiles again when a file in `ui/`, `lyn.json` or `.env` changes, and the browser loads the new page.
 A change in a stylesheet shows without loading the page. A mistake is shown in the browser until it is fixed.

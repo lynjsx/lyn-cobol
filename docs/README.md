@@ -4,6 +4,7 @@ Every program in these guides is compiled and run by the tests.
 
 **Start**
 - [Getting started](getting-started.md)
+- [Project structure and lyn.json](project-structure.md)
 - [Commands](cli.md)
 - [Editors](editors.md)
 
