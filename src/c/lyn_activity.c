@@ -377,13 +377,16 @@ static void machine(char out[256]) {
     gethostname(out, 255);
 }
 
+/* 0001700000000000-0a1b2c3d.json: only what has the name of one is deleted, because "cache" in lyn.json may be a folder of the app */
+static bool mail_file(const char *name) { return strspn(name, "0123456789") == 16 && name[16] == '-' && strstr(name, ".json"); }
+
 static void clear_mails(const LynApp *app) {
     char dir[PATH_MAX], p[PATH_MAX + 300];
     if (!folder_name(app, "mail", dir, sizeof(dir)) || !is_private(dir)) return;
     LynVal *files = names_in(dir, "");
     for (size_t i = 0; i < lyn_arr_len(files); i++) {
         const char *name = lyn_as_str(lyn_arr_get(files, i), "");
-        if (*name == '.') continue;
+        if (!mail_file(name)) continue;
         snprintf(p, sizeof(p), "%s/%s", dir, name);
         unlink(p);
     }
@@ -436,7 +439,7 @@ static LynVal *prune_mails(const LynApp *app) {
     for (size_t i = lyn_arr_len(files); i > 0; i--) {
         const char *name = lyn_as_str(lyn_arr_get(files, i - 1), "");
         struct stat st;
-        if (*name == '.' || (size_t)snprintf(p, sizeof(p), "%s/%s", dir, name) >= sizeof(p) || lstat(p, &st) != 0) continue;
+        if (!mail_file(name) || (size_t)snprintf(p, sizeof(p), "%s/%s", dir, name) >= sizeof(p) || lstat(p, &st) != 0) continue;
         if (!ends_with(name, ".json")) { /* one that is being written, or was when its process died */
             if (strstr(name, ".tmp.") && time(NULL) - st.st_mtime > 60) unlink(p);
             continue;

@@ -73,7 +73,7 @@ change. Paths are relative to the folder lyn.json is in (absolute paths work too
 | `components` | The components folder: where `lyncb ui:add` and Studio's UI kit put components | `components` (or `Components`) in the first source folder |
 | `extension` | What the generators name source files: `"lyncb"` or `"lcob"`. Files of both are always read | `"lyncb"` |
 | `public` | Static files, served as they are (never dotfiles) | `public` |
-| `cache` | Compiled files and the cache's data | `.lyn-cache` |
+| `cache` | Compiled files and the cache's data: a folder of its own. In another one than `.lyn-cache` a build deletes only its own old libraries | `.lyn-cache` |
 | `navigation` | `"spa"`: links load the next page in the background and keep shared layouts alive; `"mpa"`: every link loads a whole page | `"mpa"` |
 | `database` | The SQLite database, or `":memory:"`. The file and its folder are made at the first start | none: in memory |
 | `migrations` | The migrations folder: `lyncb migrate` and Studio's Migrations tab run its `.sql` files, and Studio's CRUD generator writes there | `database/migrations` |

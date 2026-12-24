@@ -371,14 +371,22 @@ static const char *const COBC_FLAGS[] = {"-b", "-free", "-fstatic-call", "-fec=E
 #endif
     NULL};
 
+/* app_v3_<16 hex digits>.so: the folder may be one of the app's own, or others may use it too */
+static bool a_library(const char *name) {
+    if (strncmp(name, "app_", 4) != 0) return false;
+    name += 4;
+    if (*name == 'v') { name += 1 + strspn(name + 1, "0123456789"); if (*name++ != '_') return false; }
+    return strspn(name, "0123456789abcdef") == 16 && strcmp(name + 16, "." LIB_EXT) == 0;
+}
+
 /* Files of earlier versions of the app; another server may have just written one, so young ones stay */
-static void drop_old(const char *dir, const char *prefix, const char *keep) {
+static void drop_old(const char *dir, const char *keep) {
     DIR *dp = opendir(dir);
     struct dirent *de;
     while (dp && (de = readdir(dp)) != NULL) {
         char full[PATH_MAX];
         struct stat st;
-        if (strncmp(de->d_name, prefix, strlen(prefix)) != 0 || strstr(de->d_name, keep)) continue;
+        if (!a_library(de->d_name) || strstr(de->d_name, keep)) continue;
         if (snprintf(full, sizeof(full), "%s/%s", dir, de->d_name) < (int)sizeof(full) && lstat(full, &st) == 0 &&
             time(NULL) - st.st_mtime > 600) (void)(S_ISDIR(st.st_mode) ? 0 : unlink(full));
     }
@@ -413,7 +421,7 @@ static bool build_library(LynApp *app, const char *const *cob, size_t n, const c
     free(argv);
     if (ok && rename(tmp, out_path) != 0) { ok = false; lynbuf_appendf(&out, "cannot write %s", out_path); }
     if (!ok) { lyn_cobc_errors(out.data, app->files, cob, n, errors); unlink(tmp); }
-    else drop_old(dir, "app_", name);
+    else drop_old(dir, name);
     lynbuf_free(&out);
     return ok;
 }
@@ -564,6 +572,13 @@ static void register_components(LynApp *app, const LynVal *ast, const char *file
 
 bool (*lyn_app_before_load)(const char *root_dir, char *why, size_t cap);
 
+/* May what is in the cache folder's gen/ be deleted by its name? The names are like those of others (01_init.js), so only in a
+ * .lyn-cache. In another folder that "cache" in lyn.json names, an old file stays; it is in no build. */
+static bool own_cache(const LynApp *app) {
+    const char *base = strrchr(app->paths->cache, '/');
+    return base && strcmp(base, "/.lyn-cache") == 0;
+}
+
 /* What was generated for a file that has another name now, or is gone */
 static void drop_generated(const char *dir, char *const *cob, LynCompileResult *const *files, size_t n) {
     DIR *dp = opendir(dir);
@@ -643,7 +658,7 @@ static bool compile_app(LynApp *app, LynVal *errors) {
             free(old);
             snprintf(out, sizeof(out), "%s/%02zu_%s.js", gen_dir, i, flat);
             if (*app->files[i]->js_src) lyn_write_file_atomic(out, app->files[i]->js_src, strlen(app->files[i]->js_src), 0644);
-            else unlink(out);
+            else if (own_cache(app)) unlink(out);
             lynbuf_puts(&all, code);
             lynbuf_putc(&all, '\n');
             register_functions(app, app->files[i]->ast, paths[i]);
@@ -658,7 +673,7 @@ static bool compile_app(LynApp *app, LynVal *errors) {
                 lyn_arr_push(app->endpoints, rec);
             }
         }
-        drop_generated(gen_dir, cob, app->files, n);
+        if (own_cache(app)) drop_generated(gen_dir, cob, app->files, n);
         if (!ok) add_error(errors, "FILE", NULL, 0, "The folder .lyn-cache in the app can't be written");
         ok = ok && lyn_arr_len(errors) == before;
         char hash[65], version[65];
