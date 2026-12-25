@@ -2,7 +2,7 @@
        01  LYN-FRAMEWORK-INFO.
            05  LYN-NAME            PIC X(16) VALUE "lyn-cobol".
            05  LYN-EXT             PIC X(8)  VALUE ".lyncb".
-           05  LYN-VERSION         PIC X(16) VALUE "0.4.0".
+           05  LYN-VERSION         PIC X(16) VALUE "0.4.1".
 
        01  LYN-HTTP-REQUEST.
            05  LYN-REQ-METHOD      PIC X(12).

@@ -32,6 +32,7 @@ typedef struct {
     bool          quiet;    /* don't report, only set bad */
     int           depth;
     int           high;     /* how many operators in a row, at most, are in what was read so far */
+    bool          places;   /* keep where the parts of a condition stand: ls, le, rs and re beside what is compared, s and e of any other */
 } LynParser;
 
 LynVal *lyn_parse_element(LynParser *p);             /* at '<' */
