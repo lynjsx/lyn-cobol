@@ -1145,7 +1145,8 @@ static LynVal *rel(LynParser *p) {
     LynVal *l = add(p);
     const char *op;
     size_t le = p->pos;
-    if (!p->bad) l = stands(p, class_test(p, l), "s", st, "e", p->pos);
+    if (!p->bad) l = class_test(p, l);
+    if (!p->bad) l = stands(p, l, "s", st, "e", p->pos); /* (not in one call: which argument C works out first is open) */
     while (!p->bad && (op = relop(p))) l = link_(p, stands(p, right_side(p, bin(op, l, NULL)), "ls", st, "le", le));
     return chained(p, before, l);
 }
