@@ -9,6 +9,7 @@ import { app, check, done, ports, program, ROOT, run, same, serve } from './lib.
 const PORT = await ports(4), PHONE = 'SECRET-PHONE';
 const fields = `       01 WS-N               PIC 9(4)  VALUE 0 IS STATE.
        01 WS-PICK            PIC X(4)  VALUE "a" IS STATE.
+       01 WS-WORD            PIC X(20) VALUE "-" IS STATE.
        01 WS-MAY             PIC 9     VALUE 0.
           88 MAY-SEE         VALUE 1.
        01 WS-TEXT            PIC X(4)  VALUE SPACES.
@@ -147,6 +148,21 @@ const forms = {
                    RETURN ( <main>${button}<em>{WS-PHONE}</em></main> )
                END-IF
            END-IF`, (m, n, k) => !m || k === 'b' ? 'no' : n > 1 && PHONE],
+  // a paragraph that events perform: the answers are right, whether the page was drawn with it or not
+  EventDrawn: ['           PERFORM SAY-IT', (m, n) => m && n < 3 ? PHONE : 'no', m => m === 1, `           RETURN ( <main><button onClick={ADD 1 TO WS-N PERFORM SAY-IT}>{WS-N}</button><em>{WS-WORD}</em>{WS-MAY = 2 ? WS-PHONE : ""}</main> ).
+       SAY-IT.
+           IF WS-MAY = 1 AND WS-N < 3
+               MOVE WS-PHONE TO WS-WORD
+           ELSE
+               MOVE "no" TO WS-WORD
+           END-IF.`],
+  EventAnd: ['', (m, n) => n > 0 && (m && n < 3 ? PHONE : 'no'), () => true, `           RETURN ( <main><button onClick={ADD 1 TO WS-N PERFORM SAY-IT 2 TIMES}>{WS-N}</button><em>{WS-WORD}</em>{WS-MAY = 2 ? WS-PHONE : ""}</main> ).
+       SAY-IT.
+           IF WS-MAY = 1 AND WS-N < 3
+               MOVE WS-PHONE TO WS-WORD
+           ELSE
+               MOVE "no" TO WS-WORD
+           END-IF.`],
   // in markup
   Markup: ['', (m, n) => m && n < 2 && PHONE, null, `           RETURN ( <main>${button}<em>{WS-N < 2 && WS-MAY = 1 ? WS-PHONE : "-"}</em></main> ).`],
   MarkupOr: ['', (m, n) => m && n < 2 && PHONE, null, `           RETURN ( <main>${button}<em>{!(WS-N < 2) || !MAY-SEE ? "-" : WS-PHONE}</em></main> ).`],
@@ -197,4 +213,11 @@ await refused('in a loop, with a field that the loop changes', `           PERFO
                END-IF
            END-PERFORM`, END, asks);
 await refused('in a paragraph that is performed again after the field has changed', '           PERFORM SAY-IT\n           MOVE 1 TO WS-MAY\n           PERFORM SAY-IT', `${END}\n       SAY-IT.\n${when('WS-MAY = 1 AND WS-N < 2')}.`, asks);
+await refused('in a paragraph that draws the page and that an event performs after it has changed the field', '           PERFORM SAY-IT', `           RETURN ( <main><button onClick={ADD 1 TO WS-N MOVE 1 TO WS-MAY PERFORM SAY-IT}>{WS-N}</button><em>{WS-WORD}</em></main> ).
+       SAY-IT.
+           IF WS-MAY = 1 AND WS-N < 3
+               MOVE WS-PHONE TO WS-WORD
+           ELSE
+               MOVE "no" TO WS-WORD
+           END-IF.`, /an event performs it again after it has changed what only the server knows/);
 done('Who may see');

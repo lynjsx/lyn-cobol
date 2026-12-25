@@ -1705,6 +1705,8 @@ typedef struct {
     LynVal    *stack;    /* paragraphs being followed */
     size_t     first;    /* position of the first statement the browser repeats */
     int        branches;
+    int inside;       /* number_branches is in a branch of an IF or EVALUATE */
+    bool over;        /* and past a RETURN that always comes: the paragraphs from here on are for events */
 } TA;
 
 /* Any field of the program named in src[s, e) that follows the state? */
@@ -1764,6 +1766,25 @@ static bool has_exit(const TA *t, const LynVal *list, int depth) {
         if (!strcmp(k, "run") && depth < 8 && has_exit(t, lyn_obj_get(lyn_paragraph(t->p, STR(n, "name")), "body"), depth + 1)) return true;
     }
     return false;
+}
+
+/* Whether nothing behind this statement of the program is reached */
+static bool always_ends(const TA *t, const LynVal *n, int depth);
+static bool list_ends(const TA *t, const LynVal *list, int depth) {
+    for (size_t i = 0; i < LEN(list); i++) if (always_ends(t, AT(list, i), depth)) return true;
+    return false;
+}
+static bool always_ends(const TA *t, const LynVal *n, int depth) {
+    const char *k = STR(n, "k");
+    if (!strcmp(k, "view") || !strcmp(k, "end")) return true;
+    if (!strcmp(k, "if")) return list_ends(t, lyn_obj_get(n, "then"), depth) && list_ends(t, lyn_obj_get(n, "else"), depth);
+    if (!strcmp(k, "case")) {
+        const LynVal *w = lyn_obj_get(n, "whens"), *c = AT(lyn_obj_get(AT(w, LEN(w) - 1), "conds"), 0);
+        if (!c || !lyn_tok_is(&t->m->src, lyn_next_token(&t->m->src, (size_t)INT(c, "s"), (size_t)INT(c, "e"), false), "OTHER")) return false;
+        for (size_t j = 0; j < LEN(w); j++) if (!list_ends(t, lyn_obj_get(AT(w, j), "body"), depth)) return false;
+        return true;
+    }
+    return (!strcmp(k, "para") || (!strcmp(k, "run") && !BOOL(n, "loop"))) && depth < 8 && list_ends(t, lyn_obj_get(lyn_paragraph(t->p, STR(n, "name")), "body"), depth + 1);
 }
 
 static bool writes_derived(TA *t, const LynVal *list) {
@@ -2330,6 +2351,7 @@ static void number_branches(TA *t, LynVal *list, bool *after_live, bool in_run, 
     for (size_t i = 0; i < LEN(list); i++) {
         LynVal *n = AT(list, i);
         const char *k = STR(n, "k");
+        if (i && !h && !in_run && !t->inside && always_ends(t, AT(list, i - 1), 0)) t->over = true;
         if (!strcmp(k, "view")) {
             LynVal *v = AT(lyn_obj_get(t->p, "views"), (size_t)INT(n, "v"));
             if (BOOL(n, "live") || *after_live) lyn_obj_set_bool(v, "live", true);
@@ -2377,17 +2399,19 @@ static void number_branches(TA *t, LynVal *list, bool *after_live, bool in_run, 
         }
         LynVal *asks = lyn_obj_get(n, "asks"), *again = asks ? lyn_arr() : NULL;
         if (again) between(t, lyn_obj_get(t->p, "flow"), (size_t)INT(n, "asked_at"), in->at, again); /* performed a second time */
-        else if ((asks = flow_asks(t, n))) { lyn_obj_set(n, "asks", asks); lyn_obj_set_int(n, "asked_at", (int64_t)in->at); asks = lyn_obj_get(n, "asks"); }
+        else if (!t->over && (asks = flow_asks(t, n))) { lyn_obj_set(n, "asks", asks); lyn_obj_set_int(n, "asked_at", (int64_t)in->at); asks = lyn_obj_get(n, "asks"); }
         for (size_t j = 0; j < LEN(asks); j++) ask_all(t, n, AT(asks, j), in, again);
         lyn_free(again);
         bool a = *after_live, o = *after_live;
         Before *inside = BOOL(n, "live") ? in : h;
+        t->inside++;
         number_branches(t, lyn_obj_get(n, "then"), &a, in_run, inside);
         bool r = a;
         a = o;
         number_branches(t, lyn_obj_get(n, "else"), &a, in_run, inside);
         r = r || a;
         for (size_t j = 0; j < LEN(w); j++) { a = o; number_branches(t, lyn_obj_get(AT(w, j), "body"), &a, in_run, inside); r = r || a; }
+        t->inside--;
         asked_first(t, &own);
         *after_live = *after_live || r || (BOOL(n, "live") && leaves);
     }
@@ -2408,6 +2432,58 @@ static void number_conditions(RX *r, LynVal *n, LynVal *conds, int lambda) {
         }
     }
     for (size_t i = 0; i < n->u.o.len; i++) number_conditions(r, n->u.o.entries[i].val, conds, lambda + (IS(n, "lambda") ? 1 : 0));
+}
+
+/* ---- A paragraph that asked the server while the page was drawn, and that an event performs again: the answer has to be the same ---- */
+typedef struct { TA *t; LynVal *actions, *paras; } EV;
+
+static void event_code(EV *v, const LynVal *n) { /* every event, and the names of the paragraphs that they perform */
+    if (!n || (n->type != LYN_OBJ && n->type != LYN_ARR) || IS(n, "lit")) return;
+    if (IS(n, "cob_action")) lyn_arr_push(v->actions, lyn_clone(n));
+    if (IS(n, "cob_perform") && *STR(n, "name")) lyn_obj_set_bool(v->paras, STR(n, "name"), true);
+    for (size_t i = 0; i < (n->type == LYN_ARR ? LEN(n) : n->u.o.len); i++) event_code(v, n->type == LYN_ARR ? AT(n, i) : n->u.o.entries[i].val);
+}
+static void performed(EV *v, const LynVal *list) {
+    for (size_t i = 0; i < LEN(list); i++) {
+        const LynVal *n = AT(list, i), *w = lyn_obj_get(n, "whens");
+        const char *name = !strcmp(STR(n, "k"), "run") ? STR(n, "name") : "";
+        if (*name && !lyn_obj_has(v->paras, name)) lyn_obj_set_bool(v->paras, name, true); /* (event_asks goes on to it: the list grows) */
+        performed(v, lyn_obj_get(n, "then")); performed(v, lyn_obj_get(n, "else")); performed(v, lyn_obj_get(n, "body"));
+        for (size_t j = 0; j < LEN(w); j++) performed(v, lyn_obj_get(AT(w, j), "body"));
+    }
+}
+/* Only fields of the program that nothing here changes, and no value of an event or of a list */
+static bool stays(EV *v, const LynVal *n) {
+    if (!n || (n->type != LYN_OBJ && n->type != LYN_ARR) || IS(n, "lit")) return true;
+    if (IS(n, "id")) {
+        const LynVal *f = BOOL(n, "local") ? NULL : lyn_field(v->t->p, STR(n, "name"));
+        if (!f || stmts_change(v->t, v->actions, f)) return false;
+        for (size_t i = 0; i < v->paras->u.o.len; i++) if (flow_changes(v->t, lyn_obj_get(lyn_paragraph(v->t->p, v->paras->u.o.entries[i].key), "body"), f, 0)) return false;
+        return true;
+    }
+    for (size_t i = 0; i < (n->type == LYN_ARR ? LEN(n) : n->u.o.len); i++) if (!stays(v, n->type == LYN_ARR ? AT(n, i) : n->u.o.entries[i].val)) return false;
+    return true;
+}
+static bool settled(EV *v, const LynVal *c) {
+    if (IS(c, "asked")) return stays(v, lyn_obj_get(c, "was"));
+    if (is_not(c)) return settled(v, lyn_obj_get(c, "arg"));
+    return !is_lazy(c) || (settled(v, lyn_obj_get(c, "left")) && settled(v, lyn_obj_get(c, "right")));
+}
+static void event_flow(EV *v, const LynVal *list) {
+    for (size_t i = 0; i < LEN(list); i++) {
+        const LynVal *n = AT(list, i), *w = lyn_obj_get(n, "whens"), *asks = lyn_obj_get(n, "asks");
+        for (size_t j = 0; j < LEN(asks); j++) if (!settled(v, AT(asks, j)))
+            ERR(v->t->m, INT(n, "s"), "REACTIVE", "The page is drawn with this IF, and an event performs it again after it has changed what only the server knows here: there would be more than one answer. Give the event a paragraph of its own");
+        event_flow(v, lyn_obj_get(n, "then")); event_flow(v, lyn_obj_get(n, "else")); event_flow(v, lyn_obj_get(n, "body"));
+        for (size_t j = 0; j < LEN(w); j++) event_flow(v, lyn_obj_get(AT(w, j), "body"));
+    }
+}
+static void event_asks(TA *t, const LynVal *views) {
+    EV v = {t, lyn_arr(), lyn_obj()};
+    for (size_t i = 0; i < LEN(views); i++) event_code(&v, lyn_obj_get(AT(views, i), "markup"));
+    for (size_t i = 0; i < v.paras->u.o.len; i++) performed(&v, lyn_obj_get(lyn_paragraph(t->p, v.paras->u.o.entries[i].key), "body"));
+    for (size_t i = 0; i < v.paras->u.o.len; i++) event_flow(&v, lyn_obj_get(lyn_paragraph(t->p, v.paras->u.o.entries[i].key), "body"));
+    lyn_free(v.actions); lyn_free(v.paras);
 }
 
 static void find_permissions(const LynVal *n, LynVal *into) {
@@ -2554,6 +2630,7 @@ static void link_component(Link *L, LynModule *m, LynVal *p) {
         if (BOOL(v, "live")) check_block(&r, mk, "this RETURN depends on the state, so the browser draws it");
         else number_places(&r, mk, &el, &tid, &bid);
     }
+    if (events) event_asks(&t, views);
     lyn_obj_set(p, "conds", conds);
     lyn_obj_set(p, "perms", perms);
     lyn_obj_set_bool(p, "reactive", reactive);
