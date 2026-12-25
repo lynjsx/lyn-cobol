@@ -1127,12 +1127,26 @@ static LynVal *class_test(LynParser *p, LynVal *l) {
     return u;
 }
 
+static LynVal *stands(const LynParser *p, LynVal *n, const char *from, size_t s, const char *to, size_t e) {
+    if (p->places && n && n->type == LYN_OBJ) { lyn_obj_set_int(n, from, (int64_t)s); lyn_obj_set_int(n, to, (int64_t)e); }
+    return n;
+}
+static LynVal *right_side(LynParser *p, LynVal *b) {
+    skip(p);
+    size_t st = p->pos;
+    lyn_obj_set(b, "right", add(p));
+    return stands(p, b, "rs", st, "re", p->pos);
+}
+
 static LynVal *rel(LynParser *p) {
     int before = chain(p);
+    skip(p);
+    size_t st = p->pos;
     LynVal *l = add(p);
     const char *op;
-    if (!p->bad) l = class_test(p, l);
-    while (!p->bad && (op = relop(p))) l = link_(p, bin(op, l, add(p)));
+    size_t le = p->pos;
+    if (!p->bad) l = stands(p, class_test(p, l), "s", st, "e", p->pos);
+    while (!p->bad && (op = relop(p))) l = link_(p, stands(p, right_side(p, bin(op, l, NULL)), "ls", st, "le", le));
     return chained(p, before, l);
 }
 
@@ -1141,10 +1155,13 @@ static LynVal *short_form(LynParser *p, const LynVal *prev) {
     while (prev && !is_comparison(prev) && strcmp(lyn_obj_get_str(prev, "kind", ""), "bin") == 0) prev = lyn_obj_get(prev, "right");
     if (!prev || !is_comparison(prev)) return rel(p);
     const char *op = relop(p);
-    if (op) return bin(op, lyn_clone(lyn_obj_get(prev, "left")), add(p));
+    size_t ls = (size_t)lyn_obj_get_int(prev, "ls", 0), le = (size_t)lyn_obj_get_int(prev, "le", 0);
+    if (op) return stands(p, right_side(p, bin(op, lyn_clone(lyn_obj_get(prev, "left")), NULL)), "ls", ls, "le", le);
+    skip(p);
+    size_t st = p->pos;
     LynVal *r = rel(p);
     const char *k = lyn_obj_get_str(r, "kind", "");
-    if (strcmp(k, "lit") == 0 && lyn_obj_get(r, "val")->type != LYN_BOOL) return bin(lyn_obj_get_str(prev, "op", "=="), lyn_clone(lyn_obj_get(prev, "left")), r);
+    if (strcmp(k, "lit") == 0 && lyn_obj_get(r, "val")->type != LYN_BOOL) return stands(p, stands(p, bin(lyn_obj_get_str(prev, "op", "=="), lyn_clone(lyn_obj_get(prev, "left")), r), "ls", ls, "le", le), "rs", st, "re", p->pos);
     return r;
 }
 
@@ -1266,6 +1283,9 @@ static LynVal *if_(LynVal *cond, LynVal *then, LynVal *other) {
 }
 
 /* The values after WHEN as one condition on the subject */
+static LynVal *compared(LynParser *p, const char *op, const LynVal *subject) {
+    return stands(p, right_side(p, bin(op, lyn_clone(subject), NULL)), "ls", (size_t)lyn_obj_get_int(subject, "s", 0), "le", (size_t)lyn_obj_get_int(subject, "e", 0));
+}
 LynVal *lyn_parse_when(LynParser *p, const LynVal *subject) {
     const LynVal *sv = lyn_obj_get(subject, "val");
     if (sv && sv->type == LYN_BOOL) {
@@ -1277,9 +1297,8 @@ LynVal *lyn_parse_when(LynParser *p, const LynVal *subject) {
         return n;
     }
     bool no = take(p, "NOT");
-    LynVal *v = add(p), *c;
-    if (take(p, "THRU") || take(p, "THROUGH")) c = bin("&&", bin(">=", lyn_clone(subject), v), bin("<=", lyn_clone(subject), add(p)));
-    else c = bin("==", lyn_clone(subject), v);
+    LynVal *c = compared(p, "==", subject);
+    if (take(p, "THRU") || take(p, "THROUGH")) { lyn_obj_set_str(c, "op", ">="); c = bin("&&", c, compared(p, "<=", subject)); }
     if (!no) return c;
     LynVal *n = lyn_node("un");
     lyn_obj_set_str(n, "op", "!");
@@ -1287,7 +1306,12 @@ LynVal *lyn_parse_when(LynParser *p, const LynVal *subject) {
     return n;
 }
 
-LynVal *lyn_parse_operands(LynParser *p) { return add(p); }
+LynVal *lyn_parse_operands(LynParser *p) {
+    skip(p);
+    size_t st = p->pos;
+    LynVal *n = add(p);
+    return stands(p, n, "s", st, "e", p->pos);
+}
 
 static LynVal *evaluate(LynParser *p) {
     LynVal *subject = add(p), *conds = lyn_arr(), *bodies = lyn_arr(), *other = NULL;

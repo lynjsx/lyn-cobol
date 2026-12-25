@@ -94,3 +94,8 @@
   left out counted as added; an empty number was stored as an empty text. The delete function takes the id as text.
 - **Studio's demos** of other repositories run only where the system can confine them: [what they may
   do](studio.md#demos-of-others).
+- **0.4.1, values that a visitor may not see:** when one condition asked the server and the state,
+  `{WS-OPEN = "Y" && WS-MAY = 1 ? WS-PHONE : null}` or `IF WS-MAY = 1 AND WS-OPEN = "Y"`, the page didn't show `WS-PHONE` to those
+  with `WS-MAY` 0, but its source had it. The same for what follows a `RETURN` for them, `IF WS-MAY = 0 RETURN (...) END-IF`, in a
+  component with state. Now it [isn't sent](browser-code.md#what-is-sent). Nothing has to change; an `IF` like that in a loop or a
+  paragraph that changes `WS-MAY` is an error, which says what to do.

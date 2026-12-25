@@ -104,7 +104,7 @@ static void expr(E *e, const LynVal *n, LynBuf *b);
 static LynVal *path(E *e, const LynVal *n, LynBuf *b);
 static void vnode(E *e, const LynVal *n, LynBuf *b);
 static void statements(E *e, const LynVal *list, LynBuf *b);
-static void flow(E *e, const LynVal *list, bool all, LynBuf *b);
+static bool flow(E *e, const LynVal *list, bool all, LynBuf *b);
 static void helper(E *e, const LynVal *h);
 
 /* ================= Markup: lyn_eval.c follows the same rules ================= */
@@ -241,6 +241,7 @@ static char type_of(const E *e, const LynVal *n);
 static void expr(E *e, const LynVal *n, LynBuf *b) {
     const char *k = KIND(n);
     if (!n || !strcmp(k, "lit")) { js_lit(b, lyn_obj_get(n, "val")); return; }
+    if (!strcmp(k, "asked")) { lynbuf_appendf(b, "$p[\"k%lld\"]", (long long)INT(n, "b")); return; }
     if (!strcmp(k, "id") || !strcmp(k, "member") || !strcmp(k, "index") || !strcmp(k, "call")) {
         if (!strcmp(k, "call") && IS(lyn_obj_get(n, "callee"), "id")) { /* encodeURIComponent */
             lynbuf_puts(b, "c.uri(");
@@ -630,20 +631,23 @@ static void assign(E *e, const LynVal *n, LynBuf *b) {
     lynbuf_puts(b, ");");
 }
 
-static void perform(E *e, const LynVal *n, LynBuf *b) {
+/* true: nothing after it runs */
+static bool perform(E *e, const LynVal *n, LynBuf *b) {
     const char *name = STR(n, "name");
     size_t pos = (size_t)INT(n, "pos");
+    bool ends = false;
     LynBuf in;
     lynbuf_init(&in);
     lynbuf_puts(&in, "");
     if (*name) {
         const LynVal *pa = lyn_paragraph(e->own, name);
-        if (!pa) { ERR(e, pos, "There is no paragraph %s", name); return; }
-        if (lyn_obj_has(e->stack, name)) { ERR(e, pos, "%s performs itself, and that doesn't work in the browser", name); return; }
+        if (!pa) { ERR(e, pos, "There is no paragraph %s", name); return false; }
+        if (lyn_obj_has(e->stack, name)) { ERR(e, pos, "%s performs itself, and that doesn't work in the browser", name); return false; }
         lyn_obj_set_bool(e->stack, name, true);
-        flow(e, lyn_obj_get(pa, "body"), e->where != IN_FLOW, &in);
+        ends = flow(e, lyn_obj_get(pa, "body"), e->where != IN_FLOW, &in);
         lyn_obj_del(e->stack, name);
-    } else statements(e, lyn_obj_get(n, "body"), &in);
+    } else if (lyn_obj_has(n, "flow")) flow(e, lyn_obj_get(n, "flow"), true, &in);
+    else statements(e, lyn_obj_get(n, "body"), &in);
     int i = ++e->tmp;
     if (lyn_obj_has(n, "times")) {
         lynbuf_appendf(b, "for(var n%d=", i);
@@ -672,6 +676,7 @@ static void perform(E *e, const LynVal *n, LynBuf *b) {
         lyn_free(a);
     } else lynbuf_puts(b, in.data);
     lynbuf_free(&in);
+    return ends && !lyn_obj_has(n, "times") && !lyn_obj_has(n, "until");
 }
 
 /* CALL of a program in this file that runs in the browser: gives back the fields after USING */
@@ -805,7 +810,40 @@ static void flow_cond(E *e, const LynVal *n, size_t s, size_t t, LynBuf *b) {
     lyn_free(c);
 }
 
-static void flow(E *e, const LynVal *list, bool all, LynBuf *b) {
+/* A condition of which the server was asked a part ("asked", see flow_asks in lyn_compiler.c), as far as its answers leave something
+ * open; NULL: then it is known, *is. Without answers (all branches) it stays as it is */
+static LynVal *decided(const E *e, const LynVal *c, bool *is) {
+    const char *op = IS(c, "bin") ? STR(c, "op") : "";
+    if (IS(c, "asked") && e->choices) { const LynVal *a = choice(e, 'k', INT(c, "b")); *is = a && lyn_as_int(a, 0); return NULL; }
+    if (IS(c, "lit") && lyn_obj_get(c, "val") && lyn_obj_get(c, "val")->type == LYN_BOOL) { *is = lyn_obj_get(c, "val")->u.b; return NULL; }
+    if (IS(c, "un") && STR(c, "op")[0] == '!') {
+        LynVal *x = decided(e, lyn_obj_get(c, "arg"), is), *n = x ? lyn_clone(c) : NULL;
+        if (x) lyn_obj_set(n, "arg", x); else *is = !*is;
+        return n;
+    }
+    if (strcmp(op, "&&") && strcmp(op, "||")) return lyn_clone(c);
+    bool and = op[0] == '&', a = false, b = false;
+    LynVal *l = decided(e, lyn_obj_get(c, "left"), &a), *r = decided(e, lyn_obj_get(c, "right"), &b);
+    if ((!l && a != and) || (!r && b != and)) { *is = !and; lyn_free(l); lyn_free(r); return NULL; }
+    if (!l && !r) { *is = and; return NULL; }
+    if (!l || !r) return l ? l : r;
+    LynVal *n = lyn_clone(c);
+    lyn_obj_set(n, "left", l);
+    lyn_obj_set(n, "right", r);
+    return n;
+}
+
+static bool any_asks(const LynVal *list) {
+    for (size_t i = 0; i < LEN(list); i++) {
+        const LynVal *n = AT(list, i), *w = lyn_obj_get(n, "whens");
+        if (lyn_obj_has(n, "asks") || any_asks(lyn_obj_get(n, "then")) || any_asks(lyn_obj_get(n, "else")) || any_asks(lyn_obj_get(n, "body"))) return true;
+        for (size_t j = 0; j < LEN(w); j++) if (any_asks(lyn_obj_get(AT(w, j), "body"))) return true;
+    }
+    return false;
+}
+
+/* true: nothing after it runs. So what stands behind a RETURN that the server takes isn't written, either */
+static bool flow(E *e, const LynVal *list, bool all, LynBuf *b) {
     for (size_t i = 0; i < LEN(list); i++) {
         const LynVal *n = AT(list, i);
         const char *k = STR(n, "k");
@@ -819,20 +857,34 @@ static void flow(E *e, const LynVal *list, bool all, LynBuf *b) {
         }
         int64_t which;
         if (!strcmp(k, "if")) {
-            if (branch_taken(e, n, &which)) { flow(e, lyn_obj_get(n, which ? "then" : "else"), all, b); continue; }
+            const LynVal *asks = lyn_obj_get(n, "asks");
+            bool is = false, known = branch_taken(e, n, &which);
+            LynVal *open = asks ? decided(e, AT(asks, 0), &is) : NULL;
+            if (known || (asks && !open)) { if (flow(e, lyn_obj_get(n, (known ? which != 0 : is) ? "then" : "else"), all, b)) return true; continue; }
             lynbuf_puts(b, "if(");
-            flow_cond(e, n, (size_t)INT(n, "cs"), (size_t)INT(n, "ce"), b);
+            if (open) cond(e, open, b); else flow_cond(e, n, (size_t)INT(n, "cs"), (size_t)INT(n, "ce"), b);
+            lyn_free(open);
             lynbuf_puts(b, "){");
-            flow(e, lyn_obj_get(n, "then"), all, b);
+            bool ends = flow(e, lyn_obj_get(n, "then"), all, b);
             lynbuf_puts(b, "}else{");
-            flow(e, lyn_obj_get(n, "else"), all, b);
+            ends = flow(e, lyn_obj_get(n, "else"), all, b) && ends;
             lynbuf_putc(b, '}');
+            if (ends) return true;
         } else if (!strcmp(k, "case")) {
             const LynVal *w = lyn_obj_get(n, "whens");
-            if (branch_taken(e, n, &which)) { if (which) flow(e, lyn_obj_get(AT(w, (size_t)which - 1), "body"), all, b); continue; }
+            if (branch_taken(e, n, &which)) { if (which && flow(e, lyn_obj_get(AT(w, (size_t)which - 1), "body"), all, b)) return true; continue; }
+            const LynVal *asks = lyn_obj_get(n, "asks");
+            bool first = true, ends = false;
             for (size_t j = 0; j < LEN(w); j++) {
-                lynbuf_puts(b, j ? "else if(" : "if(");
-                if (e->where == IN_FLOW && lyn_obj_has(n, "branch") && !BOOL(n, "live")) lynbuf_appendf(b, "$p[\"k%lld\"]===%zu", (long long)INT(n, "branch"), j + 1);
+                bool is = false;
+                LynVal *open = asks ? decided(e, AT(asks, j), &is) : NULL;
+                if (asks && !open && !is) continue;
+                if (asks && !open && first) { ends = flow(e, lyn_obj_get(AT(w, j), "body"), all, b); break; }
+                lynbuf_puts(b, asks && !open ? "else " : first ? "if(" : "else if(");
+                first = false;
+                if (asks && !open) { lynbuf_putc(b, '{'); flow(e, lyn_obj_get(AT(w, j), "body"), all, b); lynbuf_putc(b, '}'); break; }
+                if (open) { cond(e, open, b); lyn_free(open); }
+                else if (e->where == IN_FLOW && lyn_obj_has(n, "branch") && !BOOL(n, "live")) lynbuf_appendf(b, "$p[\"k%lld\"]===%zu", (long long)INT(n, "branch"), j + 1);
                 else {
                     LynVal *c = lyn_when_at(e->m, e->own, n, AT(w, j), false);
                     if (c) cond(e, c, b); else lynbuf_puts(b, "false");
@@ -842,21 +894,23 @@ static void flow(E *e, const LynVal *list, bool all, LynBuf *b) {
                 flow(e, lyn_obj_get(AT(w, j), "body"), all, b);
                 lynbuf_putc(b, '}');
             }
+            if (ends) return true;
         } else if (!strcmp(k, "view")) {
             if (e->where != IN_FLOW) { ERR(e, s, "Markup can't come from here"); continue; }
             char v[16];
             snprintf(v, sizeof(v), "%d", (int)INT(n, "v"));
             lyn_obj_set_bool(e->views, v, true);
             lynbuf_appendf(b, "d.v=%lld;return d;", (long long)INT(n, "v") + 1);
-            break; /* nothing after it runs */
-        } else if (!strcmp(k, "end")) { lynbuf_puts(b, e->where == IN_HELPER ? "return R();" : e->where == IN_EVENT ? "return;" : "return d;"); break; }
+            return true;
+        } else if (!strcmp(k, "end")) { lynbuf_puts(b, e->where == IN_HELPER ? "return R();" : e->where == IN_EVENT ? "return;" : "return d;"); return true; }
         else if (!strcmp(k, "run") && !BOOL(n, "loop")) {
             LynVal *q = lyn_node("cob_perform");
             lyn_obj_set_str(q, "name", STR(n, "name"));
             lyn_obj_set_int(q, "pos", (int64_t)s);
-            perform(e, q, b);
+            bool ends = perform(e, q, b);
             lyn_free(q);
-        } else if (!strcmp(k, "para")) flow(e, lyn_obj_get(lyn_paragraph(e->own, STR(n, "name")), "body"), all, b);
+            if (ends) return true;
+        } else if (!strcmp(k, "para")) { if (flow(e, lyn_obj_get(lyn_paragraph(e->own, STR(n, "name")), "body"), all, b)) return true; }
         else if (!strcmp(k, "call")) {
             const LynVal *c = AT(lyn_obj_get(e->own, "calls"), (size_t)INT(n, "c")), *a = lyn_obj_get(c, "args");
             const LynVal *h = BOOL(c, "same") ? lyn_find_prog(e->m, STR(c, "target"), false) : NULL;
@@ -881,11 +935,13 @@ static void flow(E *e, const LynVal *list, bool all, LynBuf *b) {
             lyn_free(ids);
         } else if (!strcmp(k, "go")) ERR(e, s, "GO TO, EXIT PARAGRAPH and NEXT SENTENCE don't work in the browser. Use IF");
         else {
-            LynVal *st = lyn_statements_at(e->m, e->own, s, t, false);
+            LynVal *st = lyn_statements_at(e->m, e->own, s, t, false), *loop = AT(st, 0);
+            if (!strcmp(k, "loop") && IS(loop, "cob_perform") && any_asks(lyn_obj_get(n, "body"))) lyn_obj_set(loop, "flow", lyn_clone(lyn_obj_get(n, "body")));
             statements(e, st, b);
             lyn_free(st);
         }
     }
+    return false;
 }
 
 static void helper(E *e, const LynVal *h) {

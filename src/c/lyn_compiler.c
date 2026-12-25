@@ -1632,8 +1632,9 @@ static void settle(const LynModule *m, const LynVal *p, LynVal *n, bool quiet, b
     if (IS(n, "cob_settrue")) return;
     if (IS(n, "id")) {
         const LynVal *f = lyn_field(p, STR(n, "name"));
+        int64_t s = INT(n, "s"), e = INT(n, "e");
         if (!f) { *bad = true; if (!quiet) ERR(m, INT(n, "pos"), "UNDEFINED", "%s isn't declared in %s", STR(n, "name"), STR(p, "name")); return; }
-        if (!strcmp(STR(f, "type"), "cond")) { LynVal *c = condition_name(f, p); if (c) replace_node(n, c); return; }
+        if (!strcmp(STR(f, "type"), "cond")) { LynVal *c = condition_name(f, p); if (c) replace_node(n, c); if (e) { lyn_obj_set_int(n, "s", s); lyn_obj_set_int(n, "e", e); } return; }
         lyn_obj_set_str(n, "name", STR(f, "name"));
         return;
     }
@@ -1659,7 +1660,7 @@ LynVal *lyn_statements_at(const LynModule *m, const LynVal *p, size_t s, size_t 
 }
 
 LynVal *lyn_condition_at(const LynModule *m, const LynVal *p, size_t s, size_t e, bool quiet) {
-    LynParser q = {.src = &m->src, .pos = s, .len = e, .cobol = true, .quiet = quiet};
+    LynParser q = {.src = &m->src, .pos = s, .len = e, .cobol = true, .quiet = quiet, .places = true};
     LynVal *v = lyn_parse_expr(&q);
     LynTok t = lyn_next_token(&m->src, q.pos, e, false);
     bool bad = false;
@@ -1671,7 +1672,7 @@ LynVal *lyn_condition_at(const LynModule *m, const LynVal *p, size_t s, size_t e
 
 /* One WHEN of an EVALUATE as a condition; NULL also for WHEN OTHER (then *node of when has "other") */
 LynVal *lyn_when_at(const LynModule *m, const LynVal *p, const LynVal *node, const LynVal *when, bool quiet) {
-    LynParser q = {.src = &m->src, .pos = (size_t)INT(node, "cs"), .len = (size_t)INT(node, "ce"), .cobol = true, .quiet = quiet};
+    LynParser q = {.src = &m->src, .pos = (size_t)INT(node, "cs"), .len = (size_t)INT(node, "ce"), .cobol = true, .quiet = quiet, .places = true};
     LynVal *subject = lyn_parse_operands(&q), *all = NULL;
     const LynVal *conds = lyn_obj_get(when, "conds");
     bool bad = q.bad || lyn_next_token(&m->src, q.pos, q.len, false).type != LYN_T_EOF;
@@ -1774,6 +1775,169 @@ static bool writes_derived(TA *t, const LynVal *list) {
         for (int j = 0; in[j]; j++) if (writes_derived(t, lyn_obj_get(s, in[j]))) return true;
     }
     return false;
+}
+
+/* ---- What only the server knows: which markup or statements have a value of it in them ---- */
+static bool chain(const LynVal *n, LynBuf *b) { /* WS-TEA.price */
+    if (IS(n, "id")) { lynbuf_puts(b, STR(n, "name")); return true; }
+    if (!IS(n, "member") || !chain(lyn_obj_get(n, "obj"), b)) return false;
+    lynbuf_appendf(b, ".%s", STR(n, "prop"));
+    return true;
+}
+/* Whether n shows this value, or what it is a part of, in any case */
+static bool shows(const LynVal *n, const char *value) {
+    if (!n) return false;
+    if (n->type == LYN_ARR) { for (size_t i = 0; i < LEN(n); i++) if (shows(AT(n, i), value)) return true; return false; }
+    if (n->type != LYN_OBJ || IS(n, "lit")) return false;
+    LynBuf b;
+    lynbuf_init(&b);
+    bool is = chain(n, &b), same = is && !strncmp(value, b.data, b.len) && (!value[b.len] || value[b.len] == '.');
+    lynbuf_free(&b);
+    if (is) return same;
+    if (IS(n, "tern")) return shows(lyn_obj_get(n, "cond"), value) || (shows(lyn_obj_get(n, "then"), value) && shows(lyn_obj_get(n, "else"), value));
+    const char *op = IS(n, "bin") ? STR(n, "op") : "";
+    if (!strcmp(op, "&&") || !strcmp(op, "||") || !strcmp(op, "??")) return shows(lyn_obj_get(n, "left"), value);
+    for (size_t i = 0; i < n->u.o.len; i++) if (shows(n->u.o.entries[i].val, value)) return true;
+    return false;
+}
+/* Whether n has a value that only the server knows, and other doesn't. skip: a field that is changed here */
+static bool tells(const LynVal *p, const LynVal *n, const LynVal *other, const char *skip) {
+    if (!n) return false;
+    if (n->type == LYN_ARR) { for (size_t i = 0; i < LEN(n); i++) if (tells(p, AT(n, i), other, skip)) return true; return false; }
+    if (n->type != LYN_OBJ || IS(n, "lit")) return false;
+    if ((IS(n, "jsx") && lyn_obj_has(n, "comp")) || (IS(n, "nscall") && BOOL(n, "server"))) return true;
+    LynBuf b;
+    lynbuf_init(&b);
+    if (chain(n, &b)) {
+        const LynVal *top = n;
+        while (IS(top, "member")) top = lyn_obj_get(top, "obj");
+        const char *name = STR(top, "name");
+        const LynVal *f = BOOL(top, "local") ? NULL : lyn_field(p, name);
+        if (f && !strcmp(STR(f, "type"), "cond")) f = lyn_field(p, STR(f, "parent"));
+        bool server = BOOL(top, "local") ? !BOOL(top, "livelocal") : f ? !is_live_field(f) : !strcmp(name, "children");
+        bool is = server && lyn_strcasecmp(name, skip) != 0 && !shows(other, b.data);
+        lynbuf_free(&b);
+        return is;
+    }
+    lynbuf_free(&b);
+    static const char *const changes[] = {"target", "var", "giving", "loading", "progress", "error", NULL};
+    for (size_t i = 0; i < n->u.o.len; i++) {
+        bool set = false;
+        for (int j = 0; changes[j]; j++) set = set || strcmp(n->u.o.entries[i].key, changes[j]) == 0;
+        if (!set && tells(p, n->u.o.entries[i].val, other, skip)) return true;
+    }
+    return false;
+}
+
+static bool stmts_tell(TA *t, const LynVal *list) {
+    for (size_t i = 0; i < LEN(list); i++) {
+        const LynVal *s = AT(list, i), *f = lyn_obj_has(s, "target") ? target_field(t, lyn_obj_get(s, "target")) : NULL;
+        static const char *const reads[] = {"val", "times", "from", "by", "parts", "args", NULL}, *const in[] = {"then", "else", "stmts", "body", NULL};
+        for (int j = 0; reads[j]; j++) if (tells(t->p, lyn_obj_get(s, reads[j]), NULL, f ? STR(f, "name") : "")) return true;
+        for (int j = 0; in[j]; j++) if (stmts_tell(t, lyn_obj_get(s, in[j]))) return true;
+    }
+    return false;
+}
+/* Whether these statements take a value of the server along, or ask it for something */
+static bool branch_tells(TA *t, const LynVal *list, int depth) {
+    for (size_t i = 0; i < LEN(list); i++) {
+        const LynVal *n = AT(list, i), *w = lyn_obj_get(n, "whens");
+        const char *k = STR(n, "k");
+        if (!strcmp(k, "do")) {
+            size_t s = (size_t)INT(n, "s"), e = (size_t)INT(n, "e");
+            LynTok verb = lyn_next_token(&t->m->src, s, e, false);
+            if (lyn_tok_is(&t->m->src, verb, "DISPLAY") || lyn_tok_is(&t->m->src, verb, "CONTINUE")) continue;
+            LynVal *st = lyn_statements_at(t->m, t->p, s, e, true);
+            bool is = !st || stmts_tell(t, st);
+            lyn_free(st);
+            if (is) return true;
+        } else if (!strcmp(k, "call")) {
+            const LynVal *c = AT(lyn_obj_get(t->p, "calls"), (size_t)INT(n, "c")), *args = lyn_obj_get(c, "args");
+            const char *sig = STR(c, "sig"), *name = STR(c, "name");
+            if (lyn_strcasecmp(name, "LYN-PAGE-TITLE") != 0 && lyn_strcasecmp(name, "LYN-FMT-MONEY") != 0) return true;
+            for (size_t j = 0; j < LEN(args) && j < strlen(sig); j++) {
+                const LynVal *f = lyn_field(t->p, STR(AT(args, j), "name"));
+                if (f && !host_out(sig[j]) && !is_live_field(f)) return true;
+            }
+        } else if (!strcmp(k, "view")) { if (tells(t->p, lyn_obj_get(AT(lyn_obj_get(t->p, "views"), (size_t)INT(n, "v")), "markup"), NULL, "")) return true; }
+        if (branch_tells(t, lyn_obj_get(n, "then"), depth) || branch_tells(t, lyn_obj_get(n, "else"), depth) || branch_tells(t, lyn_obj_get(n, "body"), depth)) return true;
+        for (size_t j = 0; j < LEN(w); j++) if (branch_tells(t, lyn_obj_get(AT(w, j), "body"), depth)) return true;
+        if ((!strcmp(k, "run") || !strcmp(k, "para")) && *STR(n, "name") && depth < 8 && branch_tells(t, lyn_obj_get(lyn_paragraph(t->p, STR(n, "name")), "body"), depth + 1)) return true;
+    }
+    return false;
+}
+/* ---- WS-OPEN = "Y" && WS-ADMIN = "Y" ? <b>{WS-PHONE}</b> : null: a part of the condition is the server's. It asks that part first,
+ * and what can't be shown isn't sent: WS-ADMIN = "Y" ? (WS-OPEN = "Y" ? <b>{WS-PHONE}</b> : null) : null ---- */
+static bool is_lazy(const LynVal *n) { const char *op = IS(n, "bin") ? STR(n, "op") : ""; return !strcmp(op, "&&") || !strcmp(op, "||"); }
+static LynVal *bin_of(const char *op, LynVal *l, LynVal *r) { LynVal *n = lyn_node("bin"); lyn_obj_set_str(n, "op", op); lyn_obj_set(n, "left", l); lyn_obj_set(n, "right", r); return n; }
+static bool is_not(const LynVal *n) { return IS(n, "un") && STR(n, "op")[0] == '!'; }
+/* true or false, and no text that would be shown */
+static bool is_yes_or_no(const LynVal *c) {
+    if (is_lazy(c)) return is_yes_or_no(lyn_obj_get(c, "left")) && is_yes_or_no(lyn_obj_get(c, "right"));
+    const char *op = IS(c, "bin") ? STR(c, "op") : "";
+    return is_not(c) || (*op && strchr("=<>!", *op));
+}
+#define IS_IF(n) (strcmp(STR(n, "k"), "if") == 0)
+/* A part of the condition that only the server knows */
+static const LynVal *server_part(const LynVal *p, const LynVal *c) {
+    if (is_lazy(c)) { const LynVal *l = server_part(p, lyn_obj_get(c, "left")); return l ? l : server_part(p, lyn_obj_get(c, "right")); }
+    if (is_not(c)) return server_part(p, lyn_obj_get(c, "arg"));
+    return IS(c, "lit") || lyn_draws(c) || lyn_follows(p, c) ? NULL : c;
+}
+/* The condition with part = v; NULL: then it is known, *is */
+static LynVal *known(const LynVal *c, const LynVal *part, bool v, bool *is) {
+    if (c == part) { *is = v; return NULL; }
+    if (is_not(c)) {
+        LynVal *x = known(lyn_obj_get(c, "arg"), part, v, is);
+        if (!x) { *is = !*is; return NULL; }
+        LynVal *n = lyn_clone(c);
+        lyn_obj_set(n, "arg", x);
+        return n;
+    }
+    if (!is_lazy(c)) return lyn_clone(c);
+    bool and = STR(c, "op")[0] == '&', a = false, b = false;
+    LynVal *l = known(lyn_obj_get(c, "left"), part, v, &a), *r = known(lyn_obj_get(c, "right"), part, v, &b);
+    if ((!l && a != and) || (!r && b != and)) { *is = !and; lyn_free(l); lyn_free(r); return NULL; }
+    if (!l && !r) { *is = and; return NULL; }
+    if (!l) return r;
+    if (!r) return l;
+    LynVal *n = lyn_clone(c);
+    lyn_obj_set(n, "left", l);
+    lyn_obj_set(n, "right", r);
+    return n;
+}
+static void ask_first(const LynVal *p, LynVal *n, int depth) {
+    bool tern = IS(n, "tern");
+    const LynVal *c = lyn_obj_get(n, tern ? "cond" : "left"), *part = lyn_follows(p, c) && depth < 5 ? server_part(p, c) : NULL;
+    if (!part || (!tern && !is_yes_or_no(c))) return;
+    LynVal *by = lyn_node("tern");
+    lyn_obj_set_int(by, "pos", INT(n, "pos"));
+    lyn_obj_set(by, "cond", lyn_clone(part));
+    for (int v = 1; v >= 0; v--) {
+        bool is = false;
+        LynVal *rest = known(c, part, v, &is), *side;
+        if (rest) {
+            side = lyn_clone(n);
+            lyn_obj_set(side, tern ? "cond" : "left", rest);
+            ask_first(p, side, depth + 1);
+        } else if (tern) side = lyn_clone(lyn_obj_get(n, is ? "then" : "else"));
+        else if (is == (STR(n, "op")[0] == '&')) side = lyn_clone(lyn_obj_get(n, "right"));
+        else { side = lyn_node("lit"); lyn_obj_set(side, "val", lyn_null()); }
+        lyn_obj_set(by, v ? "then" : "else", side);
+    }
+    replace_node(n, by);
+}
+
+/* A list draws each row with values of its own: there the server's part is asked in the browser, as before */
+static void ask_in_markup(const LynVal *p, LynVal *n) {
+    if (!n) return;
+    if (n->type == LYN_ARR) { for (size_t i = 0; i < LEN(n); i++) ask_in_markup(p, AT(n, i)); return; }
+    if (n->type != LYN_OBJ || IS(n, "lit") || IS(n, "cob_action") || IS(n, "lambda")) return;
+    if (IS(n, "tern")) {
+        const LynVal *a = lyn_obj_get(n, "then"), *b = lyn_obj_get(n, "else");
+        if (tells(p, a, b, "") || tells(p, b, a, "")) ask_first(p, n, 0);
+    } else if (is_lazy(n) && tells(p, lyn_obj_get(n, "right"), NULL, "")) ask_first(p, n, 0);
+    for (size_t i = 0; i < n->u.o.len; i++) ask_in_markup(p, n->u.o.entries[i].val);
 }
 
 /* Marks nodes: live = its condition follows the state; need = the browser repeats it. Gives need. */
@@ -1917,6 +2081,138 @@ static void helper_writes(LynModule *m, LynVal *p) {
     }
 }
 
+/* ---- IF WS-MAY = 1 AND WS-N < 5 / MOVE WS-PHONE TO WS-SAID: before such an IF (or EVALUATE) the made program asks the server's part,
+ * WS-MAY = 1, and gives the answer to LYN-BRANCH. The browser code for "no" is then made without what can't happen, so WS-PHONE isn't
+ * in it. In the condition an "asked" node stands for that part: was = the part, b = its number. ---- */
+static void cut(const LynModule *m, size_t s, size_t e, LynBuf *b) { /* the words, without comments between them */
+    for (LynTok k; s < e && (k = lyn_next_token(&m->src, s, e, false)).type != LYN_T_EOF; s = k.end) lynbuf_appendf(b, "%.*s ", (int)(k.end - k.start), m->src.text + k.start);
+}
+static bool ask_text(const LynModule *m, const LynVal *c, LynBuf *b) {
+    if (lyn_obj_has(c, "ls") && lyn_obj_has(c, "rs")) {
+        const char *op = STR(c, "op");
+        cut(m, (size_t)INT(c, "ls"), (size_t)INT(c, "le"), b);
+        lynbuf_appendf(b, "%s ", !strcmp(op, "==") ? "=" : !strcmp(op, "!=") ? "NOT =" : op);
+        cut(m, (size_t)INT(c, "rs"), (size_t)INT(c, "re"), b);
+        lynbuf_putc(b, '\n');
+        return true;
+    }
+    if (lyn_obj_has(c, "s")) { cut(m, (size_t)INT(c, "s"), (size_t)INT(c, "e"), b); lynbuf_putc(b, '\n'); return true; }
+    bool ok = false;
+    lynbuf_puts(b, is_not(c) ? "NOT (" : "(");
+    if (is_not(c)) ok = ask_text(m, lyn_obj_get(c, "arg"), b);
+    else if (is_lazy(c)) {
+        ok = ask_text(m, lyn_obj_get(c, "left"), b);
+        lynbuf_puts(b, STR(c, "op")[0] == '&' ? ") AND (" : ") OR (");
+        ok = ask_text(m, lyn_obj_get(c, "right"), b) && ok;
+    }
+    lynbuf_puts(b, ") ");
+    return ok;
+}
+static LynVal *asked(LynVal *was) { LynVal *n = lyn_node("asked"); lyn_obj_set(n, "was", was); return n; }
+static bool servers(const LynVal *p, const LynVal *c) { return !IS(c, "lit") && !lyn_follows(p, c); }
+/* A AND WS-N < 5 AND B: the parts of the server become one, A AND B; the rest is added to n */
+static void ask_chain(const LynVal *p, const LynVal *c, const char *op, LynVal **mine, LynVal **rest);
+static LynVal *ask_parts(const LynVal *p, const LynVal *c) {
+    if (servers(p, c)) return asked(lyn_clone(c));
+    if (is_not(c)) { LynVal *n = lyn_clone(c); lyn_obj_set(n, "arg", ask_parts(p, lyn_obj_get(c, "arg"))); return n; }
+    if (!is_lazy(c)) return lyn_clone(c);
+    LynVal *mine = NULL, *rest = NULL;
+    ask_chain(p, c, STR(c, "op"), &mine, &rest);
+    return mine ? bin_of(STR(c, "op"), asked(mine), rest) : rest;
+}
+static void ask_chain(const LynVal *p, const LynVal *c, const char *op, LynVal **mine, LynVal **rest) {
+    if (is_lazy(c) && !strcmp(STR(c, "op"), op)) { ask_chain(p, lyn_obj_get(c, "left"), op, mine, rest); ask_chain(p, lyn_obj_get(c, "right"), op, mine, rest); return; }
+    LynVal **to = servers(p, c) ? mine : rest, *x = to == mine ? lyn_clone(c) : ask_parts(p, c);
+    *to = *to ? bin_of(op, *to, x) : x;
+}
+static bool has_asked(const LynVal *c) { return IS(c, "asked") || (is_not(c) && has_asked(lyn_obj_get(c, "arg"))) || (is_lazy(c) && (has_asked(lyn_obj_get(c, "left")) || has_asked(lyn_obj_get(c, "right")))); }
+
+/* What an IF or EVALUATE that follows the state asks the server first: the conditions with "asked" in them, one for an IF and one for
+ * each WHEN; NULL when there is nothing to ask, or nothing behind it that only the server knows */
+static LynVal *flow_asks(TA *t, const LynVal *n) {
+    if (!BOOL(n, "live")) return NULL;
+    LynVal *one = lyn_arr();
+    lyn_arr_push(one, lyn_clone(n));
+    bool tell = branch_tells(t, one, 0) || (has_exit(t, one, 0) && branch_tells(t, lyn_obj_get(t->p, "flow"), 0));
+    lyn_free(one);
+    if (!tell) return NULL;
+    const LynVal *w = lyn_obj_get(n, "whens");
+    LynVal *all = lyn_arr();
+    bool any = false, ok = true;
+    for (size_t j = 0; ok && j < (IS_IF(n) ? 1 : LEN(w)); j++) {
+        LynVal *c = IS_IF(n) ? lyn_condition_at(t->m, t->p, (size_t)INT(n, "cs"), (size_t)INT(n, "ce"), true) : lyn_when_at(t->m, t->p, n, AT(w, j), true);
+        if (!(ok = c != NULL)) break; /* (it can't run in the browser at all: lyn_js.c says so) */
+        lyn_arr_push(all, ask_parts(t->p, c));
+        any = any || has_asked(AT(all, j));
+        lyn_free(c);
+    }
+    if (ok && any) return all;
+    lyn_free(all);
+    return NULL;
+}
+
+/* Whether one of these statements may change f, or the group it is in */
+static bool same_field(const TA *t, const LynVal *f, const char *name) {
+    const LynVal *g = lyn_field(t->p, name);
+    for (const LynVal *x = f; x; x = *STR(x, "parent") ? lyn_field(t->p, STR(x, "parent")) : NULL) if (x == g) return true;
+    for (const LynVal *x = g; x; x = *STR(x, "parent") ? lyn_field(t->p, STR(x, "parent")) : NULL) if (x == f) return true;
+    return false;
+}
+static bool stmts_change(TA *t, const LynVal *n, const LynVal *f) {
+    if (!n) return false;
+    if (n->type == LYN_ARR) { for (size_t i = 0; i < LEN(n); i++) if (stmts_change(t, AT(n, i), f)) return true; return false; }
+    if (n->type != LYN_OBJ || IS(n, "lit")) return false;
+    static const char *const to[] = {"target", "var", "giving", "loading", "progress", "error", NULL};
+    for (int j = 0; to[j]; j++) { const LynVal *x = lyn_obj_has(n, to[j]) ? target_field(t, lyn_obj_get(n, to[j])) : NULL; if (x && same_field(t, f, STR(x, "name"))) return true; }
+    for (size_t i = 0; i < n->u.o.len; i++) if (stmts_change(t, n->u.o.entries[i].val, f)) return true;
+    return false;
+}
+static bool words_name(TA *t, size_t s, size_t e, const LynVal *f, bool varying) {
+    bool here = !varying;
+    for (LynTok k; s < e && (k = lyn_next_token(&t->m->src, s, e, false)).type != LYN_T_EOF; s = k.end) {
+        if (k.type != LYN_T_WORD) continue;
+        char *w = lyn_tok_text(&t->m->src, k);
+        const LynVal *g = lyn_field(t->p, w);
+        if (g && !strcmp(STR(g, "type"), "cond")) g = lyn_field(t->p, STR(g, "parent"));
+        bool is = here && g && same_field(t, f, STR(g, "name"));
+        if (varying) here = lyn_strcasecmp(w, "VARYING") == 0 || lyn_strcasecmp(w, "AFTER") == 0;
+        free(w);
+        if (is) return true;
+    }
+    return false;
+}
+static bool flow_changes(TA *t, const LynVal *list, const LynVal *f, int depth) {
+    for (size_t i = 0; i < LEN(list); i++) {
+        const LynVal *n = AT(list, i), *w = lyn_obj_get(n, "whens"), *body = lyn_obj_get(n, "body");
+        const char *k = STR(n, "k");
+        size_t s = (size_t)INT(n, "s"), e = (size_t)INT(n, "e");
+        if (!strcmp(k, "do")) {
+            LynTok verb = lyn_next_token(&t->m->src, s, e, false);
+            LynVal *st = lyn_tok_is(&t->m->src, verb, "DISPLAY") ? lyn_arr() : lyn_statements_at(t->m, t->p, s, e, true);
+            bool is = st ? stmts_change(t, st, f) : words_name(t, s, e, f, false);
+            lyn_free(st);
+            if (is) return true;
+        } else if (!strcmp(k, "call")) {
+            const LynVal *c = AT(lyn_obj_get(t->p, "calls"), (size_t)INT(n, "c")), *args = lyn_obj_get(c, "args");
+            const char *sig = STR(c, "sig");
+            for (size_t j = 0; j < LEN(args); j++) if ((!*sig || j >= strlen(sig) || host_out(sig[j])) && same_field(t, f, STR(AT(args, j), "name"))) return true;
+        } else if (!strcmp(k, "loop")) { if (words_name(t, s, LEN(body) ? (size_t)INT(AT(body, 0), "s") : e, f, true)) return true; }
+        else if (!strcmp(k, "run") && words_name(t, s, e, f, true)) return true;
+        if (flow_changes(t, lyn_obj_get(n, "then"), f, depth) || flow_changes(t, lyn_obj_get(n, "else"), f, depth) || flow_changes(t, body, f, depth)) return true;
+        for (size_t j = 0; j < LEN(w); j++) if (flow_changes(t, lyn_obj_get(AT(w, j), "body"), f, depth)) return true;
+        if ((!strcmp(k, "run") || !strcmp(k, "para")) && *STR(n, "name") && depth < 8 && flow_changes(t, lyn_obj_get(lyn_paragraph(t->p, STR(n, "name")), "body"), f, depth + 1)) return true;
+    }
+    return false;
+}
+/* A field in what is asked that may have another value when it is asked for the second time, or in the next round */
+static const LynVal *changed_in(TA *t, const LynVal *n, const LynVal *list) {
+    if (!n || (n->type != LYN_OBJ && n->type != LYN_ARR) || IS(n, "lit")) return NULL;
+    const LynVal *f = IS(n, "id") ? lyn_field(t->p, STR(n, "name")) : NULL;
+    if (f) return flow_changes(t, list, f, 0) ? f : NULL;
+    for (size_t i = 0; !f && i < (n->type == LYN_ARR ? LEN(n) : n->u.o.len); i++) f = changed_in(t, n->type == LYN_ARR ? AT(n, i) : n->u.o.entries[i].val, list);
+    return f;
+}
+
 /* Text of fields that the browser's statements read: if such a field changes after the first of them, the
  * browser has to make that change too */
 static void promote(TA *t, LynVal *list) {
@@ -1964,29 +2260,72 @@ static void mark_reads(TA *t, size_t s, size_t e) {
         free(w);
     }
 }
+/* Without what the server is asked first: the browser gets the answer, not the fields in it */
+static void mark_asks(TA *t, const LynVal *n, size_t pos) {
+    if (!n || (n->type != LYN_OBJ && n->type != LYN_ARR) || IS(n, "lit") || IS(n, "asked")) return;
+    LynVal *f = IS(n, "id") ? lyn_field(t->p, STR(n, "name")) : NULL;
+    if (f && (!BOOL(f, "readlive") || INT(f, "readat") > (int64_t)pos)) lyn_obj_set_int(f, "readat", (int64_t)pos);
+    if (f) lyn_obj_set_bool(f, "readlive", true);
+    for (size_t i = 0; i < (n->type == LYN_ARR ? LEN(n) : n->u.o.len); i++) mark_asks(t, n->type == LYN_ARR ? AT(n, i) : n->u.o.entries[i].val, pos);
+}
 static void mark_need_reads(TA *t, const LynVal *list) {
     for (size_t i = 0; i < LEN(list); i++) {
         const LynVal *n = AT(list, i);
         if (!BOOL(n, "need")) continue;
         const char *k = STR(n, "k");
         if (!strcmp(k, "if") || !strcmp(k, "case")) {
-            mark_reads(t, (size_t)INT(n, "cs"), (size_t)INT(n, "ce"));
+            LynVal *asks = flow_asks(t, n);
+            if (asks) mark_asks(t, asks, (size_t)INT(n, "cs"));
+            else mark_reads(t, (size_t)INT(n, "cs"), (size_t)INT(n, "ce"));
             mark_need_reads(t, lyn_obj_get(n, "then"));
             mark_need_reads(t, lyn_obj_get(n, "else"));
             const LynVal *w = lyn_obj_get(n, "whens");
             for (size_t j = 0; j < LEN(w); j++) {
                 const LynVal *c = lyn_obj_get(AT(w, j), "conds");
-                for (size_t q = 0; q < LEN(c); q++) mark_reads(t, (size_t)INT(AT(c, q), "s"), (size_t)INT(AT(c, q), "e"));
+                for (size_t q = 0; !asks && q < LEN(c); q++) mark_reads(t, (size_t)INT(AT(c, q), "s"), (size_t)INT(AT(c, q), "e"));
                 mark_need_reads(t, lyn_obj_get(AT(w, j), "body"));
             }
+            lyn_free(asks);
         } else if (!strcmp(k, "do") || !strcmp(k, "loop")) mark_reads(t, (size_t)INT(n, "s"), (size_t)INT(n, "e"));
         else if (!strcmp(k, "call")) { const LynVal *c = AT(lyn_obj_get(t->p, "calls"), (size_t)INT(n, "c")); mark_reads(t, (size_t)INT(c, "us"), (size_t)INT(c, "ue")); }
         else if (!strcmp(k, "run") || !strcmp(k, "para")) mark_need_reads(t, lyn_obj_get(lyn_paragraph(t->p, STR(n, "name")), "body"));
     }
 }
 
+/* What the made program asks before a statement: at = where, run = the PERFORM it is in */
+typedef struct { size_t at; const LynVal *run; LynBuf code; } Before;
+static void asked_first(TA *t, Before *b) { if (b->code.len) edit(t->m, b->at, b->at, b->code.data); lynbuf_free(&b->code); }
+
+/* The statements of the program itself from the one at a to the one at b */
+static void between(TA *t, const LynVal *list, size_t a, size_t b, LynVal *out) {
+    for (size_t i = 0; i < LEN(list); i++) {
+        const LynVal *n = AT(list, i), *next = AT(list, i + 1);
+        if (!strcmp(STR(n, "k"), "para")) between(t, lyn_obj_get(lyn_paragraph(t->p, STR(n, "name")), "body"), a, b, out);
+        else if ((size_t)INT(n, "s") <= b && (!next || (size_t)INT(next, "s") > a)) lyn_arr_push(out, lyn_clone(n));
+    }
+}
+
+static void ask_all(TA *t, const LynVal *n, LynVal *c, Before *b, const LynVal *again) {
+    if (IS(c, "asked")) {
+        const LynVal *was = lyn_obj_get(c, "was"), *one = b->run, *f;
+        LynVal *in = again ? lyn_clone(again) : lyn_arr();
+        if (one) lyn_arr_push(in, lyn_clone(one));
+        if ((f = changed_in(t, was, in))) ERR(t->m, INT(n, "s"), "REACTIVE", "The browser repeats this, but only the server knows a part of its condition, and %s changes: that part would have more than one answer. Ask it once, in an IF of its own around the PERFORM or the loop", STR(f, "name"));
+        lyn_free(in);
+        if (!lyn_obj_has(c, "b")) lyn_obj_set_int(c, "b", ++t->branches);
+        LynBuf q;
+        lynbuf_init(&q);
+        if (ask_text(t->m, was, &q)) lynbuf_appendf(&b->code, "IF %s\nCALL \"LYN-BRANCH\" USING BY VALUE %d BY VALUE 1\nEND-IF\n", q.data, (int)INT(c, "b"));
+        else ERR(t->m, INT(n, "s"), "REACTIVE", "The browser repeats this, but only the server knows a part of its condition. Ask that part in an IF of its own, around this one");
+        lynbuf_free(&q);
+        return;
+    }
+    if (is_not(c)) ask_all(t, n, (LynVal *)lyn_obj_get(c, "arg"), b, again);
+    else if (is_lazy(c)) { ask_all(t, n, (LynVal *)lyn_obj_get(c, "left"), b, again); ask_all(t, n, (LynVal *)lyn_obj_get(c, "right"), b, again); }
+}
+
 /* Numbers the conditions only the server decides ("k"), and finds which views state can lead to */
-static void number_branches(TA *t, LynVal *list, bool *after_live, bool in_run) {
+static void number_branches(TA *t, LynVal *list, bool *after_live, bool in_run, Before *h) {
     LynModule *m = t->m;
     for (size_t i = 0; i < LEN(list); i++) {
         LynVal *n = AT(list, i);
@@ -1996,16 +2335,27 @@ static void number_branches(TA *t, LynVal *list, bool *after_live, bool in_run) 
             if (BOOL(n, "live") || *after_live) lyn_obj_set_bool(v, "live", true);
             continue;
         }
-        if (!strcmp(k, "para")) { number_branches(t, lyn_obj_get(lyn_paragraph(t->p, STR(n, "name")), "body"), after_live, in_run); continue; }
+        if (!strcmp(k, "para")) { number_branches(t, lyn_obj_get(lyn_paragraph(t->p, STR(n, "name")), "body"), after_live, in_run, h); continue; }
+        Before own = {.at = (size_t)INT(n, "s")}, *in = h ? h : &own;
+        const LynVal *run = in->run;
         if (!strcmp(k, "run")) {
             if (!lyn_obj_has(t->stack, STR(n, "name"))) {
                 lyn_obj_set_bool(t->stack, STR(n, "name"), true);
-                number_branches(t, lyn_obj_get(lyn_paragraph(t->p, STR(n, "name")), "body"), after_live, true);
+                if (!run) in->run = n;
+                number_branches(t, lyn_obj_get(lyn_paragraph(t->p, STR(n, "name")), "body"), after_live, true, in);
+                in->run = run;
+                asked_first(t, &own);
                 lyn_obj_del(t->stack, STR(n, "name"));
             }
             continue;
         }
-        if (!strcmp(k, "loop")) { number_branches(t, lyn_obj_get(n, "body"), after_live, true); continue; }
+        if (!strcmp(k, "loop")) {
+            if (!run) in->run = n;
+            number_branches(t, lyn_obj_get(n, "body"), after_live, true, in);
+            in->run = run;
+            asked_first(t, &own);
+            continue;
+        }
         if (strcmp(k, "if") && strcmp(k, "case")) continue;
         LynVal *one = lyn_arr();
         lyn_arr_push(one, lyn_clone(n));
@@ -2025,13 +2375,20 @@ static void number_branches(TA *t, LynVal *list, bool *after_live, bool in_run) 
                 edit(m, (size_t)INT(AT(w, j), "ts"), (size_t)INT(AT(w, j), "ts"), txt);
             }
         }
+        LynVal *asks = lyn_obj_get(n, "asks"), *again = asks ? lyn_arr() : NULL;
+        if (again) between(t, lyn_obj_get(t->p, "flow"), (size_t)INT(n, "asked_at"), in->at, again); /* performed a second time */
+        else if ((asks = flow_asks(t, n))) { lyn_obj_set(n, "asks", asks); lyn_obj_set_int(n, "asked_at", (int64_t)in->at); asks = lyn_obj_get(n, "asks"); }
+        for (size_t j = 0; j < LEN(asks); j++) ask_all(t, n, AT(asks, j), in, again);
+        lyn_free(again);
         bool a = *after_live, o = *after_live;
-        number_branches(t, lyn_obj_get(n, "then"), &a, in_run);
+        Before *inside = BOOL(n, "live") ? in : h;
+        number_branches(t, lyn_obj_get(n, "then"), &a, in_run, inside);
         bool r = a;
         a = o;
-        number_branches(t, lyn_obj_get(n, "else"), &a, in_run);
+        number_branches(t, lyn_obj_get(n, "else"), &a, in_run, inside);
         r = r || a;
-        for (size_t j = 0; j < LEN(w); j++) { a = o; number_branches(t, lyn_obj_get(AT(w, j), "body"), &a, in_run); r = r || a; }
+        for (size_t j = 0; j < LEN(w); j++) { a = o; number_branches(t, lyn_obj_get(AT(w, j), "body"), &a, in_run, inside); r = r || a; }
+        asked_first(t, &own);
         *after_live = *after_live || r || (BOOL(n, "live") && leaves);
     }
 }
@@ -2173,7 +2530,7 @@ static void link_component(Link *L, LynModule *m, LynVal *p) {
         if (!t.changed) break;
     }
     bool after = false;
-    if (any_live) number_branches(&t, lyn_obj_get(p, "flow"), &after, false);
+    if (any_live) number_branches(&t, lyn_obj_get(p, "flow"), &after, false, NULL);
     lyn_obj_set_int(p, "first", (int64_t)t.first);
     lyn_free(t.stack);
 
@@ -2184,6 +2541,7 @@ static void link_component(Link *L, LynModule *m, LynVal *p) {
     for (size_t i = 0; i < LEN(views); i++) {
         LynVal *v = AT(views, i), *mk = lyn_obj_get(v, "markup");
         relive(p, mk, none);
+        ask_in_markup(p, mk);
         check_targets(&r, mk, false);
         events = events || lyn_has_events(mk);
     }

@@ -87,4 +87,13 @@ Only fields that browser code uses, and never a server function's code. A field 
 
 The page has `WS-QTY` and `WS-PRICE` in it; `WS-BOUGHT-FOR` isn't there.
 
+What stands behind a condition that the server can decide isn't sent to those it says no to, also when the same condition asks the
+state: `{WS-OPEN = "Y" && WS-MAY = 1 ? WS-PHONE : null}`, or `IF WS-MAY = 1 AND WS-OPEN = "Y"` with `MOVE WS-PHONE TO WS-SAID` in it.
+The server answers `WS-MAY = 1` once, when it draws the page. Where that would have several answers, in a loop or a paragraph that
+changes `WS-MAY`, it is an error: ask it once, in an `IF` around the `PERFORM`.
+
+What a visitor can read all the same: the values that an event uses, and the paragraphs that it performs, with their conditions; a
+row that a list in an interactive part draws; and a value that is moved to a field first and covered later. So move it behind the
+question.
+
 A whole row in a field with `IS JSON` is sent whole when the browser uses it: select only columns that may be seen.
